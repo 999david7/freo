@@ -15,8 +15,8 @@ fn feat(id: u64, name: &str, kind: FeatureKind) -> Feature {
 
 pub fn bracket() -> ModelData {
     let mut m = ModelData::new_part("BRACKET");
-    m.parameters.push(Parameter { name: "W".into(), expr: "120".into(), note: "Plattenbreite".into() });
-    m.parameters.push(Parameter { name: "T".into(), expr: "20".into(), note: "Plattendicke".into() });
+    m.parameters.push(Parameter { name: "W".into(), expr: "120".into(), note: "Plattenbreite".into(), kind: Default::default(), unit: String::new() });
+    m.parameters.push(Parameter { name: "T".into(), expr: "20".into(), note: "Plattendicke".into(), kind: Default::default(), unit: String::new() });
     let mut sk = Sketch::rect(120.0, 80.0, 0.0, 0.0);
     let l = sk.entities[0].id;
     let (a, b) = (sk.entities[0].pts[0], sk.entities[0].pts[1]);
@@ -31,12 +31,12 @@ pub fn bracket() -> ModelData {
     e.depth = Dim("T".into());
     m.features.push(feat(10, "Profil 1", FeatureKind::Extrude(e)));
     let FeatureKind::Extrude(mut boss) = FeatureKind::new_extrude() else { unreachable!() };
-    boss.plane = Some(PlaneRef::Face(FaceRef { point: V3::new(0.0, 20.0, 0.0), normal: V3::Y }));
+    boss.plane = Some(PlaneRef::Face(FaceRef { point: V3::new(0.0, 20.0, 0.0), normal: V3::Y, owner: None, key: None }));
     boss.sketch = Sketch::circle(18.0, 0.0, 0.0);
     boss.depth = Dim::v(30.0);
     m.features.push(feat(11, "Profil 2", FeatureKind::Extrude(boss)));
     let FeatureKind::Hole(mut h) = FeatureKind::new_hole() else { unreachable!() };
-    h.plane = Some(PlaneRef::Face(FaceRef { point: V3::new(-40.0, 20.0, 20.0), normal: V3::Y }));
+    h.plane = Some(PlaneRef::Face(FaceRef { point: V3::new(-40.0, 20.0, 20.0), normal: V3::Y, owner: None, key: None }));
     h.x = Dim::v(-45.0);
     h.y = Dim::v(25.0);
     h.ty = HoleType::Counterbore;
@@ -53,7 +53,7 @@ pub fn bracket() -> ModelData {
     p.spacing2 = Dim::v(50.0);
     m.features.push(feat(13, "Muster 1", FeatureKind::Pattern(p)));
     let FeatureKind::Hole(mut h2) = FeatureKind::new_hole() else { unreachable!() };
-    h2.plane = Some(PlaneRef::Face(FaceRef { point: V3::new(0.0, 50.0, 0.0), normal: V3::Y }));
+    h2.plane = Some(PlaneRef::Face(FaceRef { point: V3::new(0.0, 50.0, 0.0), normal: V3::Y, owner: None, key: None }));
     h2.diameter = Dim::v(16.0);
     h2.through_all = true;
     m.features.push(feat(14, "Bohrung 2", FeatureKind::Hole(h2)));
@@ -272,10 +272,11 @@ impl App {
             return;
         }
         // FREO_DEMO=d2:<view> opens the 2D-Konstruktion on the sample mounting plate
-        // (views: plan, select, layers, plot, circle, trim, paper, new)
+        // (views: plan, select, layers, plot, circle, trim, paper, new; pages insert, annotate,
+        // view, manage, output; browser[=query]; cmd=<id> runs a ribbon command)
         if let Some(which) = scene.strip_prefix("d2:") {
             if which == "new" {
-                self.new_dialog = Some(super::assembly::NewDialog { draft: true, idea: false, assembly: false, drawing: false, name: "konstr0001".into(), common: String::new(), template: true, focus: true });
+                self.new_dialog = Some(super::assembly::NewDialog::new(super::assembly::NewKind::Draft2d));
                 return;
             }
             self.leave_home();
@@ -314,6 +315,41 @@ impl App {
             }
             if which.contains("symbols") {
                 self.d2.symbols_open = true;
+            }
+            // the other ribbon pages, the command browser and a command's settings dialog
+            use super::draft2d::D2Page;
+            for (k, page) in [("insert", D2Page::Insert), ("annotate", D2Page::Annotate), ("view", D2Page::View), ("manage", D2Page::Manage), ("output", D2Page::Output)] {
+                if which.contains(k) {
+                    self.d2.page = page;
+                }
+            }
+            if let Some(q) = which.split(',').find_map(|p| p.strip_prefix("browser=")) {
+                self.d2.browser = Some(q.to_string());
+            } else if which.contains("browser") {
+                self.d2.browser = Some(String::new());
+            }
+            if let Some(id) = which.split(',').find_map(|p| p.strip_prefix("cmd=")) {
+                self.d2_invoke(id);
+            }
+            if which.contains("3d") {
+                // solids beside the plate: a block with a bore and a rounded edge, a cone, a torus
+                use serde_json::json;
+                let s = &mut self.d2.s;
+                let hx = |r: Result<serde_json::Value, _>| r.ok().and_then(|v: serde_json::Value| v["handle"].as_str().or_else(|| v["handles"][0].as_str()).map(String::from)).unwrap_or_default();
+                let b = hx(s.execute("box", &json!({"corner": [240, 0, 0], "other": [320, 60, 0], "height": 40})));
+                let c = hx(s.execute("cylinder", &json!({"center": [280, 30, 0], "radius": 15, "height": 40})));
+                let _ = s.execute("subtract", &json!({"from": [b], "remove": [c]}));
+                let _ = s.execute("filletedge", &json!({"handle": b, "radius": 8, "edges": [[320, 0, 20]]}));
+                let _ = s.execute("cone", &json!({"center": [360, 30, 0], "radius": 25, "height": 60}));
+                let _ = s.execute("torus", &json!({"center": [280, 120, 10], "radius": 30, "tube": 10}));
+                self.d2.page = super::draft2d::D2Page::Model3d;
+                self.d2_view3d("seiso");
+                if which.contains("hidden") {
+                    self.d2_set_style(crate::app::render::Style::HiddenLine);
+                }
+                if which.contains("pick") {
+                    self.d2.s.set_selection(crate::draft::doc::Handle::parse_hex(&b).into_iter().collect());
+                }
             }
             if which.contains("sheet") {
                 self.d2.page = super::draft2d::D2Page::Blatt;
@@ -568,7 +604,7 @@ impl App {
                     LayerEvent { layer: 12, kind: EventKind::Pause, note: "Magnete einlegen".into(), ..Default::default() },
                     LayerEvent { layer: 30, kind: EventKind::FilamentChange, color: [40, 90, 220], ..Default::default() },
                 ];
-                self.print.panel_tab = 7;
+                self.print.panel_tab = 8;
                 self.print.ev_layers = "12, 30".into();
             }
             self.print_slice_blocking();
@@ -607,6 +643,27 @@ impl App {
             "home" => {
                 self.go_home();
             }
+            "settings" => self.open_settings(None),
+            // FREO_DEMO=settings:<keys|clash|mouse|pad|keyboard>: a page of the Einstellungen
+            s if s.starts_with("settings:") => {
+                use super::keymap::{pressed, Act};
+                use super::settings::SetPage;
+                let page = match &s[9..] {
+                    "mouse" => SetPage::Mouse,
+                    "pad" => SetPage::Pad,
+                    "keyboard" => SetPage::Keyboard,
+                    _ => SetPage::Keys,
+                };
+                self.open_settings(Some(page));
+                if s.ends_with("clash") {
+                    let key = |key| pressed(&[egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+                    self.input.prefs.keys.assign(Act::Save, 1, key(egui::Key::F2));
+                    self.input.capture = Some((Act::Round, 1));
+                    if let Some(ch) = key(egui::Key::X) {
+                        self.input.captured(ch);
+                    }
+                }
+            }
             // FREO_DEMO=delround:<file>:<feature name>: open the file, select the feature in the tree
             // and on the face under the cursor, then delete it (the crash report of deleting a round)
             s if s.starts_with("delround:") => {
@@ -642,7 +699,7 @@ impl App {
                     "display" => self.open_display_dialog(),
                     "fenster" => {
                         for (n, k) in [("BRACKET", super::home::SessionKind::Part), ("GETRIEBE", super::home::SessionKind::Assembly)] {
-                            let p = self.work_dir.join(format!("{}.pfprt", n.to_lowercase()));
+                            let p = self.work_dir.join(format!("{}.swprt", n.to_lowercase()));
                             self.creo.hm.session.push(super::home::SessionItem { name: n.into(), kind: k, path: p });
                         }
                     }
@@ -651,8 +708,10 @@ impl App {
                         self.windows.messages = true;
                     }
                     "colors" => self.open_colors_dialog(),
+                    "question" => self.ask_save("DEMO", |_, _| {}),
+                    "question_drop" => self.ask_drop_work("Skizze", "Die Änderungen an dieser Skizze gehen verloren.", |_| {}),
                     "session" => {
-                        let p = self.work_dir.join("demo.pfprt");
+                        let p = self.work_dir.join("demo.swprt");
                         self.creo.hm.session.push(super::home::SessionItem { name: "DEMO".into(), kind: super::home::SessionKind::Part, path: p });
                         self.open_session_dialog(true);
                     }
@@ -668,7 +727,7 @@ impl App {
             "findmodels" => {
                 self.go_home();
                 let d = std::env::temp_dir().join("freo_demo_find");
-                for f in ["SD-Karte/HTL/bad-organizer-1.prt", "SD-Karte/HTL/raspberry-pi-holder.prt.3", "Downloads/tray0001.asm", "Downloads/halter.stp", "solidwork-work/flansch.pfprt"]
+                for f in ["SD-Karte/HTL/bad-organizer-1.prt", "SD-Karte/HTL/raspberry-pi-holder.prt.3", "Downloads/tray0001.asm", "Downloads/halter.stp", "solidwork-work/flansch.swprt"]
                 {
                     let p = d.join(f);
                     let _ = std::fs::create_dir_all(p.parent().unwrap());
@@ -677,7 +736,7 @@ impl App {
                 self.open_in(None);
                 if let Some(o) = &mut self.creo.open {
                     let files =
-                        ["SD-Karte/HTL/bad-organizer-1.prt", "SD-Karte/HTL/raspberry-pi-holder.prt.3", "Downloads/tray0001.asm", "Downloads/halter.stp", "solidwork-work/flansch.pfprt"]
+                        ["SD-Karte/HTL/bad-organizer-1.prt", "SD-Karte/HTL/raspberry-pi-holder.prt.3", "Downloads/tray0001.asm", "Downloads/halter.stp", "solidwork-work/flansch.swprt"]
                             .iter()
                             .map(|f| d.join(f))
                             .collect();
@@ -691,7 +750,7 @@ impl App {
                 for sub in ["Projekt A", "Projekt B", "Übungen", "Projekt A/Halterung"] {
                     let _ = std::fs::create_dir_all(d.join(sub));
                 }
-                let _ = std::fs::write(d.join("Projekt A/flansch.pfprt"), "{}");
+                let _ = std::fs::write(d.join("Projekt A/flansch.swprt"), "{}");
                 self.work_dir = d.join("Projekt A");
                 if scene == "workdir" {
                     self.go_home();
@@ -845,7 +904,7 @@ impl App {
                 rv.sketch = s;
                 self.data.features.push(feat(10, "Drehen 1", FeatureKind::Revolve(rv)));
                 let FeatureKind::Hole(mut h) = FeatureKind::new_hole() else { unreachable!() };
-                h.plane = Some(PlaneRef::Face(FaceRef { point: V3::new(45.0, 12.0, 0.0), normal: V3::Y }));
+                h.plane = Some(PlaneRef::Face(FaceRef { point: V3::new(45.0, 12.0, 0.0), normal: V3::Y, owner: None, key: None }));
                 h.x = Dim::v(45.0);
                 h.diameter = Dim::v(8.0);
                 h.through_all = true;
@@ -869,6 +928,23 @@ impl App {
                 self.data.next_id = 20;
                 self.regenerate(false);
                 self.windows.mass = true;
+            }
+            // Drehen: Mittellinie and an open contour on one side; "revolve_opts" has the sketch done
+            "revolve_sketch" | "revolve_opts" => {
+                self.new_part_named("WELLE");
+                self.selection = vec![Pick::Plane(FRONT_ID)];
+                self.start_feature(FeatureKind::new_revolve());
+                if let Some(s) = &mut self.sketch {
+                    for p in [(0.0, -30.0), (0.0, 30.0), (12.0, -20.0), (24.0, 0.0), (15.0, 20.0)] {
+                        s.click_at(V2::new(p.0, p.1));
+                    }
+                    s.end_chain();
+                }
+                if scene == "revolve_opts" {
+                    if let Some(s) = self.sketch.take() {
+                        self.finish_sketch(s.sketch, s.slot);
+                    }
+                }
             }
             "extrude" => {
                 self.data = bracket();
@@ -941,7 +1017,7 @@ impl App {
                 self.data = bracket();
                 self.add_vertical_rounds(15);
                 self.regenerate(false);
-                self.recent = vec!["/Users/demo/Documents/bracket.pfprt".into(), "/Users/demo/Documents/flange.pfprt".into(), "/Users/demo/Documents/housing_v2.pfprt".into()];
+                self.recent = vec!["/Users/demo/Documents/bracket.swprt".into(), "/Users/demo/Documents/flange.swprt".into(), "/Users/demo/Documents/housing_v2.swprt".into()];
                 self.file_menu = true;
             }
             "editdims" => {
@@ -1205,6 +1281,7 @@ impl App {
                     orient: crate::model::drawing::Orientation::Landscape,
                     template: true,
                     projection: crate::model::drawing::Projection::Third,
+                    format: None,
                 };
                 self.new_drawing(&nd);
                 if let Some(d) = &mut self.drw {
@@ -1306,6 +1383,7 @@ impl App {
                     orient: crate::model::drawing::Orientation::Landscape,
                     template: true,
                     projection: crate::model::drawing::Projection::Third,
+                    format: None,
                 };
                 self.new_drawing(&nd);
                 let iso = self.drw.as_ref().and_then(|d| d.data.sheets[0].views.iter().find(|v| v.orient == Some(crate::model::drawing::Orient::Default)).map(|v| v.id));
@@ -1326,10 +1404,51 @@ impl App {
             "idea" => {
                 self.new_idea("IDEE0001");
             }
+            "format" => self.new_format("FIRMA", false),
+            "notebook" => {
+                use crate::model::features::Parameter;
+                let mut data = super::idea::IdeaFile::new_notebook("NOTIZ0001");
+                data.texts.push(super::idea::notebook::NoteText { min: [80.0, 80.0], width: 560.0, size: 42.0, color: [35, 100, 180], text: "Halter für die Lampe\nWand 3 mm, zwei Bohrungen".into() });
+                data.book.as_mut().unwrap().parameters = vec![Parameter::new("WAND", "3"), Parameter::new("HOEHE", "WAND*12")];
+                data.add_page();
+                data.turn_to(0);
+                self.start_page(data);
+            }
+            "stress_auto" | "stress_print" => {
+                self.data = bracket();
+                self.regenerate(false);
+                self.apps.stress.print = (scene == "stress_print") as usize;
+                self.auto_start();
+                while self.stress_busy() {
+                    self.stress_tick();
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+            "apps_tab" => {
+                self.data = bracket();
+                self.regenerate(false);
+                self.tab = Tab::Apps;
+            }
+            "stress" | "stress_slim" => {
+                self.data = bracket();
+                self.regenerate(false);
+                self.stress_open();
+                self.stress_suggest();
+                self.stress_start();
+                let wait = |a: &mut App| while a.stress_busy() {
+                    a.stress_tick();
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                };
+                wait(self);
+                if scene == "stress_slim" {
+                    self.slim_start();
+                    wait(self);
+                }
+            }
             "newdialog" => {
                 self.data = bracket();
                 self.regenerate(false);
-                self.new_dialog = Some(super::assembly::NewDialog { draft: false, idea: false, assembly: true, drawing: false, name: "asm0001".into(), common: String::new(), template: true, focus: true });
+                self.new_dialog = Some(super::assembly::NewDialog::new(super::assembly::NewKind::Slicer));
             }
             _ if scene.starts_with("libpart:") => {
                 let i: usize = scene[8..].parse().unwrap_or(0);
@@ -1370,7 +1489,9 @@ impl App {
                         // look inside: the lid is hidden in this view
                         let a = self.asm.as_mut().unwrap();
                         let lid = a.data.components[3].id;
-                        a.data.component_mut(lid).map(|c| c.hidden = true);
+                        if let Some(c) = a.data.component_mut(lid) {
+                            c.hidden = true;
+                        }
                         self.asm_regenerate(false);
                         self.circuit_update();
                     }
@@ -1544,7 +1665,7 @@ thread_local! {
 }
 
 impl App {
-    /// FREO_PROFILE=orbit|zoom|hover|drag: animates that interaction for 360 frames in the real
+    /// FREO_PROFILE=orbit|zoom|hover|drag|switch: animates that interaction for 360 frames in the real
     /// window and prints the frame intervals (what the screen shows, GPU included) to stderr.
     fn profile_tick(&mut self, ctx: &egui::Context, n: u32, mode: &str) {
         const START: u32 = 40;
@@ -1554,7 +1675,7 @@ impl App {
             return;
         }
         let k = (n - START) as f32;
-        let swing = if (n / 60) % 2 == 0 { 1.0 } else { -1.0 };
+        let swing = if (n / 60).is_multiple_of(2) { 1.0 } else { -1.0 };
         let size = self.viewport_size;
         match mode {
             "orbit" => self.camera.orbit(6.0, 1.5),
@@ -1564,6 +1685,7 @@ impl App {
                 self.hover = self.pick_at(p);
             }
             "drag" => self.place_drag(5.0 * swing, 2.0 * swing, false),
+            "switch" => return self.profile_switch(ctx, (n - START) as usize),
             _ => {}
         }
         let now = std::time::Instant::now();
@@ -1597,6 +1719,43 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
+    }
+}
+
+impl App {
+    /// FREO_PROFILE=switch: goes round the tools twice, as a user clicking from one to the next,
+    /// and prints for each how long its first two frames and its later frames took.
+    fn profile_switch(&mut self, ctx: &egui::Context, k: usize) {
+        const HOLD: usize = 30;
+        const STEPS: [(&str, Tab); 6] = [("Slicer", Tab::Print), ("CNC", Tab::Cnc), ("Leiterplatte", Tab::Pcb), ("Formenbau", Tab::Mould), ("2D", Tab::Draft2d), ("Modell", Tab::Model)];
+        let now = std::time::Instant::now();
+        PROFILE.with(|p| {
+            let mut p = p.borrow_mut();
+            if let Some(last) = p.0.replace(now) {
+                p.1.push(now.duration_since(last).as_secs_f64() * 1000.0);
+            }
+            if k > 0 && k.is_multiple_of(HOLD) && p.1.len() >= HOLD {
+                let t = std::mem::take(&mut p.1);
+                let mut rest = t[3..].to_vec();
+                rest.sort_by(|a, b| a.total_cmp(b));
+                eprintln!("FREO_PROFILE switch {:<13} first frames {:6.1} {:6.1} ms, then p50 {:5.1} max {:5.1} ms", STEPS[(k / HOLD - 1) % STEPS.len()].0, t[0], t[1], rest[rest.len() / 2], rest[rest.len() - 1]);
+            }
+        });
+        if k.is_multiple_of(HOLD) {
+            if k / HOLD >= 2 * STEPS.len() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+            match STEPS[k / HOLD % STEPS.len()].1 {
+                Tab::Print => self.print_open(),
+                Tab::Cnc => self.cnc_open(),
+                Tab::Pcb => self.pcb_open(),
+                Tab::Mould => self.mould_open(),
+                Tab::Draft2d => self.d2_open(),
+                t => self.tab = t,
+            }
+        }
+        ctx.request_repaint();
     }
 }
 
@@ -1878,5 +2037,20 @@ impl App {
                 });
             }
         });
+    }
+}
+
+/// `FREO_DEMO_RIGHTCLICK=x,y`: a right click there, for screenshots of the right-click menus.
+pub fn right_click(raw: &mut egui::RawInput) {
+    let Some(at) = std::env::var("FREO_DEMO_RIGHTCLICK").ok() else { return };
+    let Some((x, y)) = at.split_once(',').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?))) else { return };
+    let pos = egui::pos2(x, y);
+    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
+    raw.events.retain(|e| !matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerGone));
+    match FRAME.load(Ordering::Relaxed) {
+        5 => raw.events.push(egui::Event::PointerMoved(pos)),
+        6 => raw.events.push(button(true)),
+        7 => raw.events.push(button(false)),
+        _ => {}
     }
 }

@@ -19,6 +19,28 @@ for s in 32 64 128 256 512; do
   d="$PKG/usr/share/icons/hicolor/${s}x${s}/apps"; mkdir -p "$d"
   ./target/release/make_icon $s "$d/solidwork.png"
 done
+# document icons, one per MIME type, named after it (made by scripts/file-icons.sh). Types SolidWork
+# shares with the system (model/step, model/stl, ...) get only a hicolor fallback icon and extra globs.
+FT=assets/Icons/File-Extensions
+TAB=$(printf '\t')
+MIMES=""
+while IFS="$TAB" read -r ext role progid mime name_en name_de; do
+  case "$ext" in ''|'#'*) continue;; esac
+  [ "$role" = "-" ] && continue   # not opened by SolidWork yet
+  icon=$(echo "$mime" | tr / -)
+  for d in "$FT"/png/*; do
+    t="$PKG/usr/share/icons/hicolor/$(basename "$d")/mimetypes"; mkdir -p "$t"
+    [ -e "$t/$icon.png" ] || install -m 644 "$d/$ext.png" "$t/$icon.png"   # shared type: first row's icon
+  done
+  case ";$MIMES" in *";$mime;"*) ;; *) MIMES="$MIMES$mime;";; esac
+done < "$FT/types.tsv"
+# one <mime-type> per type with all its globs; comments and icons only for SolidWork's own types
+MIMEXML=$(awk -F"$TAB" '/^#/ || NF < 6 || $2 == "-" { next }
+  !($4 in g) { order[++n] = $4; en[$4] = $5; de[$4] = $6 }
+  { g[$4] = g[$4] "<glob pattern=\"*." $1 "\"/>" }
+  END { for (i = 1; i <= n; i++) { m = order[i]; x = m; gsub("/", "-", x)
+    c = (m ~ /^application\/x-/) ? "<comment>" en[m] "</comment><comment xml:lang=\"de\">" de[m] "</comment><icon name=\"" x "\"/>" : ""
+    printf "\n  <mime-type type=\"%s\">%s%s</mime-type>", m, c, g[m] } }' "$FT/types.tsv")
 install -m 644 README.md "$PKG/usr/share/doc/solidwork/README.md"
 ./scripts/runtime-assets.sh "$PKG/usr/share/solidwork/assets"
 cat > "$PKG/usr/share/applications/solidwork.desktop" <<DESKTOP
@@ -31,14 +53,11 @@ Exec=solidwork %f
 Icon=solidwork
 Terminal=false
 Categories=Graphics;3DGraphics;Engineering;
-MimeType=application/x-freo-part;application/x-freo-assembly;application/x-freo-drawing;model/step;model/stl;
+MimeType=$MIMES
 DESKTOP
 cat > "$PKG/usr/share/mime/packages/solidwork.xml" <<MIME
 <?xml version="1.0" encoding="UTF-8"?>
-<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
-  <mime-type type="application/x-freo-part"><comment>SolidWork part</comment><glob pattern="*.pfprt"/></mime-type>
-  <mime-type type="application/x-freo-assembly"><comment>SolidWork assembly</comment><glob pattern="*.pfasm"/></mime-type>
-  <mime-type type="application/x-freo-drawing"><comment>SolidWork drawing</comment><glob pattern="*.pfdrw"/></mime-type>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">$MIMEXML
 </mime-info>
 MIME
 SIZE=$(du -sk "$PKG/usr" | cut -f1)
@@ -91,6 +110,7 @@ cp -a "$PWD/$PKG/usr" %{buildroot}/
 /usr/share/applications/solidwork.desktop
 /usr/share/mime/packages/solidwork.xml
 /usr/share/icons/hicolor/*/apps/solidwork.png
+/usr/share/icons/hicolor/*/mimetypes/*.png
 /usr/share/doc/solidwork/README.md
 /usr/share/solidwork
 SPEC

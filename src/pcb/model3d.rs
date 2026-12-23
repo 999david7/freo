@@ -342,11 +342,11 @@ impl Model {
             self.poly(shell, &[w3(outer[i], 0.0), w3(outer[j], 0.0), w3(inner[j], 0.0), w3(inner[i], 0.0)]);
         }
         // outer walls and back
-        self.ring_wall(shell, &outer, |q, u| w3(q, u), -depth, 0.0, false);
+        self.ring_wall(shell, &outer, w3, -depth, 0.0, false);
         let back: Vec<V3> = outer.iter().rev().map(|&q| w3(q, -depth)).collect();
         self.poly(shell, &back);
         // the opening: inner walls facing inwards, dark floor
-        self.ring_wall(shell, &inner, |q, u| w3(q, u), -cavity, 0.0, true);
+        self.ring_wall(shell, &inner, w3, -cavity, 0.0, true);
         let floor: Vec<V3> = inner.iter().map(|&q| w3(q, -cavity)).collect();
         self.poly(inside, &floor);
     }

@@ -187,7 +187,7 @@ fn drilled_block() -> regen::RegenResult {
     e.depth = Dim::v(30.0);
     m.features.push(Feature { id: 10, name: "Profil 1".into(), suppressed: false, hidden: false, kind: FeatureKind::Extrude(e) });
     let FeatureKind::Hole(mut h) = FeatureKind::new_hole() else { unreachable!() };
-    h.plane = Some(PlaneRef::Face(freo::kernel::topology::FaceRef { point: V3::new(20.0, 30.0, 20.0), normal: V3::Y }));
+    h.plane = Some(PlaneRef::Face(freo::kernel::topology::FaceRef { point: V3::new(20.0, 30.0, 20.0), normal: V3::Y, owner: None, key: None }));
     h.diameter = Dim::v(20.0);
     h.through_all = true;
     m.features.push(Feature { id: 11, name: "Bohrung 1".into(), suppressed: false, hidden: false, kind: FeatureKind::Hole(h) });
@@ -258,7 +258,7 @@ fn study_through_the_app() {
     // the solve runs beside the UI and arrives through the per-frame tick
     let ctx = eframe::egui::Context::default();
     let t0 = std::time::Instant::now();
-    while app.sim.out.as_ref().map_or(true, |o| o.partial) || app.sim.job.is_some() {
+    while app.sim.out.as_ref().is_none_or(|o| o.partial) || app.sim.job.is_some() {
         app.sim_tick(&ctx);
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert!(t0.elapsed().as_secs() < 120, "solve did not finish: {:?}", app.sim.error);

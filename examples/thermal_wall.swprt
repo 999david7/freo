@@ -1,0 +1,378 @@
+{
+  "name": "THERMAL_WALL",
+  "features": [
+    {
+      "id": 4,
+      "name": "BASIS",
+      "suppressed": false,
+      "hidden": false,
+      "kind": "Csys"
+    },
+    {
+      "id": 3,
+      "name": "RECHTS",
+      "suppressed": false,
+      "hidden": false,
+      "kind": {
+        "DatumPlane": {
+          "kind": "Right",
+          "reference": null,
+          "offset": "50",
+          "axis": null,
+          "angle": "45",
+          "flip": false
+        }
+      }
+    },
+    {
+      "id": 2,
+      "name": "OBEN",
+      "suppressed": false,
+      "hidden": false,
+      "kind": {
+        "DatumPlane": {
+          "kind": "Top",
+          "reference": null,
+          "offset": "50",
+          "axis": null,
+          "angle": "45",
+          "flip": false
+        }
+      }
+    },
+    {
+      "id": 1,
+      "name": "VORNE",
+      "suppressed": false,
+      "hidden": false,
+      "kind": {
+        "DatumPlane": {
+          "kind": "Front",
+          "reference": null,
+          "offset": "50",
+          "axis": null,
+          "angle": "45",
+          "flip": false
+        }
+      }
+    },
+    {
+      "id": 10,
+      "name": "Wand",
+      "suppressed": false,
+      "hidden": false,
+      "kind": {
+        "Extrude": {
+          "plane": {
+            "Datum": 2
+          },
+          "sketch": {
+            "points": [
+              {
+                "id": 0,
+                "p": [
+                  0.0,
+                  0.0
+                ]
+              },
+              {
+                "id": 1,
+                "p": [
+                  0.0,
+                  -5.0
+                ]
+              },
+              {
+                "id": 2,
+                "p": [
+                  20.0,
+                  -5.0
+                ]
+              },
+              {
+                "id": 3,
+                "p": [
+                  20.0,
+                  5.0
+                ]
+              },
+              {
+                "id": 4,
+                "p": [
+                  0.0,
+                  5.0
+                ]
+              }
+            ],
+            "entities": [
+              {
+                "id": 5,
+                "kind": "Line",
+                "pts": [
+                  1,
+                  2
+                ],
+                "r": 0.0,
+                "construction": false,
+                "centerline": false
+              },
+              {
+                "id": 6,
+                "kind": "Line",
+                "pts": [
+                  2,
+                  3
+                ],
+                "r": 0.0,
+                "construction": false,
+                "centerline": false
+              },
+              {
+                "id": 7,
+                "kind": "Line",
+                "pts": [
+                  3,
+                  4
+                ],
+                "r": 0.0,
+                "construction": false,
+                "centerline": false
+              },
+              {
+                "id": 8,
+                "kind": "Line",
+                "pts": [
+                  4,
+                  1
+                ],
+                "r": 0.0,
+                "construction": false,
+                "centerline": false
+              }
+            ],
+            "constraints": [
+              {
+                "id": 9,
+                "ty": "Horizontal",
+                "pts": [],
+                "ents": [
+                  5
+                ],
+                "value": 0.0,
+                "expr": null,
+                "label": [
+                  0.0,
+                  0.0
+                ],
+                "aux": 0.0,
+                "fixed": null,
+                "weak": false,
+                "locked": false,
+                "reference": false,
+                "var": false,
+                "base": 0
+              },
+              {
+                "id": 10,
+                "ty": "Vertical",
+                "pts": [],
+                "ents": [
+                  6
+                ],
+                "value": 0.0,
+                "expr": null,
+                "label": [
+                  0.0,
+                  0.0
+                ],
+                "aux": 0.0,
+                "fixed": null,
+                "weak": false,
+                "locked": false,
+                "reference": false,
+                "var": false,
+                "base": 0
+              },
+              {
+                "id": 11,
+                "ty": "Horizontal",
+                "pts": [],
+                "ents": [
+                  7
+                ],
+                "value": 0.0,
+                "expr": null,
+                "label": [
+                  0.0,
+                  0.0
+                ],
+                "aux": 0.0,
+                "fixed": null,
+                "weak": false,
+                "locked": false,
+                "reference": false,
+                "var": false,
+                "base": 0
+              },
+              {
+                "id": 12,
+                "ty": "Vertical",
+                "pts": [],
+                "ents": [
+                  8
+                ],
+                "value": 0.0,
+                "expr": null,
+                "label": [
+                  0.0,
+                  0.0
+                ],
+                "aux": 0.0,
+                "fixed": null,
+                "weak": false,
+                "locked": false,
+                "reference": false,
+                "var": false,
+                "base": 0
+              }
+            ],
+            "ref_lines": [],
+            "next_id": 13,
+            "extra_refs": [],
+            "hidden_refs": [],
+            "axes_off": [
+              false,
+              false
+            ]
+          },
+          "depth_type": "Blind",
+          "depth": "10",
+          "side2": "None",
+          "depth2": "10",
+          "flip": false,
+          "remove": false,
+          "taper": "0",
+          "thin": false,
+          "thickness": "2",
+          "to_ref": null,
+          "surface": false,
+          "capped": false,
+          "twist": "0"
+        }
+      }
+    }
+  ],
+  "parameters": [],
+  "designated": [],
+  "restricted": [],
+  "ar_targets": [],
+  "published": [],
+  "relations": "",
+  "next_id": 11,
+  "appearance": {
+    "color": [
+      0.74,
+      0.76,
+      0.79
+    ],
+    "opacity": 1.0,
+    "shininess": 0.45
+  },
+  "density": 7.85e-6,
+  "insert_index": null,
+  "family": {
+    "columns": [],
+    "instances": [],
+    "active": null
+  },
+  "views": [
+    {
+      "name": "GOODVIEW",
+      "rot": [
+        -0.18430733652247605,
+        0.25406381026660135,
+        0.04938500198032862,
+        0.9481790482794956
+      ]
+    }
+  ],
+  "combos": [],
+  "combo_default": null,
+  "annots": [],
+  "annot_groups": [],
+  "feature_body": {},
+  "default_body": 0,
+  "interface": [],
+  "sims": [
+    {
+      "id": 1,
+      "name": "Wand mit Wärmequelle",
+      "kind": "TransientThermal",
+      "material": "Baustahl S235JR",
+      "transient": {
+        "version": 1,
+        "initial_c": 20.0,
+        "dt_s": 0.5,
+        "steps": 20,
+        "source_w_m3": 1000000.0,
+        "properties": {
+          "name": "Baustahl S235JR",
+          "grade": "S235JR nach EN 10025-2, Nenndicke ≤ 16 mm",
+          "source": "EN 10025-2:2019, Tab. 7 (ReH, Rm min); EN 1993-1-1:2005, 3.2.6 (E, G, ν, α); EN 1993-1-2:2005, 3.4.1 (λ, c bei 20 °C); EN 1991-1-1 Anh. A (ρ)",
+          "density_kg_m3": 7850.0,
+          "conductivity_w_mk": 53.334,
+          "specific_heat_j_kgk": 439.80176
+        }
+      },
+      "items": [
+        {
+          "id": 1,
+          "name": "Kühlung",
+          "kind": "Convection",
+          "faces": [
+            {
+              "face": {
+                "point": [
+                  20.0,
+                  5.000000000000001,
+                  0.0
+                ],
+                "normal": [
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                "owner": 10,
+                "key": 281474976710662
+              },
+              "planar": true
+            }
+          ],
+          "vec": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "value": 1000.0,
+          "value2": 20.0,
+          "fixed": [
+            true,
+            true,
+            true
+          ]
+        }
+      ],
+      "include_thermal": false,
+      "fluid": "Luft",
+      "modes": 4,
+      "ref_temp": 20.0,
+      "next_item": 2
+    }
+  ],
+  "sim_active": 0,
+  "apps": {
+    "welds": [],
+    "worksheet": "",
+    "stackups": []
+  }
+}

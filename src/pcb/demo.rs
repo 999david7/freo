@@ -139,7 +139,7 @@ pub fn gnd_zone(b: &mut Board) {
 pub fn project() -> Project {
     let s = schematic();
     let b = board(&s);
-    Project { name: "LED_BLINKER".into(), schematic: s, board: b, footprints: vec![] }
+    Project { name: "LED_BLINKER".into(), schematic: s, board: b, footprints: vec![], breadboard: Default::default() }
 }
 
 /// The sample, routed with the autorouter and a GND pour on the bottom.

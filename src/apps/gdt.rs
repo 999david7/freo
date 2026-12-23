@@ -282,9 +282,7 @@ pub fn advise(t: &Topology, class: usize, existing: &[Annot3]) -> Vec<Item> {
             }
         }
         let n = axes.len().max(1);
-        let datums_for: Vec<String> = if rotational {
-            frame.clone()
-        } else if datums.first().is_some_and(|a| a.2.cross(axis).length() < 0.02) {
+        let datums_for: Vec<String> = if rotational || datums.first().is_some_and(|a| a.2.cross(axis).length() < 0.02) {
             frame.clone()
         } else {
             frame.iter().take(2).cloned().collect()

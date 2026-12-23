@@ -71,14 +71,14 @@ fn block_drawing() -> App {
     e.depth = Dim::v(20.0);
     m.features.push(feat(10, "Extrude 1", FeatureKind::Extrude(e)));
     let FeatureKind::Hole(mut h) = FeatureKind::new_hole() else { unreachable!() };
-    h.plane = Some(PlaneRef::Face(FaceRef { point: V3::new(0.0, 20.0, 0.0), normal: V3::Y }));
+    h.plane = Some(PlaneRef::Face(FaceRef { point: V3::new(0.0, 20.0, 0.0), normal: V3::Y, owner: None, key: None }));
     h.diameter = Dim::v(16.0);
     h.through_all = true;
     m.features.push(feat(11, "Hole 1", FeatureKind::Hole(h)));
     let mut app = App::new(None);
     app.data = m;
     app.regenerate(false);
-    app.new_drawing(&NewDrawing { name: "DRW".into(), size: SheetSize::A3, orient: Orientation::Landscape, template: true, projection: Projection::Third });
+    app.new_drawing(&NewDrawing { name: "DRW".into(), size: SheetSize::A3, orient: Orientation::Landscape, template: true, projection: Projection::Third, format: None });
     let ids: Vec<u32> = app.drw.as_ref().unwrap().data.sheets[0].views.iter().map(|v| v.id).collect();
     app.show_model_dims(&ids);
     app
@@ -161,7 +161,7 @@ fn gdt_annotations_on_a_drawing() {
     // the annotations survive a save / load round trip and export to PDF
     let dir = std::env::temp_dir().join(format!("freo_gdt_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gdt.pfdrw");
+    let path = dir.join("gdt.swdrw");
     app.drw.as_mut().unwrap().path = Some(path.clone());
     app.save_drawing(false);
     let mut b = App::new(None);

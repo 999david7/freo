@@ -32,7 +32,7 @@ impl Format {
     }
     pub fn name(&self) -> &'static str {
         match self {
-            Format::Step => "STEP AP214 (facettiert)",
+            Format::Step => "STEP AP214",
             Format::StlBinary => "STL (binär)",
             Format::StlAscii => "STL (ASCII)",
             Format::Obj => "Wavefront OBJ",
@@ -164,7 +164,10 @@ pub fn write(r: &RegenResult, data: &ModelData, fmt: Format, path: &Path) -> Res
     let e = |x: std::io::Error| x.to_string();
     match fmt {
         Format::Step => {
-            let text = step_text(r, &data.name, &path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
+            let file = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            // exact faces (true cylinders, cones, spheres, tori) where the model allows it,
+            // else the faceted solid
+            let text = crate::model::step_export::step_text(r, &data.name, &file).unwrap_or_else(|| step_text(r, &data.name, &file));
             f.write_all(text.as_bytes()).map_err(e)?;
         }
         Format::StlBinary => {
@@ -314,7 +317,8 @@ pub struct MassProps {
     pub bbox: BBox,
 }
 
-/// Exact polyhedral mass properties via the divergence theorem (tetrahedra from the origin).
+/// Mass properties via the divergence theorem: on the facets (tetrahedra from the origin), with
+/// faces on exact curved surfaces integrated on those surfaces.
 pub fn mass_properties(r: &RegenResult, density: f64) -> MassProps {
     let tris = triangles(r);
     let (mut vol, mut area) = (0.0, 0.0);
@@ -336,6 +340,15 @@ pub fn mass_properties(r: &RegenResult, density: f64) -> MassProps {
         ii[3] += f(0, 1);
         ii[4] += f(1, 2);
         ii[5] += f(2, 0);
+    }
+    // cylinders, cones, spheres and tori integrated on the true surface, not the facets
+    if let Some(x) = crate::model::massprops::exact_integrals(r) {
+        if x.volume.is_finite() && (x.volume - vol).abs() < 0.05 * vol.abs().max(1e-9) {
+            vol = x.volume;
+            area = x.area;
+            c = x.first;
+            ii = x.second;
+        }
     }
     let cog = if vol.abs() > 1e-12 { c / vol } else { V3::ZERO };
     let m = vol * density;

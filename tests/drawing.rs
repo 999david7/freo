@@ -20,7 +20,7 @@ fn block_with_hole() -> ModelData {
     e.depth = Dim::v(20.0);
     m.features.push(feat(10, "Extrude 1", FeatureKind::Extrude(e)));
     let FeatureKind::Hole(mut h) = FeatureKind::new_hole() else { unreachable!() };
-    h.plane = Some(PlaneRef::Face(FaceRef { point: V3::new(0.0, 20.0, 0.0), normal: V3::Y }));
+    h.plane = Some(PlaneRef::Face(FaceRef { point: V3::new(0.0, 20.0, 0.0), normal: V3::Y, owner: None, key: None }));
     h.diameter = Dim::v(16.0);
     h.through_all = true;
     m.features.push(feat(11, "Hole 1", FeatureKind::Hole(h)));
@@ -82,7 +82,7 @@ fn part_drawing(m: ModelData, proj: Projection) -> App {
     let mut app = App::new(None);
     app.data = m;
     app.regenerate(false);
-    app.new_drawing(&NewDrawing { name: "DRW0001".into(), size: SheetSize::A3, orient: Orientation::Landscape, template: true, projection: proj });
+    app.new_drawing(&NewDrawing { name: "DRW0001".into(), size: SheetSize::A3, orient: Orientation::Landscape, template: true, projection: proj, format: None });
     app
 }
 
@@ -268,7 +268,7 @@ fn assembly_drawing_bom_and_balloons() {
     app.data = data.skeleton.clone();
     app.asm = Some(freo::app::assembly::AsmSession::new(data));
     app.asm_regenerate(false);
-    app.new_drawing(&NewDrawing { name: "ASM0001".into(), size: SheetSize::A3, orient: Orientation::Landscape, template: true, projection: Projection::Third });
+    app.new_drawing(&NewDrawing { name: "ASM0001".into(), size: SheetSize::A3, orient: Orientation::Landscape, template: true, projection: Projection::Third, format: None });
     assert!(app.drw.as_ref().unwrap().assembly);
     let rows = app.bom_rows();
     assert_eq!(rows.len(), 4);
@@ -357,7 +357,7 @@ fn drawing_files_round_trip_and_undo() {
         let id = d.take_id();
         d.sheets[0].notes.push(Note { id, pos: V2::new(30.0, 60.0), text: "NOTE 1".into(), leader: None });
     });
-    let path = dir.join("block.pfdrw");
+    let path = dir.join("block.swdrw");
     app.drw.as_mut().unwrap().path = Some(path.clone());
     app.save_drawing(false);
     assert!(!app.drw.as_ref().unwrap().dirty);

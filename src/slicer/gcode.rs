@@ -38,6 +38,8 @@ pub struct Move {
     pub layer: u32,
     /// seconds into the print when this move ends
     pub t: f32,
+    /// extruder (multi-material)
+    pub tool: u8,
 }
 
 impl Move {
@@ -76,6 +78,12 @@ pub struct Stats {
     pub pause_time: f64,
     /// number of pauses and filament changes in the G-code
     pub pauses: usize,
+    /// multi-material tool changes
+    pub tool_changes: usize,
+    /// G2/G3 arcs written (H01)
+    pub arcs: usize,
+    /// extrusions merged into longer ones (H09)
+    pub merged: usize,
 }
 
 pub struct Output {
@@ -182,6 +190,114 @@ enum Op {
     Unretract(f64, f64),
     /// wipe move with retraction
     Wipe([f64; 3], f64, f64),
+    /// tool change to tool n at nozzle temperature (°C)
+    Tool(u8, f64),
+    /// part fan override (None: back to the layer's fan)
+    Fan(Option<f64>),
+    /// pressure advance
+    Pa(f64),
+    /// arc in the XY plane (H01): end, centre, counter-clockwise, e, feed, role, width,
+    /// height and the points it replaces (preview and time estimate)
+    Arc { to: [f64; 3], c: [f64; 2], ccw: bool, e: f64, v: f64, role: Role, w: f64, h: f64, pts: Vec<[f64; 3]> },
+}
+
+/// H09: merges consecutive extrusions of one bead that lie on a line within `tol`.
+fn compress_ops(ops: Vec<Op>, start: [f64; 3], tol: f64) -> (Vec<Op>, usize) {
+    let mut out: Vec<Op> = Vec::with_capacity(ops.len());
+    let mut pos = start;
+    // start of the last extrusion in `out` and the points merged into it
+    let mut run: Option<([f64; 3], Vec<[f64; 3]>)> = None;
+    let mut merged = 0;
+    for op in ops {
+        if let Op::Ext(b, e, v, role, wd, h) = op {
+            if let (Some((a, mid)), Some(Op::Ext(pb, pe, pv, prole, pw, ph))) = (run.as_mut(), out.last_mut()) {
+                let l1 = super::advanced::ir::dist3(*a, *pb);
+                let l2 = super::advanced::ir::dist3(*pb, b);
+                let same = (*pv - v).abs() < 1e-9 && *prole == role && (*pw - wd).abs() < 1e-9 && (*ph - h).abs() < 1e-9;
+                let rate_ok = l1 > 1e-9 && l2 > 1e-9 && ((*pe / l1) - (e / l2)).abs() <= 1e-4 * (e / l2).abs().max(1e-9);
+                if same && rate_ok {
+                    let mut pts = mid.clone();
+                    pts.push(*pb);
+                    if pts.iter().all(|m| super::advanced::motion::collinear(*a, *m, b, tol)) {
+                        *mid = pts;
+                        *pb = b;
+                        *pe += e;
+                        pos = b;
+                        merged += 1;
+                        continue;
+                    }
+                }
+            }
+            run = Some((pos, vec![]));
+            out.push(Op::Ext(b, e, v, role, wd, h));
+            pos = b;
+            continue;
+        }
+        match &op {
+            Op::Travel(b, _) | Op::Wipe(b, ..) => {
+                pos = *b;
+                run = None;
+            }
+            Op::Comment(_) => {}
+            _ => run = None,
+        }
+        out.push(op);
+    }
+    (out, merged)
+}
+
+/// H01: replaces runs of planar extrusions that follow a circle with G2/G3 arcs.
+fn arc_ops(ops: Vec<Op>, start: [f64; 3], tol: f64) -> (Vec<Op>, usize) {
+    let mut out: Vec<Op> = Vec::with_capacity(ops.len());
+    let mut pos = start;
+    let mut i = 0;
+    let mut arcs = 0;
+    let key = |op: &Op| if let Op::Ext(b, e, v, role, wd, h) = op { Some((*b, *e, *v, *role, *wd, *h)) } else { None };
+    while i < ops.len() {
+        let Some((b0, e0, v0, r0, w0, h0)) = key(&ops[i]) else {
+            if let Op::Travel(b, _) | Op::Wipe(b, ..) = &ops[i] {
+                pos = *b;
+            }
+            out.push(ops[i].clone());
+            i += 1;
+            continue;
+        };
+        // the run: same bead, same Z, same extrusion per mm
+        let rate0 = e0 / super::advanced::ir::dist3(pos, b0).max(1e-12);
+        let mut pts = vec![pos, b0];
+        let mut es = vec![e0];
+        let mut j = i + 1;
+        while j < ops.len() {
+            let Some((b, e, v, r, wd, h)) = key(&ops[j]) else { break };
+            let l = super::advanced::ir::dist3(*pts.last().unwrap(), b);
+            if (v - v0).abs() > 1e-9 || r != r0 || (wd - w0).abs() > 1e-9 || (h - h0).abs() > 1e-9 || (b[2] - pos[2]).abs() > 1e-9 || l < 1e-9 || ((e / l) - rate0).abs() > 1e-4 * rate0.abs().max(1e-12) {
+                break;
+            }
+            pts.push(b);
+            es.push(e);
+            j += 1;
+        }
+        let flat = (b0[2] - pos[2]).abs() < 1e-9;
+        let found = if flat && pts.len() >= 4 { super::advanced::motion::fit_arcs(&pts.iter().map(|p| [p[0], p[1]]).collect::<Vec<_>>(), tol) } else { vec![] };
+        let mut k = 0; // index into pts of the current position
+        for a in found {
+            while k < a.from {
+                out.push(Op::Ext(pts[k + 1], es[k], v0, r0, w0, h0));
+                k += 1;
+            }
+            let e: f64 = es[a.from..a.to].iter().sum();
+            out.push(Op::Arc { to: pts[a.to], c: a.center, ccw: a.ccw, e, v: v0, role: r0, w: w0, h: h0, pts: pts[a.from..=a.to].to_vec() });
+            arcs += 1;
+            k = a.to;
+        }
+        while k + 1 < pts.len() {
+            out.push(Op::Ext(pts[k + 1], es[k], v0, r0, w0, h0));
+            k += 1;
+        }
+        pos = *pts.last().unwrap();
+        i = j;
+    }
+    (out, arcs)
 }
 
 struct Writer<'a> {
@@ -194,6 +310,13 @@ struct Writer<'a> {
     trail: Vec<[f64; 3]>,
     /// retraction length of the current calibration band
     retract_override: Option<f64>,
+    /// H07: on layers with per-point Z, travel never cuts diagonally through printed
+    /// material: across at the highest point (plus the clearance over material higher than
+    /// both ends), then straight down
+    safe: Option<f64>,
+    /// highest extrusion on the current layer so far
+    layer_top: f64,
+    tool: u8,
 }
 
 impl Writer<'_> {
@@ -262,6 +385,25 @@ impl Writer<'_> {
         }
         let p = &self.s.printer;
         let q = &self.s.process;
+        if let Some(clear) = self.safe {
+            let ends = self.pos[2].max(z);
+            let over = self.layer_top > ends + 1e-9;
+            if d > 1e-4 && (over || (self.pos[2] - z).abs() > 1e-9) {
+                self.retract(ops, false);
+                let top = if over { self.layer_top + clear } else { ends };
+                let speed = if first_layer { q.first_layer_travel_speed } else { q.travel_speed };
+                if top > self.pos[2] + 1e-9 {
+                    ops.push(Op::Travel([self.pos[0], self.pos[1], top], p.max_z_speed));
+                }
+                ops.push(Op::Travel([to[0], to[1], top], speed));
+                if top > z + 1e-9 {
+                    ops.push(Op::Travel([to[0], to[1], z], p.max_z_speed));
+                }
+                self.pos = [to[0], to[1], z];
+                self.hopped = false;
+                return;
+            }
+        }
         let inside = q.reduce_infill_retraction && !layer.inner.is_empty() && poly::segment_inside(&layer.inner, [self.pos[0], self.pos[1]], to);
         let need = force_retract || (d > p.retract_min_travel && !inside);
         if need {
@@ -511,7 +653,11 @@ pub fn write(plan: &Plan, s: &Settings, thumb: Option<(usize, Vec<u8>)>, now: &s
     // calibration print: the flow of the current band
     let band_flow = std::cell::Cell::new(1.0_f64);
     let e_per = |w: f64, h: f64, flow: f64| bead_area(w, h) * flow * f.flow_ratio * band_flow.get() / fil_area;
-    let mut w = Writer { s, pos: [0.0, 0.0, 0.0], retracted: 0.0, hopped: false, accel: 0.0, trail: vec![], retract_override: None };
+    let mut w = Writer { s, pos: [0.0, 0.0, 0.0], retracted: 0.0, hopped: false, accel: 0.0, trail: vec![], retract_override: None, safe: None, layer_top: 0.0, tool: 0 };
+    let motion = super::advanced::motion::effective(s);
+    let mut pa_now = f64::NAN;
+    let mut done_top = 0.0f64;
+    let (mut merged_total, mut arcs_total) = (0usize, 0usize);
     let calib = s.calibration.as_ref();
     let mut band_now: Option<usize> = None;
     // the start G-code leaves the nozzle somewhere near the front left; travel from there
@@ -542,6 +688,10 @@ pub fn write(plan: &Plan, s: &Settings, thumb: Option<(usize, Vec<u8>)>, now: &s
     for (li, layer) in plan.layers.iter().enumerate() {
         let mut ops: Vec<Op> = vec![];
         let first = li == 0;
+        let layer_start_pos = w.pos;
+        let np_layer = layer.paths.iter().any(|p| !p.ext.z.is_empty());
+        w.safe = if np_layer { Some(motion.safe_clearance.unwrap_or(0.0)) } else { None };
+        w.layer_top = layer.z - layer.h;
         ops.push(Op::Comment(format!(";LAYER_CHANGE\n;Z:{}\n;HEIGHT:{}", template::fmt_num(layer.z), template::fmt_num(layer.h))));
         if !p.layer_gcode.trim().is_empty() {
             let mut lv = v.clone();
@@ -629,6 +779,22 @@ pub fn write(plan: &Plan, s: &Settings, thumb: Option<(usize, Vec<u8>)>, now: &s
             ops.push(Op::Travel(back, p.max_z_speed));
             w.pos = back;
         }
+        // B10: the next object – up above everything printed so far, across, then down
+        if li > 0 && layer.object != plan.layers[li - 1].object {
+            w.retract(&mut ops, false);
+            let top = (done_top + 2.0 + motion.safe_clearance.unwrap_or(0.0)).min(p.height);
+            ops.push(Op::Comment(format!(";OBJECT {}", layer.object + 1)));
+            if top > w.pos[2] {
+                ops.push(Op::Travel([w.pos[0], w.pos[1], top], p.max_z_speed));
+            }
+            if let Some(first_path) = layer.paths.first() {
+                let st = first_path.start();
+                ops.push(Op::Travel([st[0], st[1], top.max(w.pos[2])], q.travel_speed));
+                w.pos = [st[0], st[1], top.max(w.pos[2])];
+            }
+            w.hopped = false;
+        }
+        done_top = done_top.max(layer.paths.iter().flat_map(|p| p.ext.z.iter()).fold(layer.z, |m, z| m.max(*z)));
         // layer change
         if p.retract_on_layer_change && li > 0 {
             w.retract(&mut ops, true);
@@ -637,12 +803,35 @@ pub fn write(plan: &Plan, s: &Settings, thumb: Option<(usize, Vec<u8>)>, now: &s
         for path in &layer.paths {
             let start = path.start();
             let z = layer.z;
+            // multi-material: change the tool before travelling to the path
+            if path.ext.tool != w.tool {
+                w.retract(&mut ops, false);
+                let ft = super::advanced::tools::filament_of(s, path.ext.tool);
+                ops.push(Op::Tool(path.ext.tool, if first { ft.nozzle_temp_first } else { ft.nozzle_temp }));
+                w.tool = path.ext.tool;
+                cur_role = None;
+            }
+            let ft = super::advanced::tools::filament_of(s, path.ext.tool);
+            // extrusion of this tool's filament relative to the profile's
+            let tool_k = (ft.flow_ratio / f.flow_ratio) * (fil_area / ft.area().max(1e-9));
+            if !motion.pa.is_empty() {
+                let pa = super::advanced::motion::pa_at(&motion.pa, bead_area(path.width, path.height) * path.speed);
+                if !(pa - pa_now).abs().le(&0.002) {
+                    ops.push(Op::Pa(pa));
+                    pa_now = pa;
+                }
+            }
+            let boost = motion.dynamic_cooling && path.role.is_wall() && path.len() < 20.0 && li as u32 >= f.fan_off_layers;
+            if boost {
+                ops.push(Op::Fan(Some(f.fan_max)));
+            }
             if path.spiral {
                 // a spiral layer starts where the last one ended, already at its height
                 let z0 = prev_z;
                 w.travel(&mut ops, start, z0, layer, first, false);
                 w.before_extrude(&mut ops, z0);
             } else {
+                let z = path.ext.z.first().copied().unwrap_or(z);
                 w.travel(&mut ops, start, z, layer, first, false);
                 w.before_extrude(&mut ops, z);
             }
@@ -655,11 +844,42 @@ pub fn write(plan: &Plan, s: &Settings, thumb: Option<(usize, Vec<u8>)>, now: &s
                 w.accel = path.accel;
                 ops.push(Op::Accel(path.accel));
             }
+            if !path.ext.is_plain() {
+                // advanced path: per-point Z, width, height and flow. Extrusion from the
+                // spatial length and the local bead cross-section (advanced::ir).
+                let smp = super::advanced::ir::samples(path, layer.z);
+                w.trail.clear();
+                w.trail.push(w.pos);
+                for k in 1..smp.len() {
+                    let (a, b) = (&smp[k - 1], &smp[k]);
+                    let l = super::advanced::ir::dist3(a.p, b.p);
+                    if l < 1e-6 {
+                        continue;
+                    }
+                    let vol = super::advanced::ir::segment_volume(a, b);
+                    let e = vol * f.flow_ratio * band_flow.get() / fil_area * tool_k;
+                    let (wd, hh) = (0.5 * (a.w + b.w), 0.5 * (a.h + b.h));
+                    // the hot end's volumetric limit applies to the real cross-section
+                    let mut v = path.speed;
+                    let rate = vol / l;
+                    if f.max_volumetric > 0.0 && rate > 1e-9 {
+                        v = v.min(f.max_volumetric / rate).max(1.0);
+                    }
+                    ops.push(Op::Ext(b.p, e, v, path.role, wd, hh));
+                    w.layer_top = w.layer_top.max(b.p[2]);
+                    w.pos = b.p;
+                    w.trail.push(w.pos);
+                }
+                if boost {
+                    ops.push(Op::Fan(None));
+                }
+                continue;
+            }
             let mut pts = path.pts.clone();
             if path.closed {
                 pts.push(path.pts[0]);
             }
-            let e_mm = e_per(path.width, path.height, path.flow);
+            let e_mm = e_per(path.width, path.height, path.flow) * tool_k;
             let total = path.len().max(1e-9);
             let mut run = 0.0;
             w.trail.clear();
@@ -673,9 +893,23 @@ pub fn write(plan: &Plan, s: &Settings, thumb: Option<(usize, Vec<u8>)>, now: &s
                 run += l;
                 let z = if path.spiral { prev_z + (layer.z - prev_z) * (run / total) } else { layer.z };
                 ops.push(Op::Ext([b[0], b[1], z], l * e_mm, path.speed, path.role, path.width, path.height));
+                w.layer_top = w.layer_top.max(z);
                 w.pos = [b[0], b[1], z];
                 w.trail.push(w.pos);
             }
+            if boost {
+                ops.push(Op::Fan(None));
+            }
+        }
+        if motion.compress {
+            let (o, m) = compress_ops(ops, layer_start_pos, 0.005);
+            ops = o;
+            merged_total += m;
+        }
+        if let Some(tol) = motion.arcs {
+            let (o, a) = arc_ops(ops, layer_start_pos, tol);
+            ops = o;
+            arcs_total += a;
         }
         // fan for the layer, from its estimated time (applied below with the slowdown)
         layer_ops.push(ops);
@@ -706,6 +940,18 @@ pub fn write(plan: &Plan, s: &Settings, thumb: Option<(usize, Vec<u8>)>, now: &s
                     blocks.push(Block { len: *e, v: *v, accel: 5000.0, dir: [0.0; 3], e_only: true });
                     is_ext.push(false);
                 }
+                Op::Arc { pts, v, .. } => {
+                    for k in 1..pts.len() {
+                        let (a, b) = (pts[k - 1], pts[k]);
+                        let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                        let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                        if l > 1e-9 {
+                            blocks.push(Block { len: l, v: *v, accel: acc, dir: [d[0] / l, d[1] / l, d[2] / l], e_only: false });
+                            is_ext.push(true);
+                        }
+                    }
+                    pos = *pts.last().unwrap();
+                }
                 _ => {}
             }
         }
@@ -724,7 +970,7 @@ pub fn write(plan: &Plan, s: &Settings, thumb: Option<(usize, Vec<u8>)>, now: &s
             let want = (f.slow_down_layer_time - other).max(ext);
             let k = ext / want;
             for op in ops.iter_mut() {
-                if let Op::Ext(_, _, v, ..) = op {
+                if let Op::Ext(_, _, v, ..) | Op::Arc { v, .. } = op {
                     *v = (*v * k).max(f.slow_down_min_speed.min(*v));
                 }
             }
@@ -745,7 +991,7 @@ pub fn write(plan: &Plan, s: &Settings, thumb: Option<(usize, Vec<u8>)>, now: &s
         };
         fan_layer[li] = fan.clamp(0.0, 1.0);
         for op in ops.iter().rev() {
-            if let Op::Ext(b, ..) | Op::Travel(b, _) | Op::Wipe(b, ..) = op {
+            if let Op::Ext(b, ..) | Op::Travel(b, _) | Op::Wipe(b, ..) | Op::Arc { to: b, .. } = op {
                 start = *b;
                 break;
             }
@@ -762,6 +1008,7 @@ pub fn write(plan: &Plan, s: &Settings, thumb: Option<(usize, Vec<u8>)>, now: &s
     let mut fan_now = -1.0;
     let mut feed_now = -1.0;
     let mut role_now = Role::OuterWall;
+    let mut tool_now = 0u8;
     let mut stats = Stats { layers: plan.layers.len(), max_z: plan.max_z, ..Default::default() };
     let x = |v: f64, k: usize| template::fmt_num(((v + off[k]) * 1000.0).round() / 1000.0);
     let zf = |v: f64| template::fmt_num((v * 1000.0).round() / 1000.0);
@@ -842,6 +1089,7 @@ pub fn write(plan: &Plan, s: &Settings, thumb: Option<(usize, Vec<u8>)>, now: &s
                         e: *e as f32,
                         layer: li as u32,
                         t: 0.0,
+                        tool: tool_now,
                     });
                     *stats.role_filament.entry(*role).or_insert(0.0) += e;
                     stats.filament_mm += e;
@@ -890,10 +1138,76 @@ pub fn write(plan: &Plan, s: &Settings, thumb: Option<(usize, Vec<u8>)>, now: &s
                         e: e as f32,
                         layer: li as u32,
                         t: 0.0,
+                        tool: tool_now,
                     });
                     blocks.push(Block { len: l, v: *v, accel: acc, dir: [d[0] / l, d[1] / l, d[2] / l], e_only: false });
                     block_move.push(Some(moves.len() - 1));
                     pos = *b;
+                }
+                Op::Tool(t, temp) => {
+                    let _ = writeln!(body, ";TOOLCHANGE T{}", t);
+                    let _ = writeln!(body, "M104 T{} S{}", t, template::fmt_num(*temp));
+                    let _ = writeln!(body, "T{}", t);
+                    let _ = writeln!(body, "M109 T{} S{}", t, template::fmt_num(*temp));
+                    tool_now = *t;
+                    stats.tool_changes += 1;
+                }
+                Op::Fan(want) => {
+                    let base = if matches!(role_now, Role::Bridge | Role::OverhangWall) && (li as u32) >= f.fan_off_layers { base_fan.max(f.overhang_fan) } else { base_fan };
+                    let want = want.unwrap_or(base).clamp(0.0, 1.0);
+                    if (want - fan_now).abs() > 1e-3 {
+                        let _ = writeln!(body, "M106 S{}", (want * 255.0).round() as i32);
+                        fan_now = want;
+                    }
+                }
+                Op::Pa(k) => {
+                    let k = template::fmt_num((k * 10000.0).round() / 10000.0);
+                    let _ = match p.flavor {
+                        Flavor::Klipper => writeln!(body, "SET_PRESSURE_ADVANCE ADVANCE={}", k),
+                        Flavor::Marlin => writeln!(body, "M900 K{}", k),
+                        Flavor::RepRapFirmware => writeln!(body, "M572 D0 S{}", k),
+                        // gated off (the firmware compensates itself)
+                        Flavor::Bambu => Ok(()),
+                    };
+                }
+                Op::Arc { to, c, ccw, e, v, role, w: wd, h, pts } => {
+                    let mut line = format!("{} X{} Y{} I{} J{}", if *ccw { "G3" } else { "G2" }, x(to[0], 0), x(to[1], 1), template::fmt_num(((c[0] - pos[0]) * 1000.0).round() / 1000.0), template::fmt_num(((c[1] - pos[1]) * 1000.0).round() / 1000.0));
+                    let _ = write!(line, " E{}", ef(*e));
+                    if (v - feed_now).abs() > 1e-6 {
+                        let _ = write!(line, " F{}", (v * 60.0).round() as i64);
+                        feed_now = *v;
+                    }
+                    let _ = writeln!(body, "{}", line);
+                    let total: f64 = pts.windows(2).map(|q| super::advanced::ir::dist3(q[0], q[1])).sum::<f64>().max(1e-12);
+                    for k in 1..pts.len() {
+                        let (a, b) = (pts[k - 1], pts[k]);
+                        let l = super::advanced::ir::dist3(a, b);
+                        if l < 1e-9 {
+                            continue;
+                        }
+                        moves.push(Move {
+                            a: [a[0] as f32, a[1] as f32, a[2] as f32],
+                            b: [b[0] as f32, b[1] as f32, b[2] as f32],
+                            kind: Kind::Extrude,
+                            role: *role,
+                            width: *wd as f32,
+                            height: *h as f32,
+                            speed: *v as f32,
+                            fan: fan_now.max(0.0) as f32,
+                            temp: temp_of(li) as f32,
+                            e: (e * l / total) as f32,
+                            layer: li as u32,
+                            t: 0.0,
+                            tool: tool_now,
+                        });
+                        let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                        blocks.push(Block { len: l, v: *v, accel: acc, dir: [d[0] / l, d[1] / l, d[2] / l], e_only: false });
+                        block_move.push(Some(moves.len() - 1));
+                    }
+                    *stats.role_filament.entry(*role).or_insert(0.0) += e;
+                    stats.filament_mm += e;
+                    stats.arcs += 1;
+                    pos = *to;
                 }
                 Op::Retract(e, v) | Op::Unretract(e, v) => {
                     let sign = if matches!(op, Op::Retract(..)) { -1.0 } else { 1.0 };
@@ -913,6 +1227,7 @@ pub fn write(plan: &Plan, s: &Settings, thumb: Option<(usize, Vec<u8>)>, now: &s
                         e: (sign * e) as f32,
                         layer: li as u32,
                         t: 0.0,
+                        tool: tool_now,
                     });
                     blocks.push(Block { len: *e, v: *v, accel: 5000.0, dir: [0.0; 3], e_only: true });
                     block_move.push(Some(moves.len() - 1));
@@ -956,6 +1271,8 @@ pub fn write(plan: &Plan, s: &Settings, thumb: Option<(usize, Vec<u8>)>, now: &s
     }
     let _ = last_move;
     stats.pause_time = acc_wait;
+    stats.merged = merged_total;
+    let _ = arcs_total;
     stats.pauses = pauses;
     stats.time = clock + acc_wait;
     stats.layer_time = layer_time;
@@ -1065,6 +1382,9 @@ pub fn write(plan: &Plan, s: &Settings, thumb: Option<(usize, Vec<u8>)>, now: &s
         ("sparse_infill_density", format!("{}%", template::fmt_num(q.infill_density * 100.0))),
         ("sparse_infill_pattern", q.infill_pattern.name().to_string()),
         ("enable_support", (q.support as i32).to_string()),
+        ("support_type", q.support_style.orca().0.to_string()),
+        ("support_style", q.support_style.orca().1.to_string()),
+        ("support_base_pattern", q.support_pattern.orca().to_string()),
         ("spiral_mode", (q.spiral_vase as i32).to_string()),
     ] {
         let _ = writeln!(out, "; {} = {}", k, val);

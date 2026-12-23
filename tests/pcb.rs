@@ -343,7 +343,7 @@ fn board_as_freo_part_and_assembly() {
     assert!(parts.faces.len() > 20);
     // only through-hole leads go below the board top: they end 1.5 mm under the board
     let ymin = parts.faces.iter().flat_map(|f| f.v.iter().map(|v| v[1])).fold(f32::MAX, f32::min);
-    assert!(ymin >= -1.5 - 1e-3 && ymin < 0.0, "{}", ymin);
+    assert!((-1.5 - 1e-3..0.0).contains(&ymin), "{}", ymin);
     // every triangle faces outwards consistently with its normals
     for f in &parts.faces {
         for t in &f.t {

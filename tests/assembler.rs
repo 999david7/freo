@@ -149,7 +149,7 @@ fn assemble_board_and_hardware_cancel_undo_save_and_reopen() {
     app.do_undo();
     assert!(app.asm.as_ref().unwrap().data.part("Controller").is_none());
     app.do_redo();
-    let path = std::env::temp_dir().join(format!("freo-assembler-{}.pfasm", std::process::id()));
+    let path = std::env::temp_dir().join(format!("freo-assembler-{}.swasm", std::process::id()));
     app.asm_save_to(path.clone());
     let mut other = App::new(None);
     other.load(path.clone());
@@ -277,7 +277,7 @@ fn batch_import_snap_and_restore_contacts() {
         .iter()
         .take(3)
         .map(|p| {
-            let path = dir.join(format!("{}.pfprt", p.data.name));
+            let path = dir.join(format!("{}.swprt", p.data.name));
             std::fs::write(&path, serde_json::to_vec(&p.data).unwrap()).unwrap();
             path
         })
@@ -304,7 +304,7 @@ fn batch_import_snap_and_restore_contacts() {
     click_model(&mut app, V3::new(12.0, 75.0, 6.0));
     app.place_finish();
     assert_eq!(app.asm.as_ref().unwrap().data.components.len(), 3);
-    let path = dir.join("test.pfasm");
+    let path = dir.join("test.swasm");
     app.asm_save_to(path.clone());
     app.asm_load(path);
     let a = app.asm.as_ref().unwrap();

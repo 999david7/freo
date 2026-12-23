@@ -7,9 +7,15 @@
 //! tessellated into it watertight and with the same face tags, and the builders fall back to
 //! the polygon generators whenever a profile has no exact form yet.
 
+pub mod blend;
+pub mod boolean;
 pub mod geom;
+pub mod heal;
 pub mod make;
+pub mod offset;
+pub mod primitives;
 pub mod profile;
+pub mod query;
 pub mod tess;
 pub mod topo;
 

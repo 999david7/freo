@@ -276,7 +276,7 @@ pub fn svg(w: f64, h: f64, prims: &[Prim]) -> String {
 }
 
 fn dxf_text(s: &str) -> String {
-    let s = s.replace('⌀', "%%c").replace('Ø', "%%c").replace('°', "%%d").replace('±', "%%p");
+    let s = s.replace(['⌀', 'Ø'], "%%c").replace('°', "%%d").replace('±', "%%p");
     // R12 text is 8-bit; write other non-ASCII characters (umlauts, ß) as \U+XXXX escapes.
     s.chars().map(|c| if c.is_ascii() { c.to_string() } else { format!("\\U+{:04X}", c as u32) }).collect()
 }

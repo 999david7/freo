@@ -53,6 +53,10 @@ pub enum SheetOp {
     Form(FormDef),
     /// Abwicklung: shows the whole part flat
     FlatPattern,
+    /// Saum: the edge folded back by 180° onto the wall (closed with gap 0, open otherwise)
+    Hem(HemDef),
+    /// Absatz: two opposite bends that offset the rest of the wall parallel to itself
+    Jog(JogDef),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,6 +170,44 @@ pub struct FlangeDef {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HemDef {
+    pub wall: usize,
+    pub edge: usize,
+    /// overall length of the hem, from the outside of the fold to the end of the folded leg
+    pub length: Dim,
+    /// clear gap between the wall and the folded leg (0: closed hem); inner radius = gap / 2
+    pub gap: Dim,
+    pub inset1: Dim,
+    pub inset2: Dim,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct JogDef {
+    pub wall: usize,
+    /// a point of the first bend line (middle of its bend zone) and the line's direction
+    pub x: Dim,
+    pub y: Dim,
+    pub direction: Dim,
+    /// how far the far part of the wall is moved, measured between the sheet planes
+    pub offset: Dim,
+    /// angle of both bends
+    pub angle: Dim,
+    pub own_radius: bool,
+    pub radius: Dim,
+    /// offset the other side of the line
+    pub flip: bool,
+    /// offset towards −z
+    pub down: bool,
+}
+
+/// Straight run between the two bends of a jog so that the sheet plane is moved by `offset`:
+/// each bend lifts the mid-surface by (r + t/2)(1 − cos θ), the run by L · sin θ.
+pub fn jog_run(offset: f64, angle_deg: f64, r: f64, t: f64) -> f64 {
+    let th = angle_deg.abs().to_radians();
+    (offset - 2.0 * (r + t / 2.0) * (1.0 - th.cos())) / th.sin()
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BendDef {
     pub wall: usize,
     /// a point of the bend line and its direction, in flat coordinates
@@ -217,6 +259,8 @@ impl SheetOp {
             SheetOp::Punch(_) => "Stanzen",
             SheetOp::Form(_) => "Prägen",
             SheetOp::FlatPattern => "Abwicklung",
+            SheetOp::Hem(_) => "Saum",
+            SheetOp::Jog(_) => "Absatz",
         }
     }
     pub fn prefix(&self) -> &'static str {
@@ -229,6 +273,8 @@ impl SheetOp {
             SheetOp::Punch(_) => "Stanzung ",
             SheetOp::Form(_) => "Prägung ",
             SheetOp::FlatPattern => "Abwicklung ",
+            SheetOp::Hem(_) => "Saum ",
+            SheetOp::Jog(_) => "Absatz ",
         }
     }
 }
@@ -277,6 +323,25 @@ impl SheetDef {
                 own_radius: false,
                 radius: Dim::v(2.0),
                 flip: false,
+            }),
+        }
+    }
+    pub fn hem(wall: usize, edge: usize) -> SheetDef {
+        SheetDef { op: SheetOp::Hem(HemDef { wall, edge, length: Dim::v(8.0), gap: Dim::v(0.0), inset1: Dim::v(0.0), inset2: Dim::v(0.0) }) }
+    }
+    pub fn jog(wall: usize) -> SheetDef {
+        SheetDef {
+            op: SheetOp::Jog(JogDef {
+                wall,
+                x: Dim::v(0.0),
+                y: Dim::v(30.0),
+                direction: Dim::v(0.0),
+                offset: Dim::v(10.0),
+                angle: Dim::v(45.0),
+                own_radius: false,
+                radius: Dim::v(2.0),
+                flip: false,
+                down: false,
             }),
         }
     }
@@ -553,69 +618,57 @@ pub fn apply(prev: Option<&SheetBody>, def: &SheetDef, fid: u64, inp: &Inputs) -
     let mut b = prev.cloned().ok_or("Zuerst eine Primärwand erzeugen.")?;
     match &def.op {
         SheetOp::Wall(_) => unreachable!(),
-        SheetOp::Flange(f) => {
-            let reg = b.regions.get(f.wall).ok_or(format!("Die Wand {} gibt es nicht.", f.wall + 1))?;
-            let n_out = reg.outline.len();
-            if f.edge >= n_out {
-                return Err(format!("Die Wand {} hat keine Kante {}.", f.wall + 1, f.edge + 1));
+        SheetOp::Flange(f) => add_flange(&mut b, f, fid, inp, false)?,
+        SheetOp::Hem(h) => {
+            let gap = e(&h.gap)?;
+            if gap < 0.0 {
+                return Err("Der Spalt des Saums darf nicht negativ sein.".into());
             }
-            let a = reg.outline[f.edge];
-            let len = (reg.outline[(f.edge + 1) % n_out] - a).length();
-            if len < 1e-6 {
-                return Err("Die gewählte Kante hat keine Länge.".into());
+            let r = gap / 2.0;
+            let leg = e(&h.length)? - r - b.t;
+            if leg <= 1e-6 {
+                return Err(format!("Der Saum muss länger als Spalt/2 + Blechdicke = {} mm sein.", r + b.t));
             }
-            let d = (reg.outline[(f.edge + 1) % n_out] - a) / len;
-            let n = perp_right(d);
-            if point_in_shapes(&reg.shape, a + d * len * 0.5 + n * 1e-3) {
-                return Err("Ein Flansch braucht eine Außenkante der Wand.".into());
+            let f = FlangeDef {
+                wall: h.wall,
+                edge: h.edge,
+                length: Dim::v(leg),
+                angle: Dim::v(180.0),
+                length_ref: LengthRef::Tangent,
+                own_radius: true,
+                radius: Dim::v(r),
+                inset1: h.inset1.clone(),
+                inset2: h.inset2.clone(),
+                relief: ReliefKind::None,
+                relief_width: Dim::v(0.0),
+                relief_depth: Dim::v(0.0),
+            };
+            add_flange(&mut b, &f, fid, inp, true)?;
+        }
+        SheetOp::Jog(j) => {
+            let ang = e(&j.angle)?;
+            if !(1e-3..=90.0).contains(&ang) {
+                return Err("Der Absatzwinkel muss zwischen 0° und 90° liegen.".into());
             }
-            let ang = e(&f.angle)?;
-            if ang.abs() >= 180.0 {
-                return Err("Der Flanschwinkel muss zwischen −180° und 180° liegen.".into());
+            let r = if j.own_radius { e(&j.radius)? } else { b.r };
+            let off = e(&j.offset)?;
+            let run = jog_run(off, ang, r, b.t);
+            if run < 1e-3 {
+                let min = 2.0 * (r + b.t / 2.0) * (1.0 - ang.to_radians().cos());
+                return Err(format!("Der Versatz muss bei {}° größer als {} mm sein (zwei Biegungen); den Winkel verkleinern.", ang, (min * 1000.0).round() / 1000.0));
             }
-            let r = if f.own_radius { e(&f.radius)? } else { b.r };
-            if r < 0.0 {
-                return Err("Der Biegeradius darf nicht negativ sein.".into());
-            }
-            let (e1, e2) = (e(&f.inset1)?, e(&f.inset2)?);
-            if e1 < 0.0 || e2 < 0.0 || e1 + e2 > len - 1e-3 {
-                return Err("Die Einzüge lassen vom Flansch nichts übrig.".into());
-            }
-            let fl = flange_flat_length(e(&f.length)?, ang, r, b.t, f.length_ref);
-            if fl <= 1e-6 {
-                return Err("Die Flanschlänge ist kürzer als die Biegung.".into());
-            }
+            let s = if j.down { -1.0 } else { 1.0 };
             let ba = bend_allowance(ang, r, b.k, b.t);
-            let (u0, u1) = (e1, len - e2);
-            let zone = if ba > 1e-9 { vec![vec![rect_us(a, d, u0, u1, 0.0, ba)]] } else { vec![] };
-            let p = |u: f64, s: f64| a + d * u + n * s;
-            let outline = vec![p(u0, ba), p(u0, ba + fl), p(u1, ba + fl), p(u1, ba)];
-            let bi = b.bends.len();
-            b.bends.push(Bend { from: f.wall, o: a, d, zone, angle: ang, radius: r, ba, flat: false, fid });
-            b.regions.push(Region { shape: shapes_of(outline.clone()), outline, via: Some(bi), fid });
-            if f.relief != ReliefKind::None {
-                let (w, dep) = (e(&f.relief_width)?, e(&f.relief_depth)?);
-                if w <= 0.0 || dep <= 0.0 {
-                    return Err("Breite und Tiefe des Freistichs müssen positiv sein.".into());
-                }
-                let mut cuts: Shapes = vec![];
-                for (at, side) in [(u0, -1.0), (u1, 1.0)] {
-                    let inset = if side < 0.0 { e1 } else { e2 };
-                    if inset < 1e-9 {
-                        continue;
-                    }
-                    let (ua, ub) = if side < 0.0 { (at - w, at) } else { (at, at + w) };
-                    match f.relief {
-                        ReliefKind::Rect => cuts = poly::union(&cuts, &vec![vec![rect_us(a, d, ua, ub, -dep, 0.01)]]),
-                        _ => {
-                            let s0 = (-dep + w / 2.0).min(0.0);
-                            cuts = poly::union(&cuts, &vec![vec![rect_us(a, d, ua, ub, s0, 0.01)]]);
-                            cuts = poly::union(&cuts, &shapes_of(obround(a + d * ((ua + ub) / 2.0) + n * s0, 0.0, w, 0.0, 12)));
-                        }
-                    }
-                }
-                b.cuts = poly::union(&b.cuts, &cuts);
-            }
+            let al = e(&j.direction)?.to_radians();
+            let d = if j.flip { -V2::new(al.cos(), al.sin()) } else { V2::new(al.cos(), al.sin()) };
+            let p1 = V2::new(e(&j.x)?, e(&j.y)?);
+            let p2 = p1 + perp_right(d) * (ba + run);
+            let bend = |wall: usize, p: V2, a: f64| SheetDef {
+                op: SheetOp::Bend(BendDef { wall, x: Dim::v(p.x), y: Dim::v(p.y), direction: j.direction.clone(), angle: Dim::v(a), own_radius: true, radius: Dim::v(r), flip: j.flip }),
+            };
+            let far = b.regions.len();
+            let b1 = apply(Some(&b), &bend(j.wall, p1, s * ang), fid, inp).map_err(|m| format!("Erste Biegung des Absatzes: {m}"))?;
+            b = apply(Some(&b1), &bend(far, p2, -s * ang), fid, inp).map_err(|m| format!("Zweite Biegung des Absatzes: {m}"))?;
         }
         SheetOp::Bend(bd) => {
             let wall = bd.wall;
@@ -722,6 +775,74 @@ pub fn apply(prev: Option<&SheetBody>, def: &SheetDef, fid: u64, inp: &Inputs) -
         }
     }
     Ok(b)
+}
+
+/// Flansch (and Saum, which may fold by the full 180°).
+fn add_flange(b: &mut SheetBody, f: &FlangeDef, fid: u64, inp: &Inputs, hem: bool) -> Result<(), String> {
+    let e = |d: &Dim| d.eval(inp.vars);
+    let reg = b.regions.get(f.wall).ok_or(format!("Die Wand {} gibt es nicht.", f.wall + 1))?;
+    let n_out = reg.outline.len();
+    if f.edge >= n_out {
+        return Err(format!("Die Wand {} hat keine Kante {}.", f.wall + 1, f.edge + 1));
+    }
+    let a = reg.outline[f.edge];
+    let len = (reg.outline[(f.edge + 1) % n_out] - a).length();
+    if len < 1e-6 {
+        return Err("Die gewählte Kante hat keine Länge.".into());
+    }
+    let d = (reg.outline[(f.edge + 1) % n_out] - a) / len;
+    let n = perp_right(d);
+    if point_in_shapes(&reg.shape, a + d * len * 0.5 + n * 1e-3) {
+        return Err("Ein Flansch braucht eine Außenkante der Wand.".into());
+    }
+    let ang = e(&f.angle)?;
+    if ang.abs() >= 180.0 && !(hem && ang.abs() <= 180.0) {
+        return Err("Der Flanschwinkel muss zwischen −180° und 180° liegen.".into());
+    }
+    let r = if f.own_radius { e(&f.radius)? } else { b.r };
+    if r < 0.0 {
+        return Err("Der Biegeradius darf nicht negativ sein.".into());
+    }
+    let (e1, e2) = (e(&f.inset1)?, e(&f.inset2)?);
+    if e1 < 0.0 || e2 < 0.0 || e1 + e2 > len - 1e-3 {
+        return Err("Die Einzüge lassen vom Flansch nichts übrig.".into());
+    }
+    let fl = flange_flat_length(e(&f.length)?, ang, r, b.t, f.length_ref);
+    if fl <= 1e-6 {
+        return Err("Die Flanschlänge ist kürzer als die Biegung.".into());
+    }
+    let ba = bend_allowance(ang, r, b.k, b.t);
+    let (u0, u1) = (e1, len - e2);
+    let zone = if ba > 1e-9 { vec![vec![rect_us(a, d, u0, u1, 0.0, ba)]] } else { vec![] };
+    let p = |u: f64, s: f64| a + d * u + n * s;
+    let outline = vec![p(u0, ba), p(u0, ba + fl), p(u1, ba + fl), p(u1, ba)];
+    let bi = b.bends.len();
+    b.bends.push(Bend { from: f.wall, o: a, d, zone, angle: ang, radius: r, ba, flat: false, fid });
+    b.regions.push(Region { shape: shapes_of(outline.clone()), outline, via: Some(bi), fid });
+    if f.relief != ReliefKind::None {
+        let (w, dep) = (e(&f.relief_width)?, e(&f.relief_depth)?);
+        if w <= 0.0 || dep <= 0.0 {
+            return Err("Breite und Tiefe des Freistichs müssen positiv sein.".into());
+        }
+        let mut cuts: Shapes = vec![];
+        for (at, side) in [(u0, -1.0), (u1, 1.0)] {
+            let inset = if side < 0.0 { e1 } else { e2 };
+            if inset < 1e-9 {
+                continue;
+            }
+            let (ua, ub) = if side < 0.0 { (at - w, at) } else { (at, at + w) };
+            match f.relief {
+                ReliefKind::Rect => cuts = poly::union(&cuts, &vec![vec![rect_us(a, d, ua, ub, -dep, 0.01)]]),
+                _ => {
+                    let s0 = (-dep + w / 2.0).min(0.0);
+                    cuts = poly::union(&cuts, &vec![vec![rect_us(a, d, ua, ub, s0, 0.01)]]);
+                    cuts = poly::union(&cuts, &shapes_of(obround(a + d * ((ua + ub) / 2.0) + n * s0, 0.0, w, 0.0, 12)));
+                }
+            }
+        }
+        b.cuts = poly::union(&b.cuts, &cuts);
+    }
+    Ok(())
 }
 
 /// Horizontal run of a form's wall per unit of height.

@@ -220,7 +220,7 @@ impl App {
         let mut open = true;
         let mut run = false;
         let st = self.asm.as_mut().unwrap().assembler.strength.as_mut().unwrap();
-        egui::Window::new("Festigkeit prüfen").id(egui::Id::new("asm_strength")).collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
+        open &= dlgkit::Dlg::new("asm_strength", "Festigkeit prüfen").at(egui::pos2(420.0, 200.0)).width(400.0).show(ctx, |ui| {
             ui.strong(&label);
             match &setup {
                 Err(e) => {

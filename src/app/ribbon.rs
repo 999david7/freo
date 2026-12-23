@@ -52,12 +52,20 @@ pub(super) fn paint_brand(ui: &egui::Ui, left: egui::Pos2, icon: &mut Option<egu
 
 pub fn button_bg(ui: &egui::Ui, rect: Rect, resp: &Response, enabled: bool, selected: bool) {
     let p = ui.painter();
-    if selected || (enabled && resp.is_pointer_button_down_on()) {
+    if selected {
         p.rect_filled(rect, 2.0, SEL_BG);
         p.rect_stroke(rect, 2.0, Stroke::new(1.0_f32, SEL_BORDER), StrokeKind::Inside);
-    } else if enabled && resp.hovered() {
-        p.rect_filled(rect, 2.0, HOVER_BG);
-        p.rect_stroke(rect, 2.0, Stroke::new(1.0_f32, HOVER_BORDER), StrokeKind::Inside);
+    } else {
+        flat_bg(p, rect, anim::hover(resp, enabled), anim::press(resp, enabled));
+    }
+}
+
+/// Hover look of a flat button, faded in to `hover` and darkened by `press` (both 0 … 1).
+fn flat_bg(p: &egui::Painter, rect: Rect, hover: f32, press: f32) {
+    let a = hover.max(press);
+    if a > 0.0 {
+        p.rect_filled(rect, 2.0, anim::mix(HOVER_BG, SEL_BG, press).gamma_multiply(a));
+        p.rect_stroke(rect, 2.0, Stroke::new(1.0_f32, anim::mix(HOVER_BORDER, SEL_BORDER, press).gamma_multiply(a)), StrokeKind::Inside);
     }
 }
 
@@ -77,7 +85,8 @@ pub fn large(ui: &mut egui::Ui, icon: Icon, label: &str, enabled: bool, selected
     let tw = lines.iter().map(|l| text_w(ui, l, &font)).fold(0.0f32, f32::max);
     let (rect, resp) = ui.allocate_exact_size(vec2((tw + 14.0).max(50.0), RIB_H), if enabled { Sense::click() } else { Sense::hover() });
     button_bg(ui, rect, &resp, enabled, selected);
-    icons::paint(ui.painter(), Rect::from_center_size(pos2(rect.center().x, rect.top() + 24.0), vec2(32.0, 32.0)), icon, enabled);
+    let ir = Rect::from_center_size(pos2(rect.center().x, rect.top() + 24.0), vec2(32.0, 32.0));
+    icons::paint(ui.painter(), anim::sink(ir, anim::press(&resp, enabled)), icon, enabled);
     let tc = if enabled { TEXT } else { DIM_TEXT };
     for (i, l) in lines.iter().enumerate() {
         ui.painter().text(pos2(rect.center().x, rect.top() + 58.0 + i as f32 * 15.0), Align2::CENTER_CENTER, *l, font.clone(), tc);
@@ -96,15 +105,15 @@ pub fn split(ui: &mut egui::Ui, icon: Icon, label: &str, enabled: bool, selected
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let top = ui.interact(top_r, ui.id().with(("split_top", label)), sense);
     let bot = ui.interact(bot_r, ui.id().with(("split_bot", label)), sense);
-    if selected || (enabled && (top.hovered() || bot.hovered())) {
-        let any = selected || top.is_pointer_button_down_on() || bot.is_pointer_button_down_on();
-        ui.painter().rect_filled(rect, 2.0, if any { SEL_BG } else { HOVER_BG });
-        ui.painter().rect_stroke(rect, 2.0, Stroke::new(1.0_f32, if any { SEL_BORDER } else { HOVER_BORDER }), StrokeKind::Inside);
-        if enabled {
-            ui.painter().line_segment([pos2(rect.left() + 3.0, bot_r.top()), pos2(rect.right() - 3.0, bot_r.top())], Stroke::new(1.0_f32, HOVER_BORDER));
-        }
+    let hover = if selected { 1.0 } else { anim::hover(&top, enabled).max(anim::hover(&bot, enabled)) };
+    let (top_press, bot_press) = (anim::press(&top, enabled), anim::press(&bot, enabled));
+    flat_bg(ui.painter(), rect, hover, if selected { 1.0 } else { top_press.max(bot_press) });
+    if enabled && hover > 0.0 {
+        let line = Stroke::new(1.0_f32, HOVER_BORDER.gamma_multiply(hover));
+        ui.painter().line_segment([pos2(rect.left() + 3.0, bot_r.top()), pos2(rect.right() - 3.0, bot_r.top())], line);
     }
-    icons::paint(ui.painter(), Rect::from_center_size(pos2(rect.center().x, rect.top() + 24.0), vec2(32.0, 32.0)), icon, enabled);
+    let ir = Rect::from_center_size(pos2(rect.center().x, rect.top() + 24.0), vec2(32.0, 32.0));
+    icons::paint(ui.painter(), anim::sink(ir, top_press), icon, enabled);
     let tc = if enabled { TEXT } else { DIM_TEXT };
     for (i, l) in lines.iter().enumerate() {
         ui.painter().text(pos2(rect.center().x, rect.top() + 58.0 + i as f32 * 15.0), Align2::CENTER_CENTER, *l, font.clone(), tc);
@@ -119,7 +128,8 @@ pub fn small(ui: &mut egui::Ui, icon: Icon, label: &str, enabled: bool, selected
     let w = text_w(ui, label, &font) + 32.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 27.0), if enabled { Sense::click() } else { Sense::hover() });
     button_bg(ui, rect, &resp, enabled, selected);
-    icons::paint(ui.painter(), Rect::from_center_size(pos2(rect.left() + 13.0, rect.center().y), vec2(18.0, 18.0)), icon, enabled);
+    let ir = Rect::from_center_size(pos2(rect.left() + 13.0, rect.center().y), vec2(18.0, 18.0));
+    icons::paint(ui.painter(), anim::sink(ir, anim::press(&resp, enabled)), icon, enabled);
     ui.painter().text(pos2(rect.left() + 27.0, rect.center().y), Align2::LEFT_CENTER, label, font, if enabled { TEXT } else { DIM_TEXT });
     resp
 }
@@ -134,11 +144,14 @@ pub fn small_drop(ui: &mut egui::Ui, icon: Icon, label: &str, enabled: bool, sel
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let main = ui.interact(main_r, ui.id().with(("sdrop", label)), sense);
     let arrow = ui.interact(arrow_r, ui.id().with(("sdrop_arrow", label)), sense);
-    if enabled && (main.hovered() || arrow.hovered() || selected) {
-        ui.painter().rect_filled(rect, 2.0, if selected { SEL_BG } else { HOVER_BG });
-        ui.painter().rect_stroke(rect, 2.0, Stroke::new(1.0_f32, if selected { SEL_BORDER } else { HOVER_BORDER }), StrokeKind::Inside);
+    let main_press = anim::press(&main, enabled);
+    if enabled && selected {
+        flat_bg(ui.painter(), rect, 1.0, 1.0);
+    } else {
+        flat_bg(ui.painter(), rect, anim::hover(&main, enabled).max(anim::hover(&arrow, enabled)), main_press.max(anim::press(&arrow, enabled)));
     }
-    icons::paint(ui.painter(), Rect::from_center_size(pos2(rect.left() + 13.0, rect.center().y), vec2(18.0, 18.0)), icon, enabled);
+    let ir = Rect::from_center_size(pos2(rect.left() + 13.0, rect.center().y), vec2(18.0, 18.0));
+    icons::paint(ui.painter(), anim::sink(ir, main_press), icon, enabled);
     let tc = if enabled { TEXT } else { DIM_TEXT };
     ui.painter().text(pos2(rect.left() + 27.0, rect.center().y), Align2::LEFT_CENTER, label, font, tc);
     tri(ui.painter(), pos2(arrow_r.center().x, rect.center().y), tc);
@@ -149,7 +162,8 @@ pub fn small_drop(ui: &mut egui::Ui, icon: Icon, label: &str, enabled: bool, sel
 pub fn icon_button(ui: &mut egui::Ui, icon: Icon, tip: &str, enabled: bool, selected: bool, size: f32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(size + 6.0, size + 6.0), if enabled { Sense::click() } else { Sense::hover() });
     button_bg(ui, rect, &resp, enabled, selected);
-    icons::paint(ui.painter(), Rect::from_center_size(rect.center(), vec2(size, size)), icon, enabled);
+    let ir = Rect::from_center_size(rect.center(), vec2(size, size));
+    icons::paint(ui.painter(), anim::sink(ir, anim::press(&resp, enabled)), icon, enabled);
     resp.on_hover_text(tip)
 }
 
@@ -157,7 +171,8 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon, tip: &str, enabled: bool, sele
 pub fn tiny(ui: &mut egui::Ui, icon: Icon, tip: &str, enabled: bool, selected: bool, drop: bool) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(if drop { 38.0 } else { 28.0 }, 27.0), if enabled { Sense::click() } else { Sense::hover() });
     button_bg(ui, rect, &resp, enabled, selected);
-    icons::paint(ui.painter(), Rect::from_center_size(pos2(rect.left() + 14.0, rect.center().y), vec2(18.0, 18.0)), icon, enabled);
+    let ir = Rect::from_center_size(pos2(rect.left() + 14.0, rect.center().y), vec2(18.0, 18.0));
+    icons::paint(ui.painter(), anim::sink(ir, anim::press(&resp, enabled)), icon, enabled);
     if drop {
         tri(ui.painter(), pos2(rect.right() - 7.0, rect.center().y + 1.0), if enabled { TEXT } else { DIM_TEXT });
     }
@@ -197,8 +212,8 @@ fn group_impl<R>(ui: &mut egui::Ui, title: &str, drop: bool, f: impl FnOnce(&mut
         let (r, resp) = ui.allocate_exact_size(vec2(w, 20.0), if drop { Sense::click() } else { Sense::hover() });
         if drop && ui.memory(|m| m.is_popup_open(group_menu_id(&resp))) {
             ui.painter().rect_filled(r, 0.0, Color32::from_rgb(216, 222, 226));
-        } else if drop && resp.hovered() {
-            ui.painter().rect_filled(r.shrink2(vec2(2.0, 1.0)), 2.0, HOVER_BG);
+        } else {
+            anim::hover_fill(ui.painter(), r.shrink2(vec2(2.0, 1.0)), 2.0, &resp, drop, HOVER_BG);
         }
         let c = pos2(r.center().x - if drop { 7.0 } else { 0.0 }, r.center().y);
         ui.painter().text(c, Align2::CENTER_CENTER, title, font, LABEL);
@@ -231,8 +246,8 @@ pub fn menu_row(ui: &mut egui::Ui, icon: Option<Icon>, label: &str, shortcut: &s
     let p = ui.painter();
     if selected {
         p.rect_filled(rect, 0.0, SEL_BG);
-    } else if enabled && resp.hovered() {
-        p.rect_filled(rect, 0.0, HOVER_BG);
+    } else {
+        anim::hover_fill(p, rect, 0.0, &resp, enabled, HOVER_BG);
     }
     p.line_segment([pos2(rect.left() + 36.0, rect.top()), pos2(rect.left() + 36.0, rect.bottom())], Stroke::new(1.0_f32, Color32::from_rgb(226, 228, 230)));
     if let Some(ic) = icon {
@@ -252,20 +267,14 @@ pub fn check_row(ui: &mut egui::Ui, state: Option<bool>, icon: Option<Icon>, lab
     let w = (text_w(ui, label, &font) + 84.0).max(ui.available_width());
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 32.0), Sense::click());
     let p = ui.painter();
-    if resp.hovered() {
-        p.rect_filled(rect, 0.0, HOVER_BG);
-    }
+    anim::hover_fill(p, rect, 0.0, &resp, true, HOVER_BG);
     p.line_segment([pos2(rect.left() + 40.0, rect.top()), pos2(rect.left() + 40.0, rect.bottom())], Stroke::new(1.0_f32, Color32::from_rgb(226, 228, 230)));
     let b = Rect::from_center_size(pos2(rect.left() + 20.0, rect.center().y), vec2(15.0, 15.0));
     p.rect_filled(b, 1.0, Color32::WHITE);
     p.rect_stroke(b, 1.0, Stroke::new(1.0_f32, Color32::from_rgb(90, 96, 104)), StrokeKind::Inside);
+    let ticked = anim::toggle(ui.ctx(), resp.id.with(label), state == Some(true));
     match state {
-        Some(true) => {
-            p.add(egui::Shape::line(
-                vec![b.left_center() + vec2(3.0, 0.0), b.center_bottom() + vec2(-1.0, -3.5), b.right_top() + vec2(-3.0, 3.0)],
-                Stroke::new(1.8_f32, Color32::from_rgb(40, 44, 50)),
-            ));
-        }
+        Some(_) => anim::tick(p, b, ticked, Color32::from_rgb(40, 44, 50)),
         None => {
             p.add(egui::Shape::convex_polygon(
                 vec![b.left_bottom() + vec2(3.0, -3.0), b.right_top() + vec2(-3.0, 3.0), b.right_bottom() + vec2(-3.0, -3.0)],
@@ -273,7 +282,6 @@ pub fn check_row(ui: &mut egui::Ui, state: Option<bool>, icon: Option<Icon>, lab
                 Stroke::NONE,
             ));
         }
-        Some(false) => {}
     }
     let x = if let Some(ic) = icon {
         icons::paint(p, Rect::from_center_size(pos2(rect.left() + 60.0, rect.center().y), vec2(20.0, 20.0)), ic, true);
@@ -429,6 +437,12 @@ pub fn menu_item(ui: &mut egui::Ui, icon: Icon, label: &str, enabled: bool) -> b
     menu_entry(ui, icon, label, enabled, false).clicked()
 }
 
+/// `menu_item` with the key of its command at the right.
+pub fn menu_key(ui: &mut egui::Ui, icon: Icon, label: &str, act: keymap::Act, enabled: bool) -> bool {
+    let key = navinput::hint(ui.ctx(), act);
+    menu_row(ui, Some(icon), label, &key, enabled, false).clicked()
+}
+
 /// Paints the ribbon body gradient behind the current panel.
 pub fn ribbon_background(ui: &egui::Ui) {
     let r = ui.max_rect().expand(8.0);
@@ -447,6 +461,22 @@ fn popup_menu<R>(ui: &egui::Ui, id: egui::Id, resp: &Response, f: impl FnOnce(&m
         menu_spacing(ui);
         f(ui)
     })
+}
+
+/// Takes the clicks meant for what was drawn in `ui` so far, without changing its look: the
+/// second click of a double click that opened a ribbon must not hit the button now in its place.
+pub fn shield(ui: &mut egui::Ui) {
+    let id = ui.id().with("shield");
+    ui.interact(ui.min_rect(), id, Sense::click());
+    super::ui::no_hand(ui.ctx(), id);
+}
+
+/// Background of a tab in the strip: the opened tab lights up. The one left is dark at once,
+/// like its text, which would be light on light while it fades.
+fn tab_bg(p: &egui::Painter, rect: Rect, label: &str, active: bool, resp: &Response) {
+    let on = anim::toggle(&resp.ctx, egui::Id::new(("tab_bg", label)), active);
+    let on = if active { on } else { 0.0 };
+    p.rect_filled(rect, 0.0, anim::mix(anim::mix(TAB_BG, TAB_HOVER, anim::hover(resp, true)), RIB_TOP, on));
 }
 
 impl App {
@@ -517,6 +547,7 @@ impl App {
             } else {
                 match self.drw.as_ref().filter(|d| d.active) {
                     Some(d) => format!("{} (Aktiv){} - SolidWork", d.data.name, if d.dirty { " *" } else { "" }),
+                    None if matches!(self.tab, Tab::Pcb | Tab::Draft2d) => format!("{} (Aktiv) - SolidWork", self.shown_name()),
                     None => format!("{} (Aktiv){}{} - SolidWork", self.data.name, if self.dirty { " *" } else { "" }, within),
                 }
             };
@@ -530,17 +561,17 @@ impl App {
                 let busy = self.busy();
                 let home = self.creo.home;
                 let qa = |app: &App, id: &str| app.creo.hm.qa_shown(id);
-                if qa(self, "new") && icon_button(ui, Icon::New, "Neu (⌘N)", true, false, 18.0).clicked() {
+                if qa(self, "new") && icon_button(ui, Icon::New, &navinput::tip(ui.ctx(), "Neu", keymap::Act::New), true, false, 18.0).clicked() {
                     self.confirm_new();
                 }
-                if qa(self, "save") && icon_button(ui, Icon::Save, "Speichern (⌘S)", !home, false, 18.0).clicked() {
+                if qa(self, "save") && icon_button(ui, Icon::Save, &navinput::tip(ui.ctx(), "Speichern", keymap::Act::Save), !home, false, 18.0).clicked() {
                     self.trail("save");
                     self.save(false);
                 }
-                if qa(self, "export") && icon_button(ui, Icon::Export, "Kopie speichern / Exportieren (STL, OBJ, STEP, 3MF ...) ⇧⌘E", !home && !self.drawing_active(), false, 18.0).clicked() {
+                if qa(self, "export") && icon_button(ui, Icon::Export, &navinput::tip(ui.ctx(), "Kopie speichern / Exportieren als STL, OBJ, STEP, 3MF …", keymap::Act::Export), !home && !self.drawing_active(), false, 18.0).clicked() {
                     self.export_dialog(None);
                 }
-                if qa(self, "open") && icon_button(ui, Icon::Open, "Öffnen (⌘O)", true, false, 18.0).clicked() {
+                if qa(self, "open") && icon_button(ui, Icon::Open, &navinput::tip(ui.ctx(), "Öffnen", keymap::Act::Open), true, false, 18.0).clicked() {
                     self.open();
                 }
                 let drw = self.drw.as_ref().filter(|d| d.active).map(|d| (!d.undo.is_empty(), !d.redo.is_empty()));
@@ -554,7 +585,7 @@ impl App {
                         (None, None, _) => (!self.undo.is_empty() && !busy, !self.redo.is_empty() && !busy),
                     }
                 };
-                if qa(self, "undo") && icon_button(ui, Icon::Undo, "Rückgängig (⌘Z)", cu, false, 18.0).clicked() {
+                if qa(self, "undo") && icon_button(ui, Icon::Undo, &navinput::tip(ui.ctx(), "Rückgängig", keymap::Act::Undo), cu, false, 18.0).clicked() {
                     if drw.is_some() {
                         self.drw_undo(false)
                     } else if let Some(s) = &mut self.sketch {
@@ -563,7 +594,7 @@ impl App {
                         self.do_undo()
                     }
                 }
-                if qa(self, "redo") && icon_button(ui, Icon::Redo, "Wiederholen (⇧⌘Z)", cr, false, 18.0).clicked() {
+                if qa(self, "redo") && icon_button(ui, Icon::Redo, &navinput::tip(ui.ctx(), "Wiederholen", keymap::Act::Redo), cr, false, 18.0).clicked() {
                     if drw.is_some() {
                         self.drw_undo(true)
                     } else if let Some(s) = &mut self.sketch {
@@ -572,7 +603,7 @@ impl App {
                         self.do_redo()
                     }
                 }
-                if qa(self, "regen") && icon_button(ui, Icon::Regenerate, "Regenerieren (⌘G)", !home, false, 18.0).clicked() {
+                if qa(self, "regen") && icon_button(ui, Icon::Regenerate, &navinput::tip(ui.ctx(), "Regenerieren", keymap::Act::Regen), !home, false, 18.0).clicked() {
                     self.trail("regenerate");
                     if drw.is_some() {
                         if let Some(d) = &mut self.drw {
@@ -606,22 +637,24 @@ impl App {
             self.say("Zuerst das aktive KE abschließen.", MsgKind::Warning);
             return;
         }
-        let asm = self.in_asm();
-        let drw = self.drawing_active();
-        self.new_dialog = Some(super::assembly::NewDialog { draft: false, idea: false,
-            assembly: asm && !drw,
-            drawing: drw,
-            name: if drw {
-                "drw0002".into()
-            } else if asm {
-                "asm0001".into()
-            } else {
-                "prt0001".into()
-            },
-            common: String::new(),
-            template: true,
-            focus: true,
-        });
+        use super::assembly::{NewDialog, NewKind, NewSource};
+        // the kind of thing being worked on now
+        let kind = match self.tab {
+            _ if self.idea.as_ref().is_some_and(|i| i.data.book.is_some()) => NewKind::Notebook,
+            _ if self.idea.is_some() => NewKind::Idea,
+            _ if self.format.is_some() => NewKind::Format,
+            _ if self.drawing_active() => NewKind::Drawing,
+            Tab::Print => NewKind::Slicer,
+            Tab::Cnc => NewKind::Cnc,
+            Tab::Pcb => NewKind::Pcb,
+            Tab::Mould => NewKind::Mould,
+            Tab::Draft2d => NewKind::Draft2d,
+            _ if self.in_asm() => NewKind::Assembly,
+            _ => NewKind::Part,
+        };
+        let mut d = NewDialog::new(kind);
+        d.spec.source = if self.new_has_part() { NewSource::OpenModel } else { NewSource::File };
+        self.new_dialog = Some(d);
     }
 
     /// File ▸ Close: closes the drawing, returns to the assembly from an opened component,
@@ -639,11 +672,11 @@ impl App {
             self.say("Zuerst das aktive KE abschließen.", MsgKind::Warning);
             return;
         }
-        if self.confirm_discard() {
-            self.trail("close");
-            self.remember_in_session();
-            self.go_home();
-        }
+        self.discard_then(|app| {
+            app.trail("close");
+            app.remember_in_session();
+            app.go_home();
+        });
     }
 
     // ---------------- tab strip ----------------
@@ -657,19 +690,17 @@ impl App {
         } else if parent {
             Color32::from_rgb(105, 114, 120)
         } else {
-            Color32::from_rgb(150, 214, 120)
+            super::themes::tab_light()
         };
         let mut job = egui::text::LayoutJob::default();
         job.append(label, 0.0, egui::TextFormat { font_id: font, color: col, italics: true, ..Default::default() });
         let galley = ui.fonts(|f| f.layout_job(job));
         let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + pad, 32.0), if parent { Sense::hover() } else { Sense::click() });
         let p = ui.painter();
-        if active {
-            p.rect_filled(rect, 0.0, RIB_TOP);
-        } else if parent {
+        if parent {
             p.rect_filled(rect, 0.0, Color32::from_rgb(196, 202, 205));
-        } else if resp.hovered() {
-            p.rect_filled(rect, 0.0, TAB_HOVER);
+        } else {
+            tab_bg(p, rect, label, active, &resp);
         }
         p.galley(rect.center() - galley.size() / 2.0, galley, col);
         resp
@@ -680,15 +711,11 @@ impl App {
         let w = text_w(ui, label, &font) + pad;
         let (rect, resp) = ui.allocate_exact_size(vec2(w, 32.0), Sense::click());
         let p = ui.painter();
-        if active {
-            p.rect_filled(rect, 0.0, RIB_TOP);
-        } else if resp.hovered() {
-            p.rect_filled(rect, 0.0, TAB_HOVER);
-        }
+        tab_bg(p, rect, label, active, &resp);
         let col = if active {
-            ACCENT
+            super::themes::accent()
         } else if accent {
-            Color32::from_rgb(150, 214, 120)
+            super::themes::tab_light()
         } else {
             TAB_TEXT
         };
@@ -736,7 +763,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 let (r, resp) = ui.allocate_exact_size(vec2(78.0, 32.0), Sense::click());
-                ui.painter().rect_filled(r, 0.0, if resp.hovered() || self.file_menu { Color32::from_rgb(110, 202, 78) } else { FILE_GREEN });
+                ui.painter().rect_filled(r, 0.0, anim::mix(super::themes::file_tab(), super::themes::tint(Color32::from_rgb(110, 202, 78)), if self.file_menu { 1.0 } else { anim::hover(&resp, true) }));
                 ui.painter().text(r.center(), Align2::CENTER_CENTER, "Datei", FontId::proportional(14.0), Color32::WHITE);
                 if resp.clicked() {
                     self.file_menu = !self.file_menu;
@@ -757,12 +784,13 @@ impl App {
                 let parent_tab = if ctx_name.is_some() && self.sketch.is_some() && !self.creo.home && !self.drawing_active() { self.feature_tab_name() } else { None };
                 // like Creo, tabs get narrower when the contextual tabs need the room
                 let font = FontId::proportional(14.0);
-                let d2_tabs: &[&str] = if self.d2.open { &["2D-Konstruktion", "Parametrisch", "Blatt"] } else { &[] };
+                let d2_tabs: Vec<&str> = if self.d2.open { super::draft2d::catalog::PAGES.iter().map(|p| p.1).collect() } else { Vec::new() };
                 let labels: Vec<&str> = tabs.iter().map(|t| t.1).chain(ctx_name.as_deref()).chain(parent_tab.as_deref()).chain(d2_tabs.iter().copied()).collect();
                 let text: f32 = labels.iter().map(|l| text_w(ui, l, &font)).sum();
                 let pad = ((full.width() - 78.0 - 150.0 - text) / labels.len() as f32).clamp(6.0, 44.0);
                 for (t, n) in &tabs {
-                    let on = self.tab == *t || (matches!(self.tab, Tab::Print | Tab::Cnc | Tab::Pcb | Tab::Mould) && *t == Tab::Tools);
+                    // inside a tool, the tab it was opened from stays lit: clicking it (like "schließen") goes back
+                    let on = self.tab == *t || (matches!(self.tab, Tab::Print | Tab::Cnc | Tab::Pcb | Tab::Mould) && self.tool_return.unwrap_or(Tab::Tools) == *t);
                     if Self::tab_button(ui, n, on && !self.creo.ribbon_min_hidden(), false, pad).clicked() {
                         if self.creo.ribbon_min {
                             self.creo.peek = !(self.tab == *t && self.creo.peek);
@@ -772,8 +800,7 @@ impl App {
                 }
                 // 2D-Konstruktion: its ribbon pages as contextual tabs, as long as it is open
                 if self.d2.open {
-                    use super::draft2d::D2Page;
-                    for (page, label) in [(D2Page::Start, "2D-Konstruktion"), (D2Page::Param, "Parametrisch"), (D2Page::Blatt, "Blatt")] {
+                    for &(page, label) in super::draft2d::catalog::PAGES {
                         let active = self.tab == Tab::Draft2d && self.d2.page == page;
                         if Self::ctx_tab_button(ui, label, active, false, pad).clicked() {
                             self.tab = Tab::Draft2d;
@@ -797,9 +824,7 @@ impl App {
                     let white = Color32::from_rgb(236, 238, 238);
                     let chrome = |ui: &mut egui::Ui, tip: &str, draw: &dyn Fn(&egui::Painter, egui::Pos2)| -> Response {
                         let (r, resp) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
-                        if resp.hovered() {
-                            ui.painter().rect_filled(r.shrink(2.0), 2.0, TAB_HOVER);
-                        }
+                        anim::hover_fill(ui.painter(), r.shrink(2.0), 2.0, &resp, true, TAB_HOVER);
                         draw(ui.painter(), r.center());
                         resp.on_hover_text(tip)
                     };
@@ -810,7 +835,7 @@ impl App {
                     {
                         self.windows.controls = true;
                     }
-                    if chrome(ui, "Einstellungen (⌘,)", &|p, c| super::settings::paint_gear(p, c, white)).clicked() {
+                    if chrome(ui, &navinput::tip(ui.ctx(), "Einstellungen", keymap::Act::Settings), &|p, c| super::settings::paint_gear(p, c, white)).clicked() {
                         if self.creo.hm.settings.is_some() {
                             self.creo.hm.settings = None;
                         } else {
@@ -885,6 +910,10 @@ impl App {
                                 close = true;
                                 self.confirm_new();
                             }
+                            if Self::file_item(ui, Icon::Windows, &format!("Neues Fenster   {}", navinput::hint(ui.ctx(), keymap::Act::NewWindow)), true, 0.0).on_hover_text("Ein weiteres SolidWork-Fenster öffnen").clicked() {
+                                close = true;
+                                self.open_window(None, None);
+                            }
                             if Self::file_item(ui, Icon::Open, "Öffnen...", true, 0.0).clicked() {
                                 close = true;
                                 self.open();
@@ -922,24 +951,27 @@ impl App {
                                 }
                             }
                             ui.separator();
-                            if self.drw.as_ref().map(|d| !d.active).unwrap_or(false) {
-                                if Self::file_item(ui, Icon::ReturnDwg, "Zurück zur Zeichnung", true, 0.0).clicked() {
+                            if self.drw.as_ref().map(|d| !d.active).unwrap_or(false)
+                                && Self::file_item(ui, Icon::ReturnDwg, "Zurück zur Zeichnung", true, 0.0).clicked() {
                                     close = true;
                                     self.drawing_return();
                                 }
-                            }
-                            if self.editing_from_asm().is_some() {
-                                if Self::file_item(ui, Icon::ReturnAsm, "Zurück zur Baugruppe", true, 0.0).clicked() {
+                            if self.editing_from_asm().is_some()
+                                && Self::file_item(ui, Icon::ReturnAsm, "Zurück zur Baugruppe", true, 0.0).clicked() {
                                     close = true;
                                     self.asm_return();
                                 }
+                            ui.label(egui::RichText::new("   SolidWork-Dateien").size(11.0).color(LABEL));
+                            if self.file_menu_sw_items(ui, |ui, icon, text, on| Self::file_item(ui, icon, text, on, 16.0)) {
+                                close = true;
                             }
+                            ui.separator();
                             if Self::file_item(ui, Icon::Close, "Schließen", model, 0.0).clicked() {
                                 close = true;
                                 self.close_model();
                             }
                             ui.separator();
-                            if Self::file_item(ui, Icon::Options, "Einstellungen …   ⌘,", true, 0.0).clicked() {
+                            if Self::file_item(ui, Icon::Options, &format!("Einstellungen …   {}", navinput::hint(ui.ctx(), keymap::Act::Settings)), true, 0.0).clicked() {
                                 close = true;
                                 self.open_settings(None);
                             }
@@ -970,9 +1002,7 @@ impl App {
                                     ui.add(egui::Button::new(egui::RichText::new(format!("{}  {}", i + 1, name)).size(12.5)).frame(false)).on_hover_text(p.display().to_string());
                                 if r.clicked() {
                                     close = true;
-                                    if self.confirm_discard() {
-                                        self.load(p.clone());
-                                    }
+                                    self.open_file(p.clone());
                                 }
                             }
                         });
@@ -1222,21 +1252,21 @@ impl App {
             }
         });
         let ((), t) = group_drop(ui, "Bezug", |ui| {
-            if rich_tip(large(ui, Icon::MoPlane, "Ebene", free, false), Icon::MoPlane, "Ebene", "Bezugsebene erzeugen.").clicked() {
+            if cmd_tip(large(ui, Icon::MoPlane, "Ebene", free, false), Icon::MoPlane, "Ebene", &navinput::hint(ui.ctx(), keymap::Act::Plane), "Bezugsebene erzeugen.").clicked() {
                 self.start_feature(FeatureKind::new_plane());
             }
             stack(ui, |ui| {
-                if rich_tip(tiny(ui, Icon::MoAxis, "", free, false, false), Icon::MoAxis, "Achse", "Bezugsachse erzeugen.").clicked() {
+                if cmd_tip(tiny(ui, Icon::MoAxis, "", free, false, false), Icon::MoAxis, "Achse", &navinput::hint(ui.ctx(), keymap::Act::Axis), "Bezugsachse erzeugen.").clicked() {
                     self.start_feature(FeatureKind::new_axis());
                 }
                 if rich_tip(tiny(ui, Icon::MoPoint, "", free, false, true), Icon::MoPoint, "Punkt", "Bezugspunkt erzeugen.").clicked() {
                     self.start_feature(FeatureKind::new_point());
                 }
-                if rich_tip(tiny(ui, Icon::MoCsys, "", free, false, false), Icon::MoCsys, "Koordinatensystem", "Bezugskoordinatensystem erzeugen.").clicked() {
+                if cmd_tip(tiny(ui, Icon::MoCsys, "", free, false, false), Icon::MoCsys, "Koordinatensystem", &navinput::hint(ui.ctx(), keymap::Act::Csys), "Bezugskoordinatensystem erzeugen.").clicked() {
                     self.start_feature(FeatureKind::new_csys());
                 }
             });
-            if cmd_tip(large(ui, Icon::MoSketch, "Skizze", free, false), Icon::MoSketch, "Skizze", "S", "Skizze auf einer planaren Referenz erzeugen.").clicked() {
+            if cmd_tip(large(ui, Icon::MoSketch, "Skizze", free, false), Icon::MoSketch, "Skizze", &navinput::hint(ui.ctx(), keymap::Act::Sketch), "Skizze auf einer planaren Referenz erzeugen.").clicked() {
                 self.start_feature(FeatureKind::new_sketch());
             }
         });
@@ -1253,7 +1283,7 @@ impl App {
                 large(ui, Icon::MoExtrude, "Profil", free, false),
                 Icon::MoExtrude,
                 "Profil",
-                "X",
+                &navinput::hint(ui.ctx(), keymap::Act::Extrude),
                 "Dreidimensionale Geometrie durch Projizieren eines zweidimensionalen Schnitts in einem angegebenen Abstand senkrecht zur Skizzierebene erzeugen.",
             )
             .clicked()
@@ -1261,17 +1291,17 @@ impl App {
                 self.start_feature(FeatureKind::new_extrude());
             }
             stack(ui, |ui| {
-                if rich_tip(small(ui, Icon::MoRevolve, "Drehen", free, false), Icon::MoRevolve, "Drehen", "Skizzierten Schnitt um eine Mittellinie drehen.").clicked() {
+                if cmd_tip(small(ui, Icon::MoRevolve, "Drehen", free, false), Icon::MoRevolve, "Drehen", &navinput::hint(ui.ctx(), keymap::Act::Revolve), "Skizzierten Schnitt um eine Mittellinie drehen.").clicked() {
                     self.start_feature(FeatureKind::new_revolve());
                 }
                 let (m, arr) = small_drop(ui, Icon::MoSweep, "Zug-KE", free, false);
-                if rich_tip(m, Icon::MoSweep, "Ziehen", "Dreidimensionale Geometrie durch Ziehen eines zweidimensionalen Schnitts entlang einer oder mehrerer Leitkurven erzeugen.")
+                if cmd_tip(m, Icon::MoSweep, "Ziehen", &navinput::hint(ui.ctx(), keymap::Act::Sweep), "Dreidimensionale Geometrie durch Ziehen eines zweidimensionalen Schnitts entlang einer oder mehrerer Leitkurven erzeugen.")
                     .clicked()
                 {
                     self.start_feature(FeatureKind::new_sweep());
                 }
                 drop_menu(ui, "sweep", &arr, |ui| {
-                    if menu_item(ui, Icon::MoSweep, "Zug-KE", free) {
+                    if menu_key(ui, Icon::MoSweep, "Zug-KE", keymap::Act::Sweep, free) {
                         self.start_feature(FeatureKind::new_sweep());
                     }
                     if menu_item(ui, Icon::HelicalSweep, "Spiralzug-KE", free) {
@@ -1294,7 +1324,7 @@ impl App {
             });
         });
         group_menu(ui, "shapes", &t, |ui| {
-            if menu_item(ui, Icon::Blend, "Verbund", free) {
+            if menu_key(ui, Icon::Blend, "Verbund", keymap::Act::Blend, free) {
                 self.start_feature(FeatureKind::new_blend());
             }
             if menu_item(ui, Icon::RotBlend, "Rotationsverbund", free) {
@@ -1303,10 +1333,11 @@ impl App {
         });
         let ((), t) = group_drop(ui, "Konstruktion", |ui| {
             stack(ui, |ui| {
-                if rich_tip(
+                if cmd_tip(
                     small(ui, Icon::MoHole, "Bohrung", solid, false),
                     Icon::MoHole,
                     "Bohrung",
+                    &navinput::hint(ui.ctx(), keymap::Act::Hole),
                     "Einfache Bohrungen, Standardbohrung auf Basis von Industriestandards oder skizzierte Bohrung hinzufügen.",
                 )
                 .clicked()
@@ -1314,9 +1345,9 @@ impl App {
                     self.start_feature(FeatureKind::new_hole());
                 }
                 let (m, arr) = small_drop(ui, Icon::MoRound, "Rundung", solid, false);
-                if cmd_tip(m, Icon::MoRound, "Rundung", "R", "Mithilfe eines Radius oder einer Sehne eine Rundung zu Kanten oder dem Raum zwischen Flächen hinzufügen. Rundungen können einen konstanten Radius haben oder variieren und mehrere Radien verwenden.").clicked() { self.start_feature(FeatureKind::new_round()); }
+                if cmd_tip(m, Icon::MoRound, "Rundung", &navinput::hint(ui.ctx(), keymap::Act::Round), "Mithilfe eines Radius oder einer Sehne eine Rundung zu Kanten oder dem Raum zwischen Flächen hinzufügen. Rundungen können einen konstanten Radius haben oder variieren und mehrere Radien verwenden.").clicked() { self.start_feature(FeatureKind::new_round()); }
                 drop_menu(ui, "round", &arr, |ui| {
-                    if menu_item(ui, Icon::MoRound, "Rundung", solid) {
+                    if menu_key(ui, Icon::MoRound, "Rundung", keymap::Act::Round, solid) {
                         self.start_feature(FeatureKind::new_round());
                     }
                     if menu_item(ui, Icon::MoRound, "Automatische Rundung", solid) {
@@ -1324,11 +1355,11 @@ impl App {
                     }
                 });
                 let (m, arr) = small_drop(ui, Icon::MoChamfer, "Fase", solid, false);
-                if rich_tip(m, Icon::MoChamfer, "Kantenfase", "Kantenfasen-KE unter Verwendung von Kanten, Ketten und Flächen als Referenz erzeugen.").clicked() {
+                if cmd_tip(m, Icon::MoChamfer, "Kantenfase", &navinput::hint(ui.ctx(), keymap::Act::Chamfer), "Kantenfasen-KE unter Verwendung von Kanten, Ketten und Flächen als Referenz erzeugen.").clicked() {
                     self.start_feature(FeatureKind::new_chamfer());
                 }
                 drop_menu(ui, "chamfer", &arr, |ui| {
-                    if menu_item(ui, Icon::MoChamfer, "Kantenfase", solid) {
+                    if menu_key(ui, Icon::MoChamfer, "Kantenfase", keymap::Act::Chamfer, solid) {
                         self.start_feature(FeatureKind::new_chamfer());
                     }
                     if menu_item(ui, Icon::MoChamfer, "Eckfase", solid) {
@@ -1343,11 +1374,11 @@ impl App {
             });
             stack(ui, |ui| {
                 let (m, arr) = small_drop(ui, Icon::MoDraft, "Schräge", solid, false);
-                if rich_tip(m, Icon::MoDraft, "Schräge", "Schrägenwinkel zu einer oder mehreren Flächen hinzufügen.").clicked() {
+                if cmd_tip(m, Icon::MoDraft, "Schräge", &navinput::hint(ui.ctx(), keymap::Act::Draft), "Schrägenwinkel zu einer oder mehreren Flächen hinzufügen.").clicked() {
                     self.start_feature(FeatureKind::new_draft());
                 }
                 drop_menu(ui, "draft", &arr, |ui| {
-                    if menu_item(ui, Icon::MoDraft, "Schräge", solid) {
+                    if menu_key(ui, Icon::MoDraft, "Schräge", keymap::Act::Draft, solid) {
                         self.start_feature(FeatureKind::new_draft());
                     }
                     if menu_item(ui, Icon::MoDraft, "Variable Zugschräge", solid) {
@@ -1358,7 +1389,7 @@ impl App {
                         self.start_feature(k);
                     }
                 });
-                if rich_tip(small(ui, Icon::MoShell, "Schale", solid, false), Icon::MoShell, "Schale", "Inneres eines Volumenkörpers aushöhlen.").clicked() {
+                if cmd_tip(small(ui, Icon::MoShell, "Schale", solid, false), Icon::MoShell, "Schale", &navinput::hint(ui.ctx(), keymap::Act::Shell), "Inneres eines Volumenkörpers aushöhlen.").clicked() {
                     self.start_feature(FeatureKind::new_shell());
                 }
                 let (m, arr) = small_drop(ui, Icon::MoRib, "Rippe", solid, false);
@@ -1369,7 +1400,7 @@ impl App {
                     if menu_item(ui, Icon::MoRib, "Rippenleitkurve", solid) {
                         self.start_feature(FeatureKind::new_trajectory_rib());
                     }
-                    if menu_item(ui, Icon::MoRib, "Profilrippe", solid) {
+                    if menu_key(ui, Icon::MoRib, "Profilrippe", keymap::Act::Rib, solid) {
                         self.start_feature(FeatureKind::new_rib());
                     }
                 });
@@ -1382,11 +1413,11 @@ impl App {
         });
         let ((), t) = group_drop(ui, "Editieren", |ui| {
             let (top, bot) = split(ui, Icon::MoPattern, "Muster", free, false);
-            if rich_tip(top, Icon::MoPattern, "Muster", "Mehrere Varianten eines KE in einem Muster erzeugen.").clicked() {
+            if cmd_tip(top, Icon::MoPattern, "Muster", &navinput::hint(ui.ctx(), keymap::Act::Pattern), "Mehrere Varianten eines KE in einem Muster erzeugen.").clicked() {
                 self.start_feature(FeatureKind::new_pattern());
             }
             drop_menu(ui, "pattern", &bot, |ui| {
-                if menu_item(ui, Icon::MoPattern, "Muster", free) {
+                if menu_key(ui, Icon::MoPattern, "Muster", keymap::Act::Pattern, free) {
                     self.start_feature(FeatureKind::new_pattern());
                 }
                 if menu_item(ui, Icon::MoPattern, "Geometriemuster", free) {
@@ -1450,7 +1481,8 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 1.0;
                         for (ic, name, text, cell) in row {
-                            let r = rich_tip(tiny(ui, ic, "", free, false, name == "Flächenbereich trennen"), ic, name, text);
+                            let key = if matches!(cell, Cell::Mirror) { navinput::hint(ui.ctx(), keymap::Act::Mirror) } else { String::new() };
+                            let r = cmd_tip(tiny(ui, ic, "", free, false, name == "Flächenbereich trennen"), ic, name, &key, text);
                             if name == "Flächenbereich trennen" {
                                 // the ▾ part lists the variants; the icon starts the command
                                 let on_arrow = r.interact_pointer_pos().is_some_and(|p| p.x > r.rect.right() - 12.0);
@@ -1794,7 +1826,7 @@ impl App {
 
     /// Remembers the camera so Ansicht ▸ Zurück can restore it.
     pub fn push_view(&mut self) {
-        self.creo.prev_view = Some(self.camera.clone());
+        self.creo.prev_view = Some(self.camera);
     }
 
     fn view_ribbon(&mut self, ui: &mut egui::Ui) {
@@ -1878,7 +1910,7 @@ impl App {
             }
             if large(ui, Icon::ViewBack, "Zurück", self.creo.prev_view.is_some(), false).clicked() {
                 if let Some(c) = self.creo.prev_view.take() {
-                    let cur = self.camera.clone();
+                    let cur = self.camera;
                     self.camera = c;
                     self.creo.prev_view = Some(cur);
                 }
@@ -1918,7 +1950,7 @@ impl App {
                 stack(ui, |ui| {
                     let planes: Vec<(u64, String)> = self.result.planes.iter().map(|p| (p.id, p.name.clone())).collect();
                     let span = self.result.topo.bbox.diagonal().max(100.0);
-                    egui::ComboBox::from_id_salt("secplane").width(110.0).selected_text(planes.iter().find(|p| p.0 == s.plane).map(|p| p.1.clone()).unwrap_or_default()).show_ui(
+                    dlgkit::list("secplane").width(110.0).selected_text(planes.iter().find(|p| p.0 == s.plane).map(|p| p.1.clone()).unwrap_or_default()).show_ui(
                         ui,
                         |ui| {
                             for (id, n) in &planes {
@@ -1927,7 +1959,7 @@ impl App {
                         },
                     );
                     ui.add(egui::Slider::new(&mut s.offset, -span..=span).text("Versatz"));
-                    ui.checkbox(&mut s.flip, "Seite umkehren");
+                    dlgkit::check(ui, &mut s.flip, "Seite umkehren");
                 });
             });
             self.section = Some(s);
@@ -2055,7 +2087,7 @@ impl App {
                 large(ui, Icon::Search, "Suchen", true, self.creo.search.is_some()),
                 Icon::Search,
                 "Suchen",
-                "Strg+F",
+                &navinput::hint(ui.ctx(), keymap::Act::Search),
                 "Mithilfe von Filtern, Regeln und Abfragen nach Elementen im Modell suchen und diese auswählen.",
             )
             .clicked()
@@ -2269,10 +2301,10 @@ impl App {
         let tool = s.tool;
         let mut set: Option<Tool> = None;
         // icon with ▾: the icon starts the last used variant, the arrow lists all variants
-        let variants = |ui: &mut egui::Ui, key: &str, current: Tool, opts: &[(Tool, Icon, &str, &str)], set: &mut Option<Tool>| {
+        let variants = |ui: &mut egui::Ui, key: &str, current: Tool, opts: &[(Tool, Icon, &str)], set: &mut Option<Tool>| {
             let icon = opts.iter().find(|o| o.0 == current).map(|o| o.1).unwrap_or(opts[0].1);
             let tip = opts.iter().find(|o| o.0 == current).map(|o| o.2).unwrap_or(opts[0].2);
-            let r = tiny(ui, icon, tip, true, opts.iter().any(|o| o.0 == tool), true);
+            let r = tiny(ui, icon, &acts::tool_tip(ui.ctx(), tip, current), true, opts.iter().any(|o| o.0 == tool), true);
             let id = ui.id().with(key);
             let on_arrow = r.interact_pointer_pos().is_some_and(|p| p.x > r.rect.right() - 12.0);
             if r.clicked() {
@@ -2285,8 +2317,8 @@ impl App {
             demo_popup(ui, id, key);
             egui::popup_below_widget(ui, id, &r, egui::PopupCloseBehavior::CloseOnClick, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                for (t, ic, n, sc) in opts {
-                    if menu_row(ui, Some(*ic), n, sc, true, tool == *t).clicked() {
+                for (t, ic, n) in opts {
+                    if menu_row(ui, Some(*ic), n, &acts::tool_hint(ui.ctx(), *t), true, tool == *t).clicked() {
                         *set = Some(*t);
                     }
                 }
@@ -2331,13 +2363,13 @@ impl App {
         let (has_ent, has_dim, has_weak) = (s.has_selected(false), s.has_selected(true), s.has_weak_selected());
         let (_, title) = group_drop(ui, "Operationen", |ui| {
             stack(ui, |ui| {
-                if tiny(ui, Icon::Cut, "Ausschneiden (Strg+X)", has_ent, false, false).clicked() {
+                if tiny(ui, Icon::Cut, &navinput::tip(ui.ctx(), "Ausschneiden", keymap::Act::SkCut), has_ent, false, false).clicked() {
                     s.copy_selection(true);
                 }
-                if tiny(ui, Icon::Copy, "Kopieren (Strg+C)", has_ent, false, false).clicked() {
+                if tiny(ui, Icon::Copy, &navinput::tip(ui.ctx(), "Kopieren", keymap::Act::SkCopy), has_ent, false, false).clicked() {
                     s.copy_selection(false);
                 }
-                if tiny(ui, Icon::Paste, "Einfügen (Strg+V)", s.can_paste(), false, false).clicked() {
+                if tiny(ui, Icon::Paste, &navinput::tip(ui.ctx(), "Einfügen", keymap::Act::SkPaste), s.can_paste(), false, false).clicked() {
                     s.paste(None);
                 }
             });
@@ -2364,7 +2396,7 @@ impl App {
                 if menu_row(ui, None, "Alle Geometrie", "", true, false).clicked() {
                     s.select_all(false);
                 }
-                if menu_row(ui, Some(Icon::SelAll), "Alle", "Strg+Alt+A", true, false).clicked() {
+                if menu_row(ui, Some(Icon::SelAll), "Alle", &navinput::hint(ui.ctx(), keymap::Act::SkAll), true, false).clicked() {
                     s.select_all(true);
                 }
             });
@@ -2404,10 +2436,10 @@ impl App {
         });
         group(ui, "Bezug", |ui| {
             stack(ui, |ui| {
-                if tiny(ui, Icon::SkCenterline, "Mittellinie", true, tool == Tool::Centerline, false).clicked() {
+                if tiny(ui, Icon::SkCenterline, &acts::tool_tip(ui.ctx(), "Mittellinie", Tool::Centerline), true, tool == Tool::Centerline, false).clicked() {
                     set = Some(Tool::Centerline);
                 }
-                if tiny(ui, Icon::SkPoint, "Punkt", true, tool == Tool::Point, false).clicked() {
+                if tiny(ui, Icon::SkPoint, &acts::tool_tip(ui.ctx(), "Punkt", Tool::Point), true, tool == Tool::Point, false).clicked() {
                     set = Some(Tool::Point);
                 }
             });
@@ -2418,16 +2450,16 @@ impl App {
                 s.construction = !s.construction;
             }
             stack(ui, |ui| {
-                variants(ui, "linev", s.last_line, &[(Tool::Line, Icon::SkLine, "Linienkette", "L"), (Tool::LineTangent, Icon::SkLineTangent, "Linientangentiale", "")], &mut set);
+                variants(ui, "linev", s.last_line, &[(Tool::Line, Icon::SkLine, "Linienkette"), (Tool::LineTangent, Icon::SkLineTangent, "Linientangentiale")], &mut set);
                 variants(
                     ui,
                     "rectv",
                     s.last_rect,
                     &[
-                        (Tool::Rect, Icon::SkRect, "Ecken-Rechteck", "R"),
-                        (Tool::SlantRect, Icon::SkSlantRect, "Geneigtes Rechteck", ""),
-                        (Tool::CenterRect, Icon::SkCenterRect, "Mittleres Rechteck", ""),
-                        (Tool::Parallelogram, Icon::SkParallelogram, "Parallelogramm", ""),
+                        (Tool::Rect, Icon::SkRect, "Ecken-Rechteck"),
+                        (Tool::SlantRect, Icon::SkSlantRect, "Geneigtes Rechteck"),
+                        (Tool::CenterRect, Icon::SkCenterRect, "Mittleres Rechteck"),
+                        (Tool::Parallelogram, Icon::SkParallelogram, "Parallelogramm"),
                     ],
                     &mut set,
                 );
@@ -2436,10 +2468,10 @@ impl App {
                     "circv",
                     s.last_circle,
                     &[
-                        (Tool::Circle, Icon::SkCircle, "Mitte und Punkt", ""),
-                        (Tool::CircleConc, Icon::SkCircleConc, "Konzentrisch", ""),
-                        (Tool::Circle3, Icon::SkCircle3, "3 Punkte", ""),
-                        (Tool::Circle3T, Icon::SkCircle3T, "3 Tangenten", ""),
+                        (Tool::Circle, Icon::SkCircle, "Mitte und Punkt"),
+                        (Tool::CircleConc, Icon::SkCircleConc, "Konzentrisch"),
+                        (Tool::Circle3, Icon::SkCircle3, "3 Punkte"),
+                        (Tool::Circle3T, Icon::SkCircle3T, "3 Tangenten"),
                     ],
                     &mut set,
                 );
@@ -2450,11 +2482,11 @@ impl App {
                     "arcv",
                     s.last_arc,
                     &[
-                        (Tool::Arc3, Icon::SkArc3, "3 Punkte/Tangentenende", ""),
-                        (Tool::ArcCenter, Icon::SkArcCenter, "Mitte und Endpunkte", ""),
-                        (Tool::Arc3T, Icon::SkArc3T, "3 Tangenten", ""),
-                        (Tool::ArcConc, Icon::SkArcConc, "Konzentrisch", ""),
-                        (Tool::Conic, Icon::SkConic, "Konisch", ""),
+                        (Tool::Arc3, Icon::SkArc3, "3 Punkte/Tangentenende"),
+                        (Tool::ArcCenter, Icon::SkArcCenter, "Mitte und Endpunkte"),
+                        (Tool::Arc3T, Icon::SkArc3T, "3 Tangenten"),
+                        (Tool::ArcConc, Icon::SkArcConc, "Konzentrisch"),
+                        (Tool::Conic, Icon::SkConic, "Konisch"),
                     ],
                     &mut set,
                 );
@@ -2462,10 +2494,10 @@ impl App {
                     ui,
                     "ellv",
                     s.last_ellipse,
-                    &[(Tool::EllipseAxis, Icon::SkEllipseAxis, "Achsenendenellipse", ""), (Tool::Ellipse, Icon::SkEllipse, "Mittelpunkt und Achse der Ellipse", "")],
+                    &[(Tool::EllipseAxis, Icon::SkEllipseAxis, "Achsenendenellipse"), (Tool::Ellipse, Icon::SkEllipse, "Mittelpunkt und Achse der Ellipse")],
                     &mut set,
                 );
-                if tiny(ui, Icon::SkSpline, "Spline", true, tool == Tool::Spline, false).clicked() {
+                if tiny(ui, Icon::SkSpline, &acts::tool_tip(ui.ctx(), "Spline", Tool::Spline), true, tool == Tool::Spline, false).clicked() {
                     set = Some(Tool::Spline);
                 }
             });
@@ -2475,19 +2507,19 @@ impl App {
                     "filv",
                     s.last_fillet,
                     &[
-                        (Tool::FilletCirc, Icon::SkFilletTrim, "Kreisförmig", ""),
-                        (Tool::Fillet, Icon::SkFillet, "Rund trimmen", ""),
-                        (Tool::FilletEllip, Icon::SkFilletEllip, "Elliptisch", ""),
-                        (Tool::FilletEllipTrim, Icon::SkFilletEllip, "Elliptisch trimmen", ""),
-                        (Tool::FilletSmooth(CornerShape::G3One), Icon::SkFilletEllip, "Apple-Ecke: G3, einteilig", ""),
-                        (Tool::FilletSmooth(CornerShape::G3OneRelief), Icon::SkFilletEllip, "Apple-Ecke: G3, einteilig, Relief", ""),
-                        (Tool::FilletSmooth(CornerShape::G3Three), Icon::SkFilletEllip, "Apple-Ecke: G3, dreiteilig", ""),
-                        (Tool::FilletSmooth(CornerShape::G3ThreeRelief), Icon::SkFilletEllip, "Apple-Ecke: G3, dreiteilig, Relief", ""),
-                        (Tool::FilletSmooth(CornerShape::G2Three), Icon::SkFilletEllip, "Apple-Ecke: G2, dreiteilig", ""),
+                        (Tool::FilletCirc, Icon::SkFilletTrim, "Kreisförmig"),
+                        (Tool::Fillet, Icon::SkFillet, "Rund trimmen"),
+                        (Tool::FilletEllip, Icon::SkFilletEllip, "Elliptisch"),
+                        (Tool::FilletEllipTrim, Icon::SkFilletEllip, "Elliptisch trimmen"),
+                        (Tool::FilletSmooth(CornerShape::G3One), Icon::SkFilletEllip, "Apple-Ecke: G3, einteilig"),
+                        (Tool::FilletSmooth(CornerShape::G3OneRelief), Icon::SkFilletEllip, "Apple-Ecke: G3, einteilig, Relief"),
+                        (Tool::FilletSmooth(CornerShape::G3Three), Icon::SkFilletEllip, "Apple-Ecke: G3, dreiteilig"),
+                        (Tool::FilletSmooth(CornerShape::G3ThreeRelief), Icon::SkFilletEllip, "Apple-Ecke: G3, dreiteilig, Relief"),
+                        (Tool::FilletSmooth(CornerShape::G2Three), Icon::SkFilletEllip, "Apple-Ecke: G2, dreiteilig"),
                     ],
                     &mut set,
                 );
-                variants(ui, "chav", s.last_chamfer, &[(Tool::ChamferKeep, Icon::SkChamferTrim, "Fase", ""), (Tool::Chamfer, Icon::SkChamfer, "Fasentrimmung", "")], &mut set);
+                variants(ui, "chav", s.last_chamfer, &[(Tool::ChamferKeep, Icon::SkChamferTrim, "Fase"), (Tool::Chamfer, Icon::SkChamfer, "Fasentrimmung")], &mut set);
                 if tiny(ui, Icon::SkText, "Text", true, tool == Tool::Text, false).clicked() {
                     set = Some(Tool::Text);
                 }
@@ -2508,10 +2540,10 @@ impl App {
                     ui,
                     "clv",
                     s.last_centerline,
-                    &[(Tool::Centerline, Icon::SkCenterline, "Mittellinie", ""), (Tool::CenterlineTangent, Icon::SkCenterlineTangent, "Mittellinientangentiale", "")],
+                    &[(Tool::Centerline, Icon::SkCenterline, "Mittellinie"), (Tool::CenterlineTangent, Icon::SkCenterlineTangent, "Mittellinientangentiale")],
                     &mut set,
                 );
-                if tiny(ui, Icon::SkPoint, "Punkt", true, tool == Tool::Point, false).clicked() {
+                if tiny(ui, Icon::SkPoint, &acts::tool_tip(ui.ctx(), "Punkt", Tool::Point), true, tool == Tool::Point, false).clicked() {
                     set = Some(Tool::Point);
                 }
                 if tiny(ui, Icon::SkCsys, "Koordinatensystem", true, tool == Tool::Csys, false).clicked() {
@@ -2524,7 +2556,7 @@ impl App {
                 if tiny(ui, Icon::SkModify, "Ändern", true, s.modify_open, false).clicked() {
                     s.modify_open = !s.modify_open;
                 }
-                if tiny(ui, Icon::SkMirror, "Spiegeln", true, tool == Tool::Mirror, false).clicked() {
+                if tiny(ui, Icon::SkMirror, &acts::tool_tip(ui.ctx(), "Spiegeln", Tool::Mirror), true, tool == Tool::Mirror, false).clicked() {
                     set = Some(Tool::Mirror);
                 }
                 if tiny(ui, Icon::SkDivide, "Teilen", true, tool == Tool::Divide, false).clicked() {
@@ -2532,7 +2564,7 @@ impl App {
                 }
             });
             stack(ui, |ui| {
-                if tiny(ui, Icon::SkDeleteSeg, "Segment löschen", true, tool == Tool::Trim, false).clicked() {
+                if tiny(ui, Icon::SkDeleteSeg, &acts::tool_tip(ui.ctx(), "Segment löschen", Tool::Trim), true, tool == Tool::Trim, false).clicked() {
                     set = Some(Tool::Trim);
                 }
                 if tiny(ui, Icon::SkCorner, "Ecke", true, tool == Tool::Corner, false).clicked() {
@@ -2568,7 +2600,7 @@ impl App {
             }
         });
         group(ui, "Bemaßung", |ui| {
-            if large(ui, Icon::SkDimension, "Bemaßung", true, tool == Tool::Dimension).clicked() {
+            if large(ui, Icon::SkDimension, "Bemaßung", true, tool == Tool::Dimension).on_hover_text(acts::tool_tip(ui.ctx(), "Bemaßung", Tool::Dimension)).clicked() {
                 set = Some(Tool::Dimension);
             }
             stack(ui, |ui| {
@@ -2616,19 +2648,14 @@ impl App {
             s.set_tool(t);
         }
         if import {
-            if let Some(p) = rfd::FileDialog::new()
-                .set_title("Importieren")
-                .add_filter("Alle unterstützten Dateien", &["dxf", "igs", "iges", "ai"])
-                .add_filter("DXF (*.dxf)", &["dxf"])
-                .add_filter("IGES (*.igs, *.iges)", &["igs", "iges"])
-                .add_filter("Adobe Illustrator (*.ai)", &["ai"])
-                .pick_file()
-            {
+            let dir = self.work_dir.clone();
+            self.pick(super::creo::PickMode::Open, "Importieren", "DXF, IGES, Adobe Illustrator (.dxf, .igs, .iges, .ai)", &["dxf", "igs", "iges", "ai"], Some(dir), "", |app, p| {
+                let Some(s) = app.sketch.as_mut() else { return };
                 match s.import_file(&p) {
-                    Ok(n) => self.say(format!("{} Element(e) aus {} importiert.", n, p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()), MsgKind::Success),
-                    Err(e) => self.say(format!("Import fehlgeschlagen: {}", e), MsgKind::Error),
+                    Ok(n) => app.say(format!("{} Element(e) aus {} importiert.", n, p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()), MsgKind::Success),
+                    Err(e) => app.say(format!("Import fehlgeschlagen: {}", e), MsgKind::Error),
                 }
-            }
+            });
         }
         if setup {
             if let Some(p) = self.editor.as_ref().and_then(|e| e.feature.kind.sketch_plane()) {

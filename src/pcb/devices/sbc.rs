@@ -1000,7 +1000,7 @@ fn keyboard(s: Sbc) -> DevicePart {
         let n = if row == 5 { 0 } else { 14 };
         for k in 0..n {
             let x = kx0 + k as f64 * pitch;
-            let kw = if (row == 1 && k == 0) || (row == 3 && k == 0) { 1.0 } else { 1.0 };
+            let kw = 1.0;
             let z = zat(y) + 0.0;
             let mat = if row == 0 && k == 0 { accent } else { key };
             m.body(mat, [x, y, z], [x + pitch * kw - 2.0, y + pitch * 0.85 - 2.0, z + 4.0], 0.8);

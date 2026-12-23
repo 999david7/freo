@@ -5,10 +5,13 @@
 
 pub mod gdt;
 pub mod mold;
+pub mod making;
 pub mod moldflow;
 pub mod mould;
 pub mod raytrace;
+pub mod smoothshape;
 pub mod stackup;
+pub mod stresstest;
 pub mod topopt;
 pub mod weld;
 pub mod worksheet;
@@ -25,6 +28,9 @@ pub struct AppsData {
     pub worksheet: String,
     #[serde(default)]
     pub stackups: Vec<stackup::Stackup>,
+    /// settings of the component generator that made the part (Engineering workspace)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generator: Option<crate::eng::generators::Generated>,
 }
 
 /// Numbers for reports: German decimal comma, sensible digits.

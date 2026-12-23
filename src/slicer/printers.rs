@@ -235,6 +235,7 @@ pub fn artillery_m1_pro() -> Printer {
         pause_gcode: String::new(),
         change_gcode: String::new(),
         plate_model: "11_Artillery_M1_Gold_Double_Sided".into(),
+        caps: super::advanced::machine::MachineCaps::for_flavor(Flavor::Klipper),
     }
 }
 
@@ -405,6 +406,7 @@ fn from_row(r: &Row) -> Printer {
         pause_gcode: String::new(),
         change_gcode: String::new(),
         plate_model: default_plate_model(vendor, plate).into(),
+        caps: super::advanced::machine::MachineCaps::for_flavor(flavor),
     }
 }
 
@@ -694,6 +696,8 @@ pub fn process_presets_for(p: &Printer) -> Vec<Process> {
                 interface_spacing: 0.5,
                 support_remove_small: true,
                 support_style: SupportStyle::Tree,
+                support_pattern: SupportPattern::Lines,
+                support_pillar_size: 3.0,
                 support_smart_bridges: true,
                 bridge_max: 12.0,
                 tree_angle: 40.0,
@@ -710,6 +714,7 @@ pub fn process_presets_for(p: &Printer) -> Vec<Process> {
                 reduce_infill_retraction: true,
                 gcode_comments: false,
                 paint: vec![],
+                adv: Default::default(),
             }
         })
         .collect()

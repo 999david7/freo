@@ -18,7 +18,7 @@ fn deleting_a_parent_view_lists_its_dependents() {
     let mut app = App::new(None);
     app.data = m;
     app.regenerate(false);
-    app.new_drawing(&NewDrawing { name: "D".into(), size: SheetSize::A3, orient: Orientation::Landscape, template: true, projection: Projection::Third });
+    app.new_drawing(&NewDrawing { name: "D".into(), size: SheetSize::A3, orient: Orientation::Landscape, template: true, projection: Projection::Third, format: None });
     let vs = app.drw.as_ref().unwrap().data.sheets[0].views.clone();
     // the front view carries the two projections
     app.drw.as_mut().unwrap().sel = vec![DSel::View(vs[0].id)];
@@ -52,7 +52,7 @@ fn saving_an_opened_component_records_its_file() {
         e.depth = Dim::v(5.0);
         d.features.push(Feature { id: 10, name: "Extrude 1".into(), suppressed: false, hidden: false, kind: FeatureKind::Extrude(e) });
     });
-    let part_file = dir.join("widget.pfprt");
+    let part_file = dir.join("widget.swprt");
     app.path = Some(part_file.clone());
     app.save(false);
     let pe = app.asm.as_ref().unwrap().data.part("WIDGET").unwrap().clone();
@@ -69,7 +69,7 @@ fn saving_an_opened_component_records_its_file() {
         }
     });
     app.asm_return();
-    let asm_file = dir.join("asm.pfasm");
+    let asm_file = dir.join("asm.swasm");
     app.path = Some(asm_file);
     app.save(false);
     let back: ModelData = serde_json::from_str(&std::fs::read_to_string(&part_file).unwrap()).unwrap();

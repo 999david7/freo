@@ -33,7 +33,7 @@ fn part_app(m: ModelData) -> App {
 
 fn drawing(m: ModelData) -> App {
     let mut a = part_app(m);
-    a.new_drawing(&NewDrawing { name: "D".into(), size: SheetSize::A4, orient: Orientation::Portrait, template: true, projection: Projection::First });
+    a.new_drawing(&NewDrawing { format: None, name: "D".into(), size: SheetSize::A4, orient: Orientation::Portrait, template: true, projection: Projection::First });
     a
 }
 
@@ -129,7 +129,7 @@ fn edge_cases_do_not_panic() {
     });
     case("round with no sets loads and edits", &|| {
         let mut m = block();
-        m.features.push(feat(20, FeatureKind::Round(RoundDef { sets: vec![], transitions: vec![], surface: false })));
+        m.features.push(feat(20, FeatureKind::Round(RoundDef { sets: vec![], transitions: vec![], surface: false, fine: false })));
         let mut a = part_app(m);
         a.edit_feature(20);
         a.finish_feature();
@@ -160,7 +160,7 @@ fn edge_cases_do_not_panic() {
         a.run_interference();
         let _ = a.asm_mass();
         a.assemble_part("NOPE");
-        a.assemble_path(std::path::PathBuf::from("/nonexistent/x.pfprt"));
+        a.assemble_path(std::path::PathBuf::from("/nonexistent/x.swprt"));
         a.create_component("P1");
         a.asm_return();
         a.create_component("P1");
@@ -169,7 +169,7 @@ fn edge_cases_do_not_panic() {
         a.do_undo();
         a.do_undo();
         a.do_redo();
-        a.new_drawing(&NewDrawing { name: "D".into(), size: SheetSize::A3, orient: Orientation::Landscape, template: true, projection: Projection::Third });
+        a.new_drawing(&NewDrawing { format: None, name: "D".into(), size: SheetSize::A3, orient: Orientation::Landscape, template: true, projection: Projection::Third });
         scene_all(&mut a);
         a.insert_bom();
         let v = a.drw.as_ref().unwrap().data.sheets[0].views[0].id;
@@ -187,7 +187,7 @@ fn edge_cases_do_not_panic() {
         a.place_update();
         a.place_finish();
         a.asm_set_flag(&[102], Some(true), None);
-        a.new_drawing(&NewDrawing { name: "D".into(), size: SheetSize::A3, orient: Orientation::Landscape, template: true, projection: Projection::Third });
+        a.new_drawing(&NewDrawing { format: None, name: "D".into(), size: SheetSize::A3, orient: Orientation::Landscape, template: true, projection: Projection::Third });
         a.insert_bom();
         let v = a.drw.as_ref().unwrap().data.sheets[0].views[3].id;
         a.create_balloons(v);
@@ -314,16 +314,16 @@ fn edge_cases_do_not_panic() {
         let mut a = App::new(None);
         for (name, body) in [
             (
-                "nosheets.pfdrw",
+                "nosheets.swdrw",
                 r#"{"drawing":{"name":"X","sheets":[],"next_id":1,"projection":"Third","decimals":2,"text_height":3.5,"title":"","company":"","drawn_by":"","material":"","date":""}}"#,
             ),
             (
-                "nomodel.pfdrw",
-                r#"{"drawing":{"name":"X","sheets":[{"size":"A4","orient":"Landscape","scale":1.0,"views":[]}],"next_id":1,"projection":"Third","decimals":2,"text_height":3.5,"title":"","company":"","drawn_by":"","material":"","date":""},"model_path":"/nonexistent.pfprt"}"#,
+                "nomodel.swdrw",
+                r#"{"drawing":{"name":"X","sheets":[{"size":"A4","orient":"Landscape","scale":1.0,"views":[]}],"next_id":1,"projection":"Third","decimals":2,"text_height":3.5,"title":"","company":"","drawn_by":"","material":"","date":""},"model_path":"/nonexistent.swprt"}"#,
             ),
-            ("garbage.pfdrw", "not json"),
-            ("garbage.pfasm", "{}"),
-            ("garbage.pfprt", "[1,2,3]"),
+            ("garbage.swdrw", "not json"),
+            ("garbage.swasm", "{}"),
+            ("garbage.swprt", "[1,2,3]"),
         ] {
             let p = dir.join(name);
             std::fs::write(&p, body).unwrap();

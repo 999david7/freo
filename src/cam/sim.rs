@@ -144,7 +144,7 @@ pub fn simulate(job: &Job, s: &Setup, program: &Program, prog: &Progress) -> Res
         }
         for (mi, mv) in op.moves.iter().enumerate() {
             done += 1;
-            if done % 2000 == 0 {
+            if done.is_multiple_of(2000) {
                 if prog.cancelled() {
                     return Err("Berechnung abgebrochen.".into());
                 }

@@ -4,6 +4,7 @@
 //! study, and material where they act is kept. The result is a smoothed surface of the cells
 //! that stay, with the stress and deformation of the optimised shape.
 
+use super::making::{Make, Rules};
 use crate::kernel::math::*;
 use crate::kernel::topology::Topology;
 use crate::model::sim::{material, Study, StudyKind};
@@ -28,21 +29,31 @@ pub struct OptInput {
     pub symmetry: Option<usize>,
     /// keep a skin of this many cells on the outside of the design space
     pub keep_skin: bool,
+    /// faces whose cells stay besides those of loads and supports
+    pub keep_faces: Vec<usize>,
+    /// smallest thickness and 3D printing
+    pub make: Make,
 }
 
 pub struct OptResult {
     pub out: SimOutput,
     pub history: Vec<(f64, f64)>,
     pub stl: Vec<u8>,
+    /// density of each element of `Mesh::build(topo, elements)`
+    pub x: Vec<f64>,
 }
 
 const PENAL: f64 = 3.0;
 const EMIN: f64 = 1e-4;
 
 pub fn run(inp: &OptInput, sh: &Shared) -> Result<OptResult, String> {
-    let t0 = std::time::Instant::now();
-    let stage = |s: &str| *sh.stage.lock().unwrap() = s.into();
     let ctl = Ctl { cancel: &sh.cancel, progress: &sh.progress };
+    run_with(inp, &ctl, 1e-5, &|s| *sh.stage.lock().unwrap() = s.into(), &|o| *sh.partial.lock().unwrap() = Some(o))
+}
+
+/// `run` as a part of a longer job, which shows its own progress.
+pub(super) fn run_with(inp: &OptInput, ctl: &Ctl, tol: f64, stage: &dyn Fn(&str), partial: &dyn Fn(SimOutput)) -> Result<OptResult, String> {
+    let t0 = std::time::Instant::now();
     if inp.study.kind != StudyKind::Structural {
         return Err("Generatives Design braucht eine Struktur-Studie mit Lasten und Randbedingungen.".into());
     }
@@ -91,6 +102,9 @@ pub fn run(inp: &OptInput, sh: &Shared) -> Result<OptResult, String> {
     }
     for (n, _) in &sin.slide {
         node_key[*n as usize] = true;
+    }
+    for (n, ..) in mesh.map_faces(topo, &inp.keep_faces).nodes {
+        node_key[n as usize] = true;
     }
     let g = &mesh.grid;
     for (e, en) in mesh.elems.iter().enumerate() {
@@ -147,6 +161,7 @@ pub fn run(inp: &OptInput, sh: &Shared) -> Result<OptResult, String> {
             })
             .collect()
     });
+    let rules = Rules::new(&mesh, &inp.make);
     let target = inp.volume.clamp(0.05, 0.95);
     let mut x = vec![target; ne];
     for e in 0..ne {
@@ -166,13 +181,15 @@ pub fn run(inp: &OptInput, sh: &Shared) -> Result<OptResult, String> {
             return Err("abgebrochen".into());
         }
         stage(&format!("Iteration {} von {}", it + 1, iters));
+        // what printing leaves of the densities (the same without printing)
+        let y = rules.printed(&x);
         for e in 0..ne {
-            scale[e] = EMIN + x[e].powf(PENAL) * (1.0 - EMIN);
+            scale[e] = EMIN + y[e].powf(PENAL) * (1.0 - EMIN);
         }
         let op = Op { mesh: &mesh, d: 3, ke: &el.ke, free: &free, extra: &extra, scale: Some(&scale) };
         let rhs: Vec<f64> = (0..3 * nn).map(|i| if free[i] { f[i] } else { u0[i] }).collect();
         let span = (it as f32 / iters as f32 * 0.95, (it as f32 + 0.9) / iters as f32 * 0.95);
-        let (_, resid) = fea::pcg(&op, &rhs, &mut u, 1e-5, 6000, &ctl, span)?;
+        let (_, resid) = fea::pcg(&op, &rhs, &mut u, tol, 6000, ctl, span)?;
         if resid > 0.05 && it == 0 {
             return Err("Die Lösung konvergiert nicht: die Studie ist nicht ausreichend eingespannt.".into());
         }
@@ -200,10 +217,12 @@ pub fn run(inp: &OptInput, sh: &Shared) -> Result<OptResult, String> {
         if it == 0 {
             c0 = comp;
         }
-        let vol_frac = x.iter().sum::<f64>() / ne as f64;
+        let vol_frac = y.iter().sum::<f64>() / ne as f64;
         history.push((comp, vol_frac));
         // sensitivities, filtered
-        let dc: Vec<f64> = (0..ne).map(|e| -PENAL * x[e].powf(PENAL - 1.0) * (1.0 - EMIN) * ce[e]).collect();
+        let dc: Vec<f64> = (0..ne).map(|e| -PENAL * y[e].powf(PENAL - 1.0) * (1.0 - EMIN) * ce[e]).collect();
+        let dc = rules.back(&x, &y, dc);
+        let dv = rules.back(&x, &y, vec![1.0; ne]);
         let mut dcf = vec![0.0; ne];
         for e in 0..ne {
             let (mut s, mut w) = (0.0, 0.0);
@@ -233,10 +252,10 @@ pub fn run(inp: &OptInput, sh: &Shared) -> Result<OptResult, String> {
                     xn[e] = 1.0;
                     continue;
                 }
-                let be = (-dcf[e] / lm).max(0.0).sqrt();
+                let be = (-dcf[e] / (lm * dv[e].max(1e-6))).max(0.0).sqrt();
                 xn[e] = (x[e] * be).clamp((x[e] - mv).max(0.001), (x[e] + mv).min(1.0));
             }
-            if xn.iter().sum::<f64>() > target * ne as f64 {
+            if rules.printed(&xn).iter().sum::<f64>() > target * ne as f64 {
                 l1 = lm;
             } else {
                 l2 = lm;
@@ -245,8 +264,8 @@ pub fn run(inp: &OptInput, sh: &Shared) -> Result<OptResult, String> {
         let change = x.iter().zip(&xn).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
         x = xn;
         if it % 5 == 4 || it + 1 == iters {
-            if let Ok(o) = output(&mesh, &x, &u, &el, &mat, true, inp, &history, c0, comp, t0, &warnings) {
-                *sh.partial.lock().unwrap() = Some(o.0);
+            if let Ok(o) = output(&mesh, &rules.printed(&x), &u, &el, &mat, true, inp, &history, c0, comp, t0, &warnings) {
+                partial(o.0);
             }
         }
         if it > 10 && change < 0.01 {
@@ -254,12 +273,13 @@ pub fn run(inp: &OptInput, sh: &Shared) -> Result<OptResult, String> {
         }
     }
     // final state: solve once more with the last densities for stresses
+    let x = rules.printed(&x);
     for e in 0..ne {
         scale[e] = EMIN + x[e].powf(PENAL) * (1.0 - EMIN);
     }
     let op = Op { mesh: &mesh, d: 3, ke: &el.ke, free: &free, extra: &extra, scale: Some(&scale) };
     let rhs: Vec<f64> = (0..3 * nn).map(|i| if free[i] { f[i] } else { u0[i] }).collect();
-    fea::pcg(&op, &rhs, &mut u, 1e-6, 8000, &ctl, (0.95, 0.99))?;
+    fea::pcg(&op, &rhs, &mut u, 1e-6, 8000, ctl, (0.95, 0.99))?;
     let comp: f64 = {
         let mut kx = vec![0.0; 3 * nn];
         op.apply(&u, &mut kx, &mut fe_buf);
@@ -267,11 +287,11 @@ pub fn run(inp: &OptInput, sh: &Shared) -> Result<OptResult, String> {
     };
     let (out, stl) = output(&mesh, &x, &u, &el, &mat, false, inp, &history, c0, comp, t0, &warnings)?;
     ctl.set(1.0);
-    Ok(OptResult { out, history, stl })
+    Ok(OptResult { out, history, stl, x })
 }
 
 #[allow(clippy::too_many_arguments)]
-fn output(
+pub(super) fn output(
     mesh: &Mesh,
     x: &[f64],
     u: &[f64],
@@ -485,6 +505,8 @@ fn output(
     }
     Ok((
         SimOutput {
+            layer_report: None,
+            thermal_history: None,
             kind: StudyKind::Structural,
             surface: Arc::new(s),
             fields,

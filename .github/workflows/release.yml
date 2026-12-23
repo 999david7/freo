@@ -223,8 +223,8 @@ jobs:
           Start-Process $setup.FullName -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/CURRENTUSER", "/DIR=$dir", "/TASKS=assoc" -Wait
           if (-not (Test-Path "$dir\solidwork.exe")) { throw "solidwork.exe was not installed" }
           if (-not (Test-Path "$dir\solidwork-mcp.exe")) { throw "solidwork-mcp.exe was not installed" }
-          $assoc = (Get-ItemProperty "HKCU:\Software\Classes\.pfprt" -ErrorAction SilentlyContinue).'(default)'
-          if ($assoc -ne "SolidWork.Part") { throw ".pfprt is not associated with SolidWork ($assoc)" }
+          $assoc = (Get-ItemProperty "HKCU:\Software\Classes\.swprt" -ErrorAction SilentlyContinue).'(default)'
+          if ($assoc -ne "SolidWork.Part") { throw ".swprt is not associated with SolidWork ($assoc)" }
           '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}' | & "$dir\solidwork-mcp.exe" | Select-Object -First 1
           Start-Process "$dir\unins000.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES" -Wait
           Start-Sleep -Seconds 3

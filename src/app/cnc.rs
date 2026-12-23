@@ -13,7 +13,7 @@ use crate::cam::sim::{Severity, Step};
 use crate::cam::tools::{Tool, ToolKind};
 use crate::cam::{self, OpKind, Origin, Output, Progress, Setup};
 use crate::slicer::mesh::{self as smesh, Mesh};
-use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, Sense, Stroke, StrokeKind};
 use glam::{DMat3, DVec3};
 use std::hash::{Hash, Hasher};
 
@@ -42,10 +42,11 @@ pub struct MachineDlg {
 
 pub struct CncUi {
     pub open: bool,
-    active: bool,
     pub camera: Camera,
-    cam_init: bool,
+    pub(super) cam_init: bool,
     pub setup: Setup,
+    /// Neu ▸ CNC-Fräsen: name of the machining project and the part it is for
+    pub project: Option<(String, String)>,
     /// orientation of the part on the machine (applied to the model, Z up)
     pub rot: [f64; 9],
     /// 1 = first setup, 2 = turned over for the back
@@ -83,10 +84,10 @@ impl Default for CncUi {
     fn default() -> Self {
         CncUi {
             open: false,
-            active: false,
             camera: Camera::default(),
             cam_init: false,
             setup: Setup::default(),
+            project: None,
             rot: DMat3::IDENTITY.to_cols_array(),
             side: 1,
             user_machines: vec![],
@@ -271,7 +272,7 @@ pub fn tool_mesh(t: &Tool, tip: DVec3, spin: f64, router: bool) -> Vec<f32> {
     let sr = t.shank / 2.0;
     if (sr - r).abs() > 1e-3 {
         // step between cutter and shank
-        revolve(&mut v, tip, flute_top, flute_top + (sr - r).abs().min(1.0), 1, 32, steel, &|_, z| r + (sr - r) * ((z - flute_top) / (sr - r).abs().min(1.0).max(1e-3)).min(1.0));
+        revolve(&mut v, tip, flute_top, flute_top + (sr - r).abs().min(1.0), 1, 32, steel, &|_, z| r + (sr - r) * ((z - flute_top) / (sr - r).abs().clamp(1e-3, 1.0)).min(1.0));
     }
     revolve(&mut v, tip, flute_top, t.stickout, 2, 32, steel, &|_, _| sr);
     // collet nut and holder
@@ -469,15 +470,35 @@ impl App {
     }
 
     pub fn cnc_open(&mut self) {
+        if !self.enter_tool(Tab::Cnc) {
+            return;
+        }
         self.cnc.open = true;
-        self.tab = Tab::Cnc;
+    }
+
+    /// Neu ▸ CNC-Fräsen: first setup, part as modelled. Machine, material and tools stay.
+    pub fn cnc_new_project(&mut self, name: &str) {
+        self.cnc_cancel();
+        self.cnc.job = None;
+        self.cnc_side_one();
+        self.cnc.rot = DMat3::IDENTITY.to_cols_array();
+        self.cnc.setup.carry = None;
+        self.cnc.out = None;
+        self.cnc.scene = None;
+        self.cnc.pb = None;
+        self.cnc.heights = None;
+        self.cnc.error = None;
+        self.cnc.report_open = false;
+        self.cnc.cam_init = false;
+        self.cnc.project = Some((name.to_string(), self.data.name.clone()));
     }
 
     pub fn cnc_close(&mut self) {
         self.cnc_cancel();
         self.cnc.open = false;
         self.cnc.playing = false;
-        self.tab = Tab::Tools;
+        self.tab = self.tool_back_tab(Tab::Tools);
+        self.leave_tools();
     }
 
     pub fn cnc_cancel(&mut self) {
@@ -532,25 +553,7 @@ impl App {
     }
 
     pub fn cnc_tick(&mut self, ctx: &egui::Context) {
-        if self.cnc.open && self.tab != Tab::Cnc {
-            self.cnc_cancel();
-            self.cnc.open = false;
-            self.cnc.playing = false;
-        }
-        let here = self.tab == Tab::Cnc;
-        if here && !self.cnc.active {
-            std::mem::swap(&mut self.camera, &mut self.cnc.camera);
-            self.cnc.active = true;
-            if !self.cnc.cam_init {
-                self.camera = Camera::default();
-                self.fit_pending = true;
-                self.cnc.cam_init = true;
-            }
-        } else if !here && self.cnc.active {
-            std::mem::swap(&mut self.camera, &mut self.cnc.camera);
-            self.cnc.active = false;
-            self.fit_pending = false;
-        }
+        self.leave_tools();
         let done = self.cnc.job.as_ref().and_then(|j| j.out.lock().ok().and_then(|mut g| g.take()));
         if let Some(res) = done {
             let key = self.cnc.job.take().map(|j| j.key).unwrap_or(0);
@@ -562,7 +565,8 @@ impl App {
                         self.say(format!("CNC: {} Arbeitsgänge, {} Bewegungen, Laufzeit {} – Prüfung bestanden, keine Kollisionen.", o.program.ops.len(), moves, fmt_time(o.sim.time)), MsgKind::Success);
                     } else {
                         self.say(format!("CNC: {} Fehler in der Prüfung – NC-Code gesperrt. Siehe Prüfbericht.", e), MsgKind::Error);
-                        self.cnc.report_open = true;
+                        // (finished behind another tool: the message is enough)
+                        self.cnc.report_open = self.tab == Tab::Cnc;
                     }
                     self.cnc.t = o.sim.time;
                     self.cnc.out = Some(Arc::new(o));
@@ -739,6 +743,8 @@ impl App {
                         self.cnc_flip();
                     }
                 }
+            });
+            stack(ui, |ui| {
                 if small(ui, Icon::PrStats, "Werkzeuge …", !busy, self.cnc.tools_open).clicked() {
                     self.cnc.tools_open = !self.cnc.tools_open;
                 }
@@ -840,6 +846,7 @@ impl App {
                 self.cnc_export();
             }
         });
+        self.tool_file_group(ui, crate::filetypes::CAM, true);
         group(ui, "Schließen", |ui| {
             if large(ui, Icon::Close, "CNC\nschließen", true, false).on_hover_text("Zurück zu Werkzeuge").clicked() {
                 self.cnc_close();
@@ -864,7 +871,13 @@ impl App {
         };
         let ext = s.machine.controller.ext();
         let name = format!("{}.{}", self.data.name, ext);
-        let Some(path) = rfd::FileDialog::new().set_title("NC-Code exportieren").set_directory(self.work_dir()).set_file_name(&name).add_filter("NC-Code", &[ext]).save_file() else { return };
+        let (wd, ext) = (self.work_dir(), ext.to_string());
+        let filter = [ext.clone()];
+        let filter: Vec<&str> = filter.iter().map(String::as_str).collect();
+        self.pick(super::creo::PickMode::Save, "NC-Code exportieren", &format!("NC-Code (.{})", ext), &filter, Some(wd), &name, move |app, path| app.cnc_write(files, &ext, path));
+    }
+
+    fn cnc_write(&mut self, files: Vec<(String, String)>, ext: &str, path: std::path::PathBuf) {
         let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| self.data.name.clone());
         let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
         let mut written = vec![];
@@ -942,7 +955,7 @@ impl App {
             num(ui, "Aufmaß seitlich", &mut s.margin_xy, 0.0, 100.0, "mm", 1);
             num(ui, "Aufmaß oben", &mut s.margin_top, 0.0, 100.0, "mm", 1);
             num(ui, "Aufmaß unten (Boden bleibt)", &mut s.margin_bottom, 0.5, 100.0, "mm", 1);
-            ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), dlgkit::CTL_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.label(egui::RichText::new("Nullpunkt").size(13.0).color(TEXT));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(14.0);
@@ -992,7 +1005,7 @@ impl App {
                 ui.label(egui::RichText::new("Bohrer werden passend zu jeder runden senkrechten Bohrung gewählt (Bohrer nie größer als die Bohrung).").size(12.0).color(DIM_TEXT));
                 continue;
             }
-            ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), dlgkit::CTL_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.label(egui::RichText::new("Werkzeug").size(13.0).color(TEXT));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(14.0);
@@ -1008,7 +1021,7 @@ impl App {
                 if op.kind == OpKind::Rough {
                     ui.horizontal(|ui| {
                         ui.add_space(14.0);
-                        ui.checkbox(&mut op.adaptive, "Adaptiv (HSM)").on_hover_text("Kleine seitliche Zustellung, volle Schneidenlänge, geglättete Bahnen und höherer Vorschub – schont den Fräser und ist meist schneller");
+                        dlgkit::check(ui, &mut op.adaptive, "Adaptiv (HSM)").on_hover_text("Kleine seitliche Zustellung, volle Schneidenlänge, geglättete Bahnen und höherer Vorschub – schont den Fräser und ist meist schneller");
                     });
                 }
                 let (mut c, _) = cam::cutting(&t, &material, &machine);
@@ -1159,35 +1172,9 @@ impl App {
         }
         self.camera.depth = bb.diagonal() * 10.0 + 2000.0;
         // navigation as everywhere in SolidWork
-        let (scroll, zoom, mods, pointer) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers, i.pointer.clone()));
-        let local = |p: Pos2| (p.x - rect.min.x, p.y - rect.min.y);
         let hover = resp.hover_pos();
         let over_timeline = hover.is_some_and(|h| h.y > rect.bottom() - 70.0) && self.cnc.out.is_some();
-        if let Some(hp) = hover {
-            if zoom != 1.0 {
-                self.camera.zoom_at(1.0 / zoom as f64, local(hp), size);
-            }
-            if (scroll.y != 0.0 || scroll.x != 0.0) && !over_timeline {
-                if mods.shift {
-                    self.camera.pan(-scroll.x, -scroll.y, size.1);
-                } else if mods.alt {
-                    self.camera.orbit(-scroll.x, -scroll.y);
-                } else {
-                    self.camera.zoom_at((-scroll.y as f64 * 0.0025).exp(), local(hp), size);
-                }
-            }
-        }
-        let delta = pointer.delta();
-        let orbit_btn = pointer.middle_down() || pointer.secondary_down() || (pointer.primary_down() && (mods.alt || !over_timeline));
-        if resp.dragged() && orbit_btn && (delta.x != 0.0 || delta.y != 0.0) {
-            if mods.shift {
-                self.camera.pan(delta.x, delta.y, size.1);
-            } else if mods.ctrl {
-                self.camera.zoom_at((delta.y as f64 * 0.01).exp(), (size.0 / 2.0, size.1 / 2.0), size);
-            } else {
-                self.camera.orbit(delta.x, delta.y);
-            }
-        }
+        navinput::read(ui, &resp, navinput::View::Space { left: !over_timeline }, !over_timeline).apply(&mut self.camera, rect);
         if hover.is_some() && self.cnc.out.is_some() && ui.input(|i| i.key_pressed(egui::Key::Space)) {
             if !self.cnc.playing && self.cnc.t >= self.cnc.total() - 1e-9 {
                 self.cnc.t = 0.0;
@@ -1297,7 +1284,7 @@ impl App {
             painter.rect_stroke(r, 3.0, Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
             let bar = Rect::from_min_size(r.min + vec2(10.0, 22.0), vec2(360.0, 5.0));
             painter.rect_filled(bar, 2.0, Color32::from_rgb(220, 224, 228));
-            painter.rect_filled(Rect::from_min_size(bar.min, vec2(360.0 * k, 5.0)), 2.0, FILE_GREEN);
+            painter.rect_filled(Rect::from_min_size(bar.min, vec2(360.0 * k, 5.0)), 2.0, super::themes::file_tab());
             painter.text(r.min + vec2(10.0, 4.0), Align2::LEFT_TOP, format!("{} ({:.0} %)", stage, k * 100.0), FontId::proportional(12.5), TEXT);
         }
         if self.cnc.out.is_some() && !self.cnc_fresh() {
@@ -1369,7 +1356,7 @@ impl App {
             }
         }
         let cx = x0 + (x1 - x0) * (self.cnc.t / total) as f32;
-        p.circle(pos2(cx, y), 8.0, Color32::WHITE, Stroke::new(2.0_f32, ACCENT));
+        p.circle(pos2(cx, y), 8.0, Color32::WHITE, Stroke::new(2.0_f32, super::themes::accent()));
         p.text(pos2(x1 + 8.0, y), Align2::LEFT_CENTER, fmt_time(total), FontId::proportional(11.5), TEXT);
         p.text(pos2(x0 - 8.0, y), Align2::RIGHT_CENTER, fmt_time(self.cnc.t), FontId::proportional(11.5), TEXT);
     }
@@ -1395,7 +1382,7 @@ impl App {
             return;
         };
         let mut jump: Option<f64> = None;
-        let open = super::dlgkit::cwin(ctx, "cnc_report", "Prüfbericht", false, pos2(420.0, 180.0), 620.0, |ui| {
+        let open = super::dlgkit::cwin(ctx, "cnc_report", "Prüfbericht", pos2(420.0, 180.0), 620.0, |ui| {
             super::dlgkit::pad(ui, 10.0, |ui| {
                 let e = o.sim.errors();
                 if e == 0 {
@@ -1455,7 +1442,7 @@ impl App {
 
     fn cnc_tools_window(&mut self, ctx: &egui::Context) {
         let mut remove = None;
-        let open = super::dlgkit::cwin(ctx, "cnc_tools", "Werkzeuge", false, pos2(360.0, 160.0), 860.0, |ui| {
+        let open = super::dlgkit::cwin(ctx, "cnc_tools", "Werkzeuge", pos2(360.0, 160.0), 860.0, |ui| {
             super::dlgkit::pad(ui, 10.0, |ui| {
                 egui::ScrollArea::vertical().max_height(440.0).show(ui, |ui| {
                     egui::Grid::new("cnc_tool_grid").striped(true).spacing(vec2(8.0, 4.0)).show(ui, |ui| {
@@ -1537,7 +1524,7 @@ impl App {
         let mut apply = false;
         let mut save_own = false;
         let mut all: Vec<Machine> = self.cnc.user_machines.iter().cloned().chain(machines::all_machines()).collect();
-        let open = super::dlgkit::cwin(ctx, "cnc_machine_dlg", "CNC-Maschine", false, pos2(260.0, 120.0), 980.0, |ui| {
+        let open = super::dlgkit::cwin(ctx, "cnc_machine_dlg", "CNC-Maschine", pos2(260.0, 120.0), 980.0, |ui| {
             super::dlgkit::pad(ui, 10.0, |ui| {
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
@@ -1563,7 +1550,7 @@ impl App {
                             let r = Rect::from_min_size(hr.min + vec2(x, 0.0), vec2(125.0, 26.0));
                             let resp = ui.interact(r, ui.id().with(("cnc_sort", label)), Sense::click());
                             let arrow = if d.sort == sb { if d.asc { " ▲" } else { " ▼" } } else { "" };
-                            ui.painter().text(r.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, format!("{}{}", label, arrow), FontId::proportional(13.0), if resp.hovered() { ACCENT } else { TEXT });
+                            ui.painter().text(r.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, format!("{}{}", label, arrow), FontId::proportional(13.0), if resp.hovered() { super::themes::accent() } else { TEXT });
                             if resp.clicked() {
                                 if d.sort == sb {
                                     d.asc = !d.asc;
@@ -1648,20 +1635,12 @@ impl App {
                         });
                     });
                 });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if super::dlgkit::btn(ui, "Als eigene Maschine speichern", 230.0, 0) {
-                        save_own = true;
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if super::dlgkit::btn(ui, "Abbrechen", 100.0, 0) {
-                            keep = false;
-                        }
-                        if super::dlgkit::btn(ui, "OK", 100.0, 1) {
-                            apply = true;
-                        }
-                    });
-                });
+                match super::dlgkit::footer(ui, &[("Als eigene Maschine speichern", true)], &[("OK", true), ("Abbrechen", true)]) {
+                    Some("Als eigene Maschine speichern") => save_own = true,
+                    Some("OK") => apply = true,
+                    Some("Abbrechen") => keep = false,
+                    _ => {}
+                }
             });
         });
         if save_own {

@@ -10,21 +10,22 @@ impl App {
         // Creo-style dialogs (grey title bar, fixed width), named as on the ribbon
         use super::dlgkit::{cwin, pad};
         if self.windows.mass {
-            self.windows.mass = cwin(ctx, "mass_dlg", "Masseneigenschaften", false, egui::pos2(300.0, 170.0), 420.0, |ui| pad(ui, 10.0, |ui| self.mass_ui(ui)));
+            self.windows.mass = cwin(ctx, "mass_dlg", "Masseneigenschaften", egui::pos2(300.0, 170.0), 420.0, |ui| pad(ui, 10.0, |ui| self.mass_ui(ui)));
         }
         if self.windows.info {
-            self.windows.info = cwin(ctx, "info_dlg", "Modellinfo", false, egui::pos2(300.0, 170.0), 560.0, |ui| pad(ui, 10.0, |ui| self.info_ui(ui)));
+            self.windows.info = cwin(ctx, "info_dlg", "Modellinfo", egui::pos2(300.0, 170.0), 560.0, |ui| pad(ui, 10.0, |ui| self.info_ui(ui)));
         }
-        if self.measure && !cwin(ctx, "measure_dlg", "Messen", false, egui::pos2(300.0, 200.0), 340.0, |ui| pad(ui, 10.0, |ui| self.measure_ui(ui))) {
+        if self.measure && !cwin(ctx, "measure_dlg", "Messen", egui::pos2(300.0, 200.0), 340.0, |ui| pad(ui, 10.0, |ui| self.measure_ui(ui))) {
             self.measure = false;
+            self.selection.clear();
             self.selection.clear();
         }
 
         if self.windows.controls {
-            self.windows.controls = cwin(ctx, "controls_dlg", "Steuerung", false, egui::pos2(300.0, 170.0), 760.0, |ui| pad(ui, 10.0, controls_grid));
+            self.windows.controls = cwin(ctx, "controls_dlg", "Steuerung", egui::pos2(300.0, 170.0), 760.0, |ui| pad(ui, 10.0, controls_grid));
         }
         if self.windows.about {
-            self.windows.about = cwin(ctx, "about_dlg", "Über SolidWork", false, egui::pos2(360.0, 200.0), 440.0, |ui| {
+            self.windows.about = cwin(ctx, "about_dlg", "Über SolidWork", egui::pos2(360.0, 200.0), 440.0, |ui| {
                 pad(ui, 10.0, |ui| {
                     ui.heading("SolidWork");
                     ui.label("Ein parametrischer, KE-basierter 3D-CAD-Modellierer im Stil von Creo für macOS, geschrieben in Rust.");
@@ -51,7 +52,7 @@ impl App {
         let mut save = None;
         ui.label(format!("Generisches Modell: {}   •   {} Instanz(en)", self.data.name, fam.instances.len()));
         ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("famcol").width(180.0).selected_text("＋ Spalte hinzufügen").show_ui(ui, |ui| {
+            dlgkit::list("famcol").width(180.0).selected_text("＋ Spalte hinzufügen").show_ui(ui, |ui| {
                 let mut add = None;
                 for p in &self.data.parameters {
                     let c = FamilyColumn::Parameter(p.name.clone());
@@ -113,7 +114,7 @@ impl App {
                 }
                 ui.label("");
                 ui.end_row();
-                if ui.radio(fam.active.is_none(), "").on_hover_text("Generisches Modell anzeigen").clicked() {
+                if dlgkit::choice(ui, fam.active.is_none(), "").on_hover_text("Generisches Modell anzeigen").clicked() {
                     fam.active = None;
                 }
                 ui.label(RichText::new(format!("{} (generisch)", self.data.name)).italics());
@@ -132,10 +133,10 @@ impl App {
                 ui.label("");
                 ui.end_row();
                 for (i, inst) in fam.instances.iter_mut().enumerate() {
-                    if ui.radio(fam.active == Some(i), "").on_hover_text("Diese Instanz im Grafikfenster anzeigen").clicked() {
+                    if dlgkit::choice(ui, fam.active == Some(i), "").on_hover_text("Diese Instanz im Grafikfenster anzeigen").clicked() {
                         fam.active = Some(i);
                     }
-                    ui.add(egui::TextEdit::singleline(&mut inst.name).desired_width(130.0));
+                    ui.add(dlgkit::edit(&mut inst.name).desired_width(130.0));
                     while inst.values.len() < fam.columns.len() {
                         inst.values.push("*".into());
                     }
@@ -146,7 +147,7 @@ impl App {
                             FamilyColumn::Parameter(_) => t != "*" && !t.is_empty() && crate::model::expr::eval(&t, &vars).is_err(),
                             FamilyColumn::Feature(_) => !matches!(t.to_uppercase().as_str(), "*" | "" | "J" | "N" | "Y" | "JA" | "NEIN" | "YES" | "NO" | "0" | "1"),
                         };
-                        let mut te = egui::TextEdit::singleline(v).desired_width(60.0);
+                        let mut te = dlgkit::edit(v).desired_width(60.0);
                         if bad {
                             te = te.text_color(Color32::from_rgb(200, 30, 30));
                         }
@@ -207,8 +208,8 @@ impl App {
             }
         };
         let dir = self.path.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_else(|| self.browser_dir.clone());
-        let p = dir.join(format!("{}.pfprt", inst.name.to_lowercase()));
-        match serde_json::to_string_pretty(&inst).map_err(|e| e.to_string()).and_then(|s| std::fs::write(&p, s).map_err(|e| e.to_string())) {
+        let p = dir.join(format!("{}.swprt", inst.name.to_lowercase()));
+        match serde_json::to_string_pretty(&inst).map_err(|e| e.to_string()).and_then(|s| crate::model::fileio::write_atomic(&p, s).map_err(|e| e.to_string())) {
             Ok(_) => {
                 self.say(format!("Instanz {} als {} gespeichert.", inst.name, p.display()), MsgKind::Success);
                 self.add_recent(&p);
@@ -237,7 +238,7 @@ impl App {
                 self.dirty = true;
             }
             let current = MATERIALS.iter().find(|(_, v)| (v - self.data.density).abs() < 1e-12).map(|(n, _)| *n).unwrap_or("Werkstoff");
-            egui::ComboBox::from_id_salt("mat").selected_text(current).show_ui(ui, |ui| {
+            dlgkit::list("mat").selected_text(current).show_ui(ui, |ui| {
                 for (n, v) in MATERIALS {
                     if ui.selectable_label(current == n, n).clicked() {
                         self.data.density = v;
@@ -251,7 +252,7 @@ impl App {
     }
 
     fn mass_grid(ui: &mut egui::Ui, m: &export::MassProps) {
-        egui::Grid::new("mass").striped(true).show(ui, |ui| {
+        egui::Grid::new("mass").min_row_height(20.0).striped(true).show(ui, |ui| {
             let row = |ui: &mut egui::Ui, a: &str, b: String| {
                 ui.label(RichText::new(a).strong());
                 ui.label(b);
@@ -285,7 +286,7 @@ impl App {
             r.time * 1000.0
         ));
         egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-            egui::Grid::new("info").striped(true).show(ui, |ui| {
+            egui::Grid::new("info").min_row_height(20.0).striped(true).show(ui, |ui| {
                 for h in ["#", "Name", "Typ", "Status", "Eltern"] {
                     ui.label(RichText::new(h).strong());
                 }
@@ -403,32 +404,37 @@ impl App {
             ui.separator();
             ui.label(RichText::new(txt).strong().size(15.0));
         }
-        if ui.button("Schließen").clicked() {
-            self.measure = false;
-            self.selection.clear();
-        }
     }
 }
 
-/// Mouse and keyboard controls (Steuerung window, Einstellungen ▸ Maus & Tastatur).
+/// Mouse and keyboard controls as they are set now (Steuerung window, Einstellungen ▸ Tastatur).
 pub fn controls_grid(ui: &mut egui::Ui) {
-    {
-        for (a, b) in [
-            ("Drehen", "Mittlere Taste ziehen · Rechte Taste ziehen · ⌥ + ziehen · ⌥ + Zwei-Finger-Scrollen"),
-            ("Verschieben", "⇧ + mittlere/rechte Taste ziehen · ⇧ + Zwei-Finger-Scrollen"),
-            ("Zoomen", "Mausrad · Zusammenziehen · ⌃ + mittlere Taste ziehen"),
-            ("Auswählen / hinzufügen", "Klicken / ⇧-Klick oder ⌘-Klick"),
-            ("Definition editieren", "Fläche oder Baumelement doppelklicken"),
-            ("Kontextmenü", "Rechtsklick"),
-            ("Rückgängig / Wiederholen", "⌘Z / ⇧⌘Z"),
-            ("Regenerieren", "⌘G"),
-        ("Einstellungen", "⌘,"),
-            ("Standardausrichtung / Einpassen", "⌘D / ⌘F"),
-            ("KE abschließen / abbrechen", "Enter / Esc"),
-            ("Skizzierer", "Esc beendet eine Kette, dann zurück zu Auswählen; Entf löscht die Auswahl; Bemaßung doppelklicken zum Ändern"),
-        ] {
-            key_row(ui, a, b);
-        }
+    use super::keymap::Act;
+    use super::navinput::Move;
+    let p = navinput::prefs(ui.ctx());
+    // several commands in one row: their first keys, "–" for none
+    let keys = |acts: &[Act]| acts.iter().map(|a| p.keys.hint(*a)).map(|h| if h.is_empty() { "–".into() } else { h }).collect::<Vec<String>>().join(" / ");
+    let rows: [(&str, String); 17] = [
+        ("Drehen", p.nav.ways(Move::Orbit)),
+        ("Verschieben", p.nav.ways(Move::Pan)),
+        ("Zoomen", p.nav.ways(Move::Zoom)),
+        ("Auswählen / hinzufügen", "Klicken / ⇧-Klick oder ⌘-Klick".into()),
+        ("Definition editieren", "Fläche oder Baumelement doppelklicken".into()),
+        ("Skizze / Profil / Drehen / Zug-KE", keys(&[Act::Sketch, Act::Extrude, Act::Revolve, Act::Sweep])),
+        ("Bohrung / Rundung / Fase / Schale", keys(&[Act::Hole, Act::Round, Act::Chamfer, Act::Shell])),
+        ("Muster / Spiegeln / Ebene / Achse", keys(&[Act::Pattern, Act::Mirror, Act::Plane, Act::Axis])),
+        ("Im KE: Skizze / Maß / Umkehren / Entfernen", keys(&[Act::InSketch, Act::InValue, Act::InFlip, Act::InRemove])),
+        ("Im KE: Dünn / Fläche / Symmetrisch / Durch alle", keys(&[Act::InThin, Act::InSurface, Act::InSymmetric, Act::InThrough])),
+        ("Kontextmenü", "Rechtsklick".into()),
+        ("Rückgängig / Wiederholen", keys(&[Act::Undo, Act::Redo])),
+        ("Regenerieren", keys(&[Act::Regen])),
+        ("Einstellungen", keys(&[Act::Settings])),
+        ("Standardausrichtung / Einpassen", keys(&[Act::ViewStd, Act::Fit])),
+        ("KE abschließen / abbrechen", keys(&[Act::Confirm, Act::Cancel])),
+        ("Skizzierer", "Esc beendet eine Kette, dann zurück zu Auswählen; Bemaßung doppelklicken zum Ändern".into()),
+    ];
+    for (a, b) in rows {
+        key_row(ui, a, &b);
     }
 }
 

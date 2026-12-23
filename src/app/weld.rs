@@ -3,7 +3,7 @@
 //! ISO 2553 weld symbols in the graphics window and in drawings, and the weld table.
 //! The engine lives in `crate::model::weld`.
 
-use super::dlgkit::{btn, chk, combo, cwin, hline, lbl, lbl_bold, lbl_dim, pad};
+use super::dlgkit::{chk, combo, cwin, hline, lbl, lbl_bold, lbl_dim, pad};
 use super::icons::Icon;
 use super::ribbon::{group, large, rich_tip, small, stack};
 use super::*;
@@ -280,7 +280,7 @@ impl App {
                 let Some(&comp) = v.display.tag_owner.get(&t.face_tag(c.face_a)) else { return };
                 let Some(x) = v.shown.get(&comp).map(|pl| pl.inverse()) else { return };
                 let r = t.edge_ref(ci);
-                let edge = EdgeRef { a: x.point(r.a), m: x.point(r.m), b: x.point(r.b), n1: x.vector(r.n1), n2: x.vector(r.n2), closed: r.closed };
+                let edge = EdgeRef { a: x.point(r.a), m: x.point(r.m), b: x.point(r.b), n1: x.vector(r.n1), n2: x.vector(r.n2), closed: r.closed, owners: None, keys: None };
                 let wr = WeldRef::Edge { comp, edge };
                 if let Some(i) = e.weld.refs.iter().position(|q| matches!(q, WeldRef::Edge { comp: c2, edge: e2 } if *c2 == comp && (e2.m - edge.m).length() < 1e-6)) {
                     e.weld.refs.remove(i);
@@ -299,7 +299,7 @@ impl App {
                 let Some(&comp) = v.display.tag_owner.get(&t.face_tag(f)) else { return };
                 let Some(x) = v.shown.get(&comp).map(|pl| pl.inverse()) else { return };
                 let fr = t.face_ref(f);
-                let local = FaceRef { point: x.point(fr.point), normal: x.vector(fr.normal) };
+                let local = FaceRef { point: x.point(fr.point), normal: x.vector(fr.normal), owner: None, key: None };
                 match e.pending.take() {
                     Some((a, fa)) if a != comp => {
                         e.weld.refs.push(WeldRef::Faces { a, fa, b: comp, fb: local });
@@ -381,7 +381,7 @@ impl App {
         let pending = e.pending.map(|(c, _)| self.component(c).map(|c| c.part.clone()).unwrap_or_default());
         let mut finish = None;
         let title = e.weld.ty.name();
-        cwin(ctx, "weld_dash", title, false, pos2(380.0, 150.0), 380.0, |ui| {
+        let open = cwin(ctx, "weld_dash", title, pos2(380.0, 150.0), 380.0, |ui| {
             pad(ui, 10.0, |ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                 lbl_bold(ui, "Referenzen");
@@ -410,7 +410,7 @@ impl App {
                 egui::Grid::new("weld_params").num_columns(2).spacing(vec2(10.0, 5.0)).show(ui, |ui| {
                     let w = &mut e.weld;
                     lbl(ui, "Name");
-                    ui.add(egui::TextEdit::singleline(&mut w.name).desired_width(160.0));
+                    ui.add(dlgkit::edit(&mut w.name).desired_width(160.0));
                     ui.end_row();
                     match w.ty {
                         WeldType::Fillet => {
@@ -520,17 +520,16 @@ impl App {
                     }
                     _ => {}
                 }
-                ui.horizontal(|ui| {
-                    ui.add_space(ui.available_width() - 190.0);
-                    if btn(ui, "OK", 90.0, 1) {
-                        finish = Some(true);
-                    }
-                    if btn(ui, "Abbrechen", 90.0, 0) {
-                        finish = Some(false);
-                    }
-                });
+                match super::dlgkit::footer(ui, &[], &[("OK", true), ("Abbrechen", true)]) {
+                    Some("OK") => finish = Some(true),
+                    Some("Abbrechen") => finish = Some(false),
+                    _ => {}
+                }
             });
         });
+        if !open {
+            finish = Some(false);
+        }
         self.weld.edit = Some(e);
         if let Some(ok) = finish {
             self.weld_finish(ok);
@@ -562,7 +561,7 @@ impl App {
         let supp: Vec<(u64, bool)> = self.welds().map(|s| s.welds.iter().map(|w| (w.id, w.suppressed)).collect()).unwrap_or_default();
         let mut act: Option<(u64, u8)> = None;
         let mut sel = self.weld.sel;
-        let open = cwin(ctx, "weld_table", "Schweißnahttabelle", true, pos2(300.0, 420.0), 860.0, |ui| {
+        let open = cwin(ctx, "weld_table", "Schweißnahttabelle", pos2(300.0, 420.0), 860.0, |ui| {
             pad(ui, 10.0, |ui| {
                 lbl_dim(ui, &format!("Zusatzwerkstoff: {}", filler));
                 egui::Grid::new("weld_tab").striped(true).num_columns(9).spacing(vec2(12.0, 4.0)).show(ui, |ui| {
@@ -637,7 +636,7 @@ impl App {
         let Some(a) = &mut self.asm else { return };
         let mut f = a.data.welds.filler;
         let mut changed = false;
-        let open = cwin(ctx, "weld_setup", "Schweißparameter", true, pos2(330.0, 160.0), 380.0, |ui| {
+        let open = cwin(ctx, "weld_setup", "Schweißparameter", pos2(330.0, 160.0), 380.0, |ui| {
             pad(ui, 10.0, |ui| {
                 lbl(ui, "Zusatzwerkstoff");
                 let names: Vec<&str> = wd::FILLERS.iter().map(|x| x.0).collect();
@@ -907,6 +906,7 @@ impl App {
                     orient: crate::model::drawing::Orientation::Landscape,
                     template: true,
                     projection: crate::model::drawing::Projection::First,
+                    format: None,
                 };
                 self.new_drawing(&nd);
                 if let Some(d) = &mut self.drw {
@@ -921,7 +921,7 @@ impl App {
 
 /// Texts for drawings: the stroke font knows no symbol characters.
 fn drawing_text(s: &str) -> String {
-    s.replace('×', "x").replace("◯ ", "").replace("⚑ ", "").replace('◺', "").replace('‖', "").replace('⊬', "").replace('○', "").replace('⊓', "").replace("  ", " ")
+    s.replace('×', "x").replace("◯ ", "").replace("⚑ ", "").replace(['◺', '‖', '⊬', '○', '⊓'], "").replace("  ", " ")
 }
 
 /// Paints a weld symbol with its junction at `j` (screen, y down).

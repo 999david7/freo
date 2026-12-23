@@ -516,11 +516,10 @@ pub fn weld(welds: &[WeldFacts], comps: usize, editing: bool) -> Tips {
                     }
                 }
             }
-            WeldType::Spot => {
-                if w.t_min > 0.0 && w.size < 4.0 * w.t_min.sqrt() - 1e-9 {
+            WeldType::Spot
+                if w.t_min > 0.0 && w.size < 4.0 * w.t_min.sqrt() - 1e-9 => {
                     t.warn(format!("{}: Schweißpunkt zu klein", w.name), format!("d = {} mm bei {} mm Blech: Faustregel d ≈ 5 × √t = {} mm.", de(w.size, 1), de(w.t_min, 1), de(5.0 * w.t_min.sqrt(), 1)));
                 }
-            }
             _ => {}
         }
     }

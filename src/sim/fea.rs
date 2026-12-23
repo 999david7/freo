@@ -194,8 +194,16 @@ pub struct ThermalOut {
     pub conv_out: f64,
 }
 pub fn solve_thermal(mesh: &Mesh, inp: &ThermalIn, ctl: &Ctl, span: (f32, f32)) -> Result<ThermalOut, String> {
+    solve_regions(mesh, inp, ctl, span, &[inp.k], &[])
+}
+
+/// Conductivities in W/(mm K). An empty ownership map denotes one material.
+pub(super) fn solve_regions(mesh: &Mesh, inp: &ThermalIn, ctl: &Ctl, span: (f32, f32), conductivity: &[f64], owners: &[usize]) -> Result<ThermalOut, String> {
     ctl.check()?;
-    if !inp.k.is_finite() || inp.k <= 0.0 {
+    if conductivity.is_empty()
+        || conductivity.iter().any(|k| !k.is_finite() || *k <= 0.0)
+        || (!owners.is_empty() && (owners.len() != mesh.elems.len() || owners.iter().any(|&i| i >= conductivity.len())))
+    {
         return Err("Ungültige Wärmeleitfähigkeit.".into());
     }
     let n = mesh.nodes.len();
@@ -225,14 +233,22 @@ pub fn solve_thermal(mesh: &Mesh, inp: &ThermalIn, ctl: &Ctl, span: (f32, f32)) 
         spaces[i as usize].prescribe(V3::X, t - base[i as usize])?
     }
     NodeSpace::finish(&mut spaces, 1);
-    let mut k = Box::new([[DMat3::ZERO; NODES]; NODES]);
-    element::gauss(mesh.grid.h, |w, _, grad| {
-        for a in 0..NODES {
-            for b in 0..NODES {
-                k[a][b].x_axis.x += w * inp.k * grad[a].dot(grad[b])
-            }
-        }
-    });
+    let blocks: Vec<_> = conductivity
+        .iter()
+        .map(|&lambda| {
+            let mut k = Box::new([[DMat3::ZERO; NODES]; NODES]);
+            element::gauss(mesh.grid.h, |w, _, grad| {
+                for a in 0..NODES {
+                    for b in 0..NODES {
+                        k[a][b].x_axis.x += w * lambda * grad[a].dot(grad[b])
+                    }
+                }
+            });
+            k
+        })
+        .collect();
+    let owner = |e: usize| if owners.is_empty() { 0 } else { owners[e] };
+    let block = |e| &*blocks[owner(e)];
     let mut q = vec![V3::ZERO; n];
     let mut film = vec![Vec::new(); n];
     for &(i, v) in &inp.heat {
@@ -250,7 +266,7 @@ pub fn solve_thermal(mesh: &Mesh, inp: &ThermalIn, ctl: &Ctl, span: (f32, f32)) 
     }
     let lift: Vec<_> = spaces.iter().map(|s| s.value).collect();
     let mut rhs = q.clone();
-    for (f, ku) in rhs.iter_mut().zip(system::apply_elements(mesh, &k, &lift)) {
+    for (f, ku) in rhs.iter_mut().zip(system::apply_by_element(mesh, block, &lift)) {
         *f -= ku
     }
     for (j, col) in film.iter().enumerate() {
@@ -259,10 +275,10 @@ pub fn solve_thermal(mesh: &Mesh, inp: &ThermalIn, ctl: &Ctl, span: (f32, f32)) 
         }
     }
     ctl.set(span.0 + (span.1 - span.0) * 0.2);
-    let sys = System::assemble(mesh, &spaces, &k, &film, ctl)?;
+    let sys = System::assemble_by_element(mesh, &spaces, block, &film, ctl)?;
     let (x, iters, resid) = sys.solve(&system::reduce(&spaces, &rhs), 1e-10, ctl)?;
     let temp: Vec<_> = spaces.iter().map(|s| s.value + s.expand(&x)).collect();
-    let mut internal = system::apply_elements(mesh, &k, &temp);
+    let mut internal = system::apply_by_element(mesh, block, &temp);
     for (j, col) in film.iter().enumerate() {
         for &(i, h) in col {
             internal[i].x += h * temp[j].x
@@ -278,18 +294,28 @@ pub fn solve_thermal(mesh: &Mesh, inp: &ThermalIn, ctl: &Ctl, span: (f32, f32)) 
             }
         }
     }
-    let mut flux = vec![V3::ZERO; n];
+    let flux = region_flux(mesh, |e| conductivity[owner(e)], &temp);
+    ctl.set(span.1);
+    Ok(ThermalOut { t, flux, iters, resid, heat_in, thermostat, conv_out })
+}
+
+pub(super) fn thermal_flux(mesh: &Mesh, conductivity: f64, temp: &[V3]) -> Vec<V3> {
+    region_flux(mesh, |_| conductivity, temp)
+}
+
+fn region_flux(mesh: &Mesh, k: impl Fn(usize) -> f64, temp: &[V3]) -> Vec<V3> {
+    let mut flux = vec![V3::ZERO; mesh.nodes.len()];
     let grad: Vec<_> = (0..NODES).map(|a| element::gradient(element::node_coords(a), mesh.grid.h)).collect();
-    for en in &mesh.elems {
+    for (e, en) in mesh.elems.iter().enumerate() {
+        let conductivity = k(e);
         for (a, &i) in en.iter().enumerate() {
             for (b, &j) in en.iter().enumerate() {
-                flux[i as usize] -= grad[a][b] * (inp.k * (temp[j as usize].x - temp[i as usize].x))
+                flux[i as usize] -= grad[a][b] * (conductivity * (temp[j as usize].x - temp[i as usize].x))
             }
         }
     }
     for (v, adj) in flux.iter_mut().zip(&mesh.incident) {
         *v /= adj.len() as f64
     }
-    ctl.set(span.1);
-    Ok(ThermalOut { t, flux, iters, resid, heat_in, thermostat, conv_out })
+    flux
 }

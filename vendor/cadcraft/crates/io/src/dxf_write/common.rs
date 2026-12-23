@@ -36,9 +36,6 @@ struct AttdefIndexes {
 
 thread_local! {
     static ATTDEF_INDEXES: RefCell<AttdefIndexes> = RefCell::new(AttdefIndexes::default());
-    /// Entities of a block definition examined while matching an attribute to its ATTDEF.
-    #[cfg(test)]
-    static ATTDEF_VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The first ATTDEF of each tag in `block`, by upper-case tag, when there are at most `budget`
@@ -47,7 +44,6 @@ thread_local! {
 fn attdef_index_within(block: &Block, budget: usize) -> Option<BTreeMap<String, Handle>> {
     let mut by_tag = BTreeMap::new();
     for e in block.entities.iter() {
-        count_attdef_visit();
         if let EntityKind::AttDef(ad) = &e.kind {
             let key = ad.tag.to_ascii_uppercase();
             if by_tag.contains_key(&key) {
@@ -66,7 +62,6 @@ fn attdef_index_within(block: &Block, budget: usize) -> Option<BTreeMap<String, 
 /// definition at most, stopping at the match. Nothing from the scan is stored.
 fn scan_attdef(block: &Block, tag: &str) -> Option<Handle> {
     for e in block.entities.iter() {
-        count_attdef_visit();
         if let EntityKind::AttDef(ad) = &e.kind
             && ad.tag.eq_ignore_ascii_case(tag)
         {
@@ -113,24 +108,6 @@ pub(super) fn attdef_base<'a>(block: &'a Block, tag: &str) -> Option<&'a Common>
         })
         .unwrap_or_else(|_| scan_attdef(block, tag));
     block.entities.get(found?).map(|e| &e.common)
-}
-
-/// One more definition entity examined (counted in tests).
-fn count_attdef_visit() {
-    #[cfg(test)]
-    ATTDEF_VISITS.with(|n| n.set(n.get().saturating_add(1)));
-}
-
-/// How many definition entities attribute reads have examined on this thread.
-#[cfg(test)]
-pub(crate) fn attdef_definition_visits() -> u64 {
-    ATTDEF_VISITS.with(std::cell::Cell::get)
-}
-
-/// Start a definition-visit count from zero.
-#[cfg(test)]
-pub(crate) fn reset_attdef_definition_visits() {
-    ATTDEF_VISITS.with(|n| n.set(0));
 }
 
 /// `AcadAnnotative` xdata marking an annotative style or block.

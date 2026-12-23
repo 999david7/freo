@@ -405,7 +405,7 @@ fn evolve(setup: &mut FlowSetup, ctl: &Ctl, snapshot: &mut dyn FnMut(FlowField),
     for step in 1..=total {
         ctl.check()?;
         setup.lbm.step();
-        let avg = step > avg_from && ((step - avg_from) % 4 == 0 || step == total);
+        let avg = step > avg_from && ((step - avg_from).is_multiple_of(4) || step == total);
         let picture = (!wall_loading && step % (total / 8).max(1) == 0) || step == total;
         if !avg && !picture && step % 32 != 0 {
             continue;

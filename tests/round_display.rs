@@ -21,7 +21,7 @@ fn rounded_slab(front_round: bool) -> Session {
         call(&mut s, "add_round", json!({ "edges": { "face_dir": "+Z" }, "radius": 3 }));
     }
     if let Ok(dir) = std::env::var("FREO_ROUND_SAVE") {
-        let name = if front_round { "slab_front.pfprt" } else { "slab.pfprt" };
+        let name = if front_round { "slab_front.swprt" } else { "slab.swprt" };
         call(&mut s, "save_model", json!({ "path": format!("{}/{}", dir, name) }));
     }
     s
@@ -136,7 +136,7 @@ fn pocket(through: bool) -> Session {
     call(&mut s, "add_extrude", cut);
     call(&mut s, "add_round", json!({ "edges": { "direction": "Y", "convex": false }, "radius": 8 }));
     if let Ok(dir) = std::env::var("FREO_ROUND_SAVE") {
-        call(&mut s, "save_model", json!({ "path": format!("{}/pocket{}.pfprt", dir, if through { "_through" } else { "" }) }));
+        call(&mut s, "save_model", json!({ "path": format!("{}/pocket{}.swprt", dir, if through { "_through" } else { "" }) }));
     }
     s
 }

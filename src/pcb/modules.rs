@@ -107,8 +107,7 @@ impl Module {
     /// Standalone board with the actual pin drills and mounting holes. The same pin table
     /// supplies the schematic, carrier land pattern and test bench.
     pub fn board(self) -> Board {
-        let mut b = Board::default();
-        b.outline = vec![self.outline()];
+        let mut b = Board { outline: vec![self.outline()], ..Default::default() };
         let fp = footprints::library().iter().find(|f| f.id == self.id()).unwrap().clone();
         let nets = vec![String::new(); fp.pads.len()];
         b.footprints.push(FpInst { reference: "U1".into(), value: self.name().into(), fp, pos: P::ZERO, rot: 0.0, bottom: false, nets, locked: true });

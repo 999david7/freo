@@ -91,6 +91,7 @@ pub struct AppsUi {
     pub mold_cav: usize,
     pub mold_res: Option<super::apps2::MoldShown>,
     pub base_open: bool,
+    pub stress: super::stresstest::StressUi,
     // Generatives Design
     pub gen_open: bool,
     pub gen_volume: f64,
@@ -155,6 +156,8 @@ pub struct AppsUi {
     pub render_quality: usize,
     /// start rendering once the view is fitted (screenshot scenes)
     pub render_auto: bool,
+    /// Engineering: calculations and component generators
+    pub eng: super::engineering::EngUi,
 }
 
 impl Default for AppsUi {
@@ -177,6 +180,7 @@ impl Default for AppsUi {
             mold_cav: 1,
             mold_res: None,
             base_open: false,
+            stress: Default::default(),
             gen_open: false,
             gen_volume: 0.35,
             gen_iter: 40,
@@ -233,6 +237,7 @@ impl Default for AppsUi {
             render_el: 55.0,
             render_quality: 1,
             render_auto: false,
+            eng: Default::default(),
         }
     }
 }
@@ -241,7 +246,7 @@ impl Default for AppsUi {
 pub fn progress_row(ui: &mut egui::Ui, frac: f32, stage: &str, secs: f64) -> bool {
     let mut stop = false;
     ui.horizontal(|ui| {
-        ui.add(egui::ProgressBar::new(frac.clamp(0.0, 1.0)).desired_width(ui.available_width() - 110.0).text(format!("{} – {:.0} %, {:.0} s", stage, frac * 100.0, secs)));
+        ui.add(egui::ProgressBar::new(frac.clamp(0.0, 1.0)).corner_radius(1.0).desired_width(ui.available_width() - 110.0).text(format!("{} – {:.0} %, {:.0} s", stage, frac * 100.0, secs)));
         if ui.button("Abbrechen").clicked() {
             stop = true;
         }
@@ -251,7 +256,7 @@ pub fn progress_row(ui: &mut egui::Ui, frac: f32, stage: &str, secs: f64) -> boo
 
 /// Label / value rows in two columns.
 pub fn kv(ui: &mut egui::Ui, id: &str, rows: &[(String, String)]) {
-    egui::Grid::new(id).num_columns(2).spacing(vec2(16.0, 5.0)).show(ui, |ui| {
+    egui::Grid::new(id).min_row_height(20.0).num_columns(2).spacing(vec2(16.0, 5.0)).show(ui, |ui| {
         for (k, v) in rows {
             ui.label(RichText::new(k).color(dlgkit_dim()));
             ui.label(RichText::new(v).color(Color32::from_rgb(30, 34, 40)));
@@ -362,6 +367,30 @@ impl App {
             .clicked()
             {
                 self.open_moldbase();
+            }
+            if rich_tip(
+                large(ui, Icon::StudyStruct, "Belastungs-\ntest", part, self.apps.stress.open),
+                Icon::StudyStruct,
+                "Belastungstest",
+                "Prüft das Teil aus Metall, Kunststoff oder anderem Material unter Last, zeigt die am stärksten belastete Stelle und entfernt auf Wunsch Material, das nichts trägt.",
+            )
+            .clicked()
+            {
+                if self.apps.stress.open {
+                    self.apps.stress.open = false;
+                } else {
+                    self.stress_open();
+                }
+            }
+            if rich_tip(
+                large(ui, Icon::Lightweight, "Automatisch\noptimieren", part && !self.stress_busy(), false),
+                Icon::Lightweight,
+                "Automatisch optimieren",
+                "Topologieoptimierung mit einem Klick: testet das Teil, sucht die leichteste Form, die sicher hält, prüft sie nach und zeigt sie. Das Original bleibt.",
+            )
+            .clicked()
+            {
+                self.auto_start();
             }
             if rich_tip(
                 large(ui, Icon::GenDesign, "Generatives\nDesign", part, self.apps.gen_open),
@@ -481,6 +510,18 @@ impl App {
                 self.apps.tol_open = !self.apps.tol_open;
             }
         });
+        group(ui, "Engineering", |ui| {
+            if rich_tip(
+                large(ui, Icon::MechGear, "Engineering", !self.in_asm(), self.apps.eng.open),
+                Icon::MechGear,
+                "Engineering",
+                "Maschinenelemente berechnen (Zahnräder, Federn, Schrauben nach VDI 2230, Lager nach ISO 281, Wellen, Riemen, Ketten, Blechbiegung) und parametrische Bauteile erzeugen: Stirnrad, Hohlrad, Zahnstange, Druckfeder, Welle.",
+            )
+            .clicked()
+            {
+                self.apps.eng.open = !self.apps.eng.open;
+            }
+        });
         group(ui, "Rendern", |ui| {
             if rich_tip(
                 large(ui, Icon::Render, "Render\nStudio", part, self.apps.render_open),
@@ -506,6 +547,9 @@ impl App {
         }
         if self.apps.base_open {
             self.moldbase_window(ctx);
+        }
+        if self.apps.stress.open {
+            self.stress_window(ctx);
         }
         if self.apps.gen_open {
             self.gen_window(ctx);
@@ -534,13 +578,17 @@ impl App {
         if self.apps.render_open {
             self.render_window(ctx);
         }
+        if self.apps.eng.open {
+            self.eng_window(ctx);
+        }
     }
 
     fn apps_tick(&mut self, ctx: &egui::Context) {
-        let busy = self.apps.gen_job.is_some() || self.apps.fill_job.is_some() || self.apps.conv_job.is_some() || self.apps.fill_play;
+        let busy = self.stress_busy() || self.apps.gen_job.is_some() || self.apps.fill_job.is_some() || self.apps.conv_job.is_some() || self.apps.fill_play;
         if busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }
+        self.stress_tick();
         self.gen_tick();
         self.fill_tick();
         if let Some(j) = &self.apps.conv_job {
@@ -640,14 +688,14 @@ impl App {
         let existing: Vec<(usize, String, StudyKind)> = self.data.sims.iter().enumerate().map(|(i, s)| (i, s.name.clone(), s.kind)).collect();
         let mut go: Option<Option<usize>> = None;
         let a = &mut self.apps;
-        let open = cwin(ctx, "apps_launch", title, false, pos2(430.0, 170.0), 520.0, |ui| {
+        let open = cwin(ctx, "apps_launch", title, pos2(430.0, 170.0), 520.0, |ui| {
             pad(ui, 12.0, |ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                 lbl_bold(ui, "Studientyp");
                 let kinds: Vec<StudyKind> = if l == Launch::Flow { vec![StudyKind::Fluid] } else { StudyKind::ALL.to_vec() };
                 for k in kinds {
                     ui.horizontal(|ui| {
-                        if ui.radio(a.launch_kind == k, RichText::new(k.title()).strong()).clicked() {
+                        if dlgkit::choice(ui, a.launch_kind == k, RichText::new(k.title()).strong()).clicked() {
                             a.launch_kind = k;
                         }
                     });
@@ -752,7 +800,11 @@ impl App {
                 }
                 None => {
                     self.tab = Tab::LiveSim;
+                    let previous_count = self.data.sims.len();
                     self.sim_new_study(kind);
+                    if self.data.sims.len() == previous_count {
+                        return;
+                    }
                 }
             }
             self.sim.viewing_saved = false;
@@ -760,6 +812,8 @@ impl App {
             self.apps.launch = None;
             let hint = match kind {
                 StudyKind::Fluid => "Einlass und Auslass (Innenströmung) oder eine Anströmung (Umströmung) im Register Live-Simulation hinzufügen.",
+                StudyKind::LayeredThermal => "Werkstoffe zuordnen, Kontakt bestätigen und thermische Randbedingungen auf Außenflächen wählen.",
+                StudyKind::TransientThermal => "Zeitverlauf und Material einstellen, anschließend Wärmequelle oder Randbedingungen wählen.",
                 StudyKind::Thermal => "Temperaturen, Wärmeströme oder Konvektion im Register Live-Simulation hinzufügen.",
                 StudyKind::Modal => "Randbedingungen hinzufügen: die Eigenfrequenzen werden sofort berechnet.",
                 StudyKind::Structural => "Randbedingungen und Lasten im Register Live-Simulation hinzufügen: gelöst wird automatisch.",
@@ -776,11 +830,15 @@ impl App {
             self.say("Simulate: zuerst eine Studie anlegen (Ansys Simulation oder Register Live-Simulation).", MsgKind::Warning);
             return;
         };
-        if study.items.is_empty() {
+        if study.items.is_empty() && study.kind != StudyKind::TransientThermal {
             self.say("Simulate: die aktive Studie hat noch keine Randbedingungen oder Lasten.", MsgKind::Warning);
             return;
         }
-        let topo = self.result.topo.clone();
+        let topo = self.sim_topo();
+        let bodies = match self.sim_bodies(study.kind) {
+            Ok(b) => b,
+            Err(e) => { self.say(e, MsgKind::Error); return; }
+        };
         let rows = self.apps.conv_rows.clone();
         rows.lock().unwrap().clear();
         self.apps.conv_job = Some(Job::spawn(move |sh| {
@@ -791,9 +849,18 @@ impl App {
                 }
                 *sh.stage.lock().unwrap() = format!("Durchgang {} von {}", i + 1, passes.len());
                 sh.progress.store((i as f32 / passes.len() as f32).to_bits(), Ordering::Relaxed);
-                let out = simrun::run_blocking(&SimInput { topo: topo.clone(), study: study.clone(), fidelity: f })?;
+                let out = simrun::run_with_bodies(&SimInput { topo: topo.clone(), study: study.clone(), fidelity: f }, bodies.as_ref())?;
                 let mut metrics = vec![];
                 match out.kind {
+                    StudyKind::LayeredThermal => {
+                        let report = out.layer_report.as_ref().ok_or("Schichtbericht fehlt.")?;
+                        for f in &report.interfaces {
+                            let [a, b] = f.bodies;
+                            metrics.push((format!("Ø T {a} → {b}"), f.mean_c, "°C".into()));
+                            metrics.push((format!("P {a} → {b}"), f.power_from_low_w, "W".into()));
+                            metrics.push((format!("ΔP {a} → {b}"), (f.power_from_low_w - f.power_into_high_w).abs(), "W".into()));
+                        }
+                    }
                     StudyKind::Modal => {
                         for fl in out.fields.iter().take(3) {
                             if let Some(hz) = fl.name.split(':').nth(1).and_then(lead_num) {
@@ -829,7 +896,7 @@ impl App {
         let mut show: Option<Arc<SimOutput>> = None;
         let job = self.apps.conv_job.as_ref().map(|j| (j.progress(), j.stage(), j.started.elapsed().as_secs_f64()));
         let rows = self.apps.conv_rows.clone();
-        let open = cwin(ctx, "apps_conv", "Simulate – Konvergenzstudie", false, pos2(440.0, 160.0), 620.0, |ui| {
+        let open = cwin(ctx, "apps_conv", "Simulate – Konvergenzstudie", pos2(440.0, 160.0), 620.0, |ui| {
             pad(ui, 12.0, |ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                 ui.label(RichText::new("Die aktive Studie wird in vier Durchgängen mit immer feinerem Netz gelöst (wie die Mehrfach-Pass-Konvergenz in Creo Simulate). Ändert sich das Ergebnis zwischen den letzten Durchgängen um weniger als 5 %, gilt es als konvergiert.").color(dlgkit_dim()));
@@ -922,7 +989,7 @@ impl App {
         a.res_b = a.res_b.min(list.len().saturating_sub(1));
         let mut show = None;
         let (mut report, mut csv, mut save_cur) = (false, false, false);
-        let open = cwin(ctx, "apps_results", "Simulate Ergebnisse", false, pos2(460.0, 150.0), 680.0, |ui| {
+        let open = cwin(ctx, "apps_results", "Simulate Ergebnisse", pos2(460.0, 150.0), 680.0, |ui| {
             pad(ui, 12.0, |ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                 if list.is_empty() {
@@ -941,10 +1008,10 @@ impl App {
                     ui.label("");
                     ui.end_row();
                     for (i, (n, _)) in list.iter().enumerate() {
-                        if ui.radio(a.res_a == i, "").clicked() {
+                        if dlgkit::choice(ui, a.res_a == i, "").clicked() {
                             a.res_a = i;
                         }
-                        if ui.radio(a.res_b == i, "").clicked() {
+                        if dlgkit::choice(ui, a.res_b == i, "").clicked() {
                             a.res_b = i;
                         }
                         ui.label(n);
@@ -1061,16 +1128,17 @@ impl App {
         let clean: String = self.data.name.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
         let file = format!("{}_{}", clean, name);
         let dir = self.save_dir(self.path.as_ref());
-        let target = if cfg!(test) || std::env::var_os("SOLIDWORK_NO_DIALOGS").is_some() {
-            Some(dir.join(&file))
-        } else {
-            rfd::FileDialog::new().set_directory(&dir).set_file_name(&file).save_file()
+        let write = move |app: &mut App, p: PathBuf| match std::fs::write(&p, bytes) {
+            Ok(()) => app.say(format!("Gespeichert: {}", p.display()), MsgKind::Success),
+            Err(e) => app.say(format!("Speichern fehlgeschlagen: {}", e), MsgKind::Error),
         };
-        let Some(p) = target else { return };
-        match std::fs::write(&p, bytes) {
-            Ok(()) => self.say(format!("Gespeichert: {}", p.display()), MsgKind::Success),
-            Err(e) => self.say(format!("Speichern fehlgeschlagen: {}", e), MsgKind::Error),
+        if cfg!(test) || std::env::var_os("SOLIDWORK_NO_DIALOGS").is_some() {
+            write(self, dir.join(&file));
+            return;
         }
+        let ext = file.rsplit_once('.').map(|x| x.1.to_string()).unwrap_or_default();
+        let exts: Vec<&str> = if ext.is_empty() { vec![] } else { vec![ext.as_str()] };
+        self.pick(super::creo::PickMode::Save, "Speichern", &format!("{} (.{})", ext.to_uppercase(), ext), &exts, Some(dir), &file, write);
     }
 
     // ------------------------------------------------------------ Mathcad
@@ -1110,7 +1178,7 @@ impl App {
         let mut save = false;
         let ws = &mut self.data.apps.worksheet;
         let export = &mut self.apps.math_export;
-        let open = cwin(ctx, "apps_math", "Mathcad – Berechnungsblatt", true, pos2(380.0, 120.0), 860.0, |ui| {
+        let open = cwin(ctx, "apps_math", "Mathcad – Berechnungsblatt", pos2(380.0, 120.0), 860.0, |ui| {
             pad(ui, 10.0, |ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                 ui.horizontal(|ui| {
@@ -1155,7 +1223,7 @@ impl App {
                         for k in defined.keys() {
                             let mut on = export.contains(k);
                             let tag = if params.contains(&k.to_uppercase()) { format!("{} ↔", k) } else { k.clone() };
-                            if ui.checkbox(&mut on, tag).changed() {
+                            if dlgkit::check(ui, &mut on, tag).changed() {
                                 if on {
                                     export.insert(k.clone());
                                 } else {
@@ -1202,7 +1270,7 @@ impl App {
                     if let Some(p) = d.parameters.iter_mut().find(|p| p.name.eq_ignore_ascii_case(&k)) {
                         p.expr = txt;
                     } else {
-                        d.parameters.push(crate::model::features::Parameter { name: k.to_uppercase(), expr: txt, note: "Mathcad".into() });
+                        d.parameters.push(crate::model::features::Parameter { name: k.to_uppercase(), expr: txt, note: "Mathcad".into(), kind: Default::default(), unit: String::new() });
                     }
                 }
             });
@@ -1264,7 +1332,7 @@ impl App {
             a.tol_cache = Some((key, stackup::analyze(&sts[a.tol_sel], 200_000, 7)));
         }
         let res = a.tol_cache.as_ref().unwrap().1.clone();
-        let open = cwin(ctx, "apps_tol", "EZ Tolerance Analysis", true, pos2(360.0, 120.0), 900.0, |ui| {
+        let open = cwin(ctx, "apps_tol", "EZ Tolerance Analysis", pos2(360.0, 120.0), 900.0, |ui| {
             pad(ui, 10.0, |ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                 ui.horizontal(|ui| {
@@ -1272,7 +1340,7 @@ impl App {
                     let names: Vec<String> = sts.iter().map(|s| s.name.clone()).collect();
                     let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
                     combo(ui, "tol_stack", 220.0, &mut a.tol_sel, &refs, true, None);
-                    ui.add(egui::TextEdit::singleline(&mut sts[a.tol_sel].name).desired_width(180.0));
+                    ui.add(dlgkit::edit(&mut sts[a.tol_sel].name).desired_width(180.0));
                     if ui.button("Neue Kette").clicked() {
                         sts.push(stackup::Stackup { name: format!("Maßkette {}", sts.len() + 1), ..Default::default() });
                         a.tol_sel = sts.len() - 1;
@@ -1290,7 +1358,7 @@ impl App {
                         }
                         ui.end_row();
                         for (i, c) in st.items.iter_mut().enumerate() {
-                            ui.add_sized(vec2(160.0, 20.0), egui::TextEdit::singleline(&mut c.name));
+                            ui.add_sized(vec2(160.0, 28.0), dlgkit::edit(&mut c.name));
                             if ui
                                 .button(if c.dir > 0 { "＋ vergrößert" } else { "－ verkleinert" })
                                 .on_hover_text("Ob das Glied das Schließmaß vergrößert oder verkleinert")
@@ -1303,7 +1371,7 @@ impl App {
                             ui.add(egui::DragValue::new(&mut c.lower).speed(0.001).max_decimals(4));
                             let mut k = stackup::Dist::ALL.iter().position(|d| *d == c.dist).unwrap_or(0);
                             let names: Vec<&str> = stackup::Dist::ALL.iter().map(|d| d.name()).collect();
-                            egui::ComboBox::from_id_salt(("tol_dist", i)).width(130.0).show_index(ui, &mut k, names.len(), |j| names[j]);
+                            dlgkit::list(("tol_dist", i)).width(130.0).show_index(ui, &mut k, names.len(), |j| names[j]);
                             c.dist = stackup::Dist::ALL[k];
                             if c.upper < c.lower {
                                 std::mem::swap(&mut c.upper, &mut c.lower);
@@ -1357,14 +1425,14 @@ impl App {
                 ui.horizontal(|ui| {
                     lbl_bold(ui, "Anforderung an das Schließmaß:");
                     let mut has_l = st.lsl.is_some();
-                    if ui.checkbox(&mut has_l, "min").changed() {
+                    if dlgkit::check(ui, &mut has_l, "min").changed() {
                         st.lsl = if has_l { Some(res.nominal - 0.2) } else { None };
                     }
                     if let Some(l) = &mut st.lsl {
                         ui.add(egui::DragValue::new(l).speed(0.005).max_decimals(4));
                     }
                     let mut has_u = st.usl.is_some();
-                    if ui.checkbox(&mut has_u, "max").changed() {
+                    if dlgkit::check(ui, &mut has_u, "max").changed() {
                         st.usl = if has_u { Some(res.nominal + 0.2) } else { None };
                     }
                     if let Some(u) = &mut st.usl {

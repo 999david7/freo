@@ -418,7 +418,7 @@ impl Build {
         self.extrude(name, Sketch::rect(hi.x - lo.x, hi.y - lo.y, (lo.x + hi.x) / 2.0, -(lo.y + hi.y) / 2.0), depth, color)
     }
     fn import(&mut self, name: &str, color: [f32; 3], faces: Vec<ImportFace>) -> u64 {
-        let def = ImportDef { source: self.m.name.clone(), format: "SolidWork-Bibliothek".into(), faces };
+        let def = ImportDef { source: self.m.name.clone(), format: "SolidWork-Bibliothek".into(), faces, body: None };
         super::body3d::add_import_body(&mut self.m, name, color, def)
     }
     /// One body per material of `model`.

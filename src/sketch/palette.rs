@@ -47,7 +47,7 @@ impl PaletteItem {
     pub fn scaled(&self, k: f64) -> Sketch {
         let mut s = self.sketch.clone();
         for p in &mut s.points {
-            p.p = p.p * k;
+            p.p *= k;
         }
         for e in &mut s.entities {
             e.r *= k;

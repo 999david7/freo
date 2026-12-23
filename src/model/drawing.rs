@@ -9,6 +9,7 @@ use crate::kernel::math::*;
 use crate::kernel::topology::EdgeRef;
 use glam::DQuat;
 use serde::{Deserialize, Serialize};
+use super::sheetformat::SheetFormat;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -565,11 +566,14 @@ pub struct Sheet {
     pub datums: Vec<DatumSym>,
     #[serde(default)]
     pub finishes: Vec<Finish>,
+    /// border and title block from a format file (None: SolidWork's own)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<SheetFormat>,
 }
 
 impl Sheet {
     pub fn new(size: SheetSize, orient: Orientation) -> Sheet {
-        Sheet { size, orient, scale: 1.0, views: vec![], shown: vec![], dims: vec![], notes: vec![], bom: None, balloons: vec![], gtols: vec![], datums: vec![], finishes: vec![] }
+        Sheet { size, orient, scale: 1.0, views: vec![], shown: vec![], dims: vec![], notes: vec![], bom: None, balloons: vec![], gtols: vec![], datums: vec![], finishes: vec![], format: None }
     }
     /// Next datum letter not used on the sheet (I, O and Q are skipped, as in ASME Y14.5).
     pub fn next_datum(&self) -> String {
@@ -621,12 +625,34 @@ impl Sheet {
         out
     }
 
+    /// Uses `format` from now on, with its paper size; None: SolidWork's own on the same paper.
+    pub fn set_format(&mut self, format: Option<SheetFormat>) {
+        if let Some(f) = &format {
+            (self.size, self.orient) = (f.size, f.orient);
+        }
+        self.format = format;
+    }
+
+    /// Another paper size: the format goes along.
+    pub fn set_size(&mut self, size: SheetSize, orient: Orientation) {
+        (self.size, self.orient) = (size, orient);
+        if let Some(f) = &mut self.format {
+            f.refit(size, orient, f.margins);
+        }
+    }
+
     /// Frame inside the border, and the title block rectangle (min, max).
     pub fn frame(&self) -> (V2, V2) {
+        if let Some(f) = &self.format {
+            return f.frame();
+        }
         let (w, h) = self.dims_mm();
         (V2::new(10.0, 10.0), V2::new(w - 10.0, h - 10.0))
     }
     pub fn title_block(&self) -> (V2, V2) {
+        if let Some(f) = &self.format {
+            return f.title_block();
+        }
         let (_, mx) = self.frame();
         (V2::new(mx.x - 180.0, 10.0), V2::new(mx.x, 10.0 + 40.0))
     }
@@ -824,4 +850,66 @@ pub struct DrawingFile {
     pub part: Option<ModelData>,
     #[serde(default)]
     pub assembly: Option<AssemblyData>,
+}
+
+/// Values a note can show with `&NAME`: part parameters (numbers in the parameter's own unit,
+/// strings as they are) and the drawing's system names.
+pub struct NoteValues<'a> {
+    pub vars: &'a crate::model::expr::Vars,
+    pub strs: &'a crate::model::expr::Strs,
+    /// upper-case parameter name → factor from its unit to model units
+    pub unit_factor: std::collections::HashMap<String, f64>,
+    pub decimals: usize,
+    /// &model_name, &dwg_name, &scale, &current_sheet, &total_sheets, &todays_date …
+    pub system: Vec<(&'static str, String)>,
+}
+
+/// `x` with at most `decimals` places, trailing zeros dropped.
+pub fn fmt_trim(x: f64, decimals: usize) -> String {
+    let s = format!("{:.*}", decimals, x);
+    let s = if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s };
+    if s == "-0" { "0".into() } else { s }
+}
+
+/// A note's text with every `&NAME` replaced by its value (Creo's parametric notes). Names are
+/// matched without regard to case; `\&` keeps an ampersand; an unknown name stays as written.
+pub fn expand_note(text: &str, v: &NoteValues) -> String {
+    let c: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < c.len() {
+        if c[i] == '\\' && c.get(i + 1) == Some(&'&') {
+            out.push('&');
+            i += 2;
+            continue;
+        }
+        if c[i] == '&' && c.get(i + 1).is_some_and(|ch| ch.is_alphabetic() || *ch == '_') {
+            let mut j = i + 1;
+            while j < c.len() && (c[j].is_alphanumeric() || c[j] == '_' || c[j] == ':') {
+                j += 1;
+            }
+            let name: String = c[i + 1..j].iter().collect();
+            let upper = name.to_uppercase();
+            let value = v
+                .system
+                .iter()
+                .find(|s| s.0.eq_ignore_ascii_case(&name))
+                .map(|s| s.1.clone())
+                .or_else(|| v.strs.get(&upper).cloned())
+                .or_else(|| {
+                    v.vars.get(&upper).map(|x| {
+                        fmt_trim(x / v.unit_factor.get(&upper).copied().unwrap_or(1.0), v.decimals)
+                    })
+                });
+            match value {
+                Some(s) => out.push_str(&s),
+                None => out.extend(&c[i..j]),
+            }
+            i = j;
+            continue;
+        }
+        out.push(c[i]);
+        i += 1;
+    }
+    out
 }

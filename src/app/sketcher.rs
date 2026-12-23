@@ -3,7 +3,8 @@
 //! live solving, dragging and inline dimension editing.
 
 use super::camera::Camera;
-use super::{MsgKind, Slot};
+use super::keymap::Act;
+use super::{acts, dlgkit, navinput, MsgKind, Slot};
 use crate::kernel::math::*;
 use crate::kernel::triangulate::triangulate;
 use crate::model::expr::{self, Vars};
@@ -227,9 +228,20 @@ impl Tool {
 pub enum Requirement {
     ClosedLoops,
     Revolve,
+    /// The section of a Drehen feature: a half section open on the axis is closed along it,
+    /// and with an axis chosen in the dashboard no centerline is needed
+    RevolveFeature { external_axis: bool, thin: bool },
     Trajectory,
     Helix,
     Any,
+}
+
+/// What the right-click menu asks the window to do.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SkRequest {
+    Finish,
+    Cancel,
+    View,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -318,6 +330,9 @@ pub struct SketchSession {
     chain: Option<(i64, i64)>,
     picks: Vec<SkSel>,
     pub selection: Vec<SkSel>,
+    pub request: Option<SkRequest>,
+    /// the click that closed the right-click menu draws nothing
+    swallow_click: bool,
     hover: Option<SkSel>,
     drag: Option<Drag>,
     /// Inline dimension box: constraint, text being typed, take focus this frame, text it opened with.
@@ -507,10 +522,7 @@ impl SketchSession {
     pub fn new(sketch: Sketch, frame: Frame, refs: Vec<[V2; 2]>, ghosts: Vec<Vec<V2>>, slot: Slot, title: String, vars: Vars) -> Self {
         let mut sk = sketch;
         sk.ref_lines = refs.clone();
-        let mut cam = Camera::default();
-        cam.rot = glam::DQuat::from_mat3(&glam::DMat3::from_cols(frame.x, frame.y, frame.z()));
-        cam.target = frame.origin;
-        cam.spin_center = frame.origin;
+        let cam = Camera { rot: glam::DQuat::from_mat3(&glam::DMat3::from_cols(frame.x, frame.y, frame.z())), target: frame.origin, spin_center: frame.origin, ..Default::default() };
         let tool = if sk.is_empty() { Tool::Line } else { Tool::Select };
         let mut s = SketchSession {
             sketch: sk,
@@ -564,6 +576,8 @@ impl SketchSession {
             chain: None,
             picks: vec![],
             selection: vec![],
+            request: None,
+            swallow_click: false,
             hover: None,
             drag: None,
             edit: None,
@@ -1005,6 +1019,11 @@ impl SketchSession {
                     }
                     self.clicks.clear();
                     self.solve();
+                    // the axis is there: on with the contour that turns around it
+                    if self.turns() && self.sketch.profile_entities().is_empty() {
+                        self.set_tool(Tool::Line);
+                        self.say("Jetzt die Kontur auf einer Seite der Mittellinie zeichnen; sie wird um die Mittellinie gedreht. Rechtsklick: weitere Werkzeuge.", MsgKind::Prompt);
+                    }
                 }
             }
             Tool::Line => match self.chain {
@@ -2544,13 +2563,10 @@ impl SketchSession {
         let needed = match c {
             SkCType::Fix => 1,
             SkCType::Symmetric => 3,
-            SkCType::Horizontal | SkCType::Vertical => {
-                if pts.is_empty() {
+            SkCType::Horizontal | SkCType::Vertical
+                if pts.is_empty() => {
                     1
-                } else {
-                    2
                 }
-            }
             _ => 2,
         };
         let Some(k) = k else {
@@ -2981,7 +2997,14 @@ impl SketchSession {
             }
             self.drag = None;
         }
-        if resp.clicked() && !typing && !mods.alt {
+        if resp.context_menu_opened() && pointer.primary_pressed() {
+            self.swallow_click = true;
+        }
+        let swallowed = resp.clicked() && std::mem::take(&mut self.swallow_click);
+        if !pointer.any_down() && !pointer.any_released() {
+            self.swallow_click = false;
+        }
+        if resp.clicked() && !swallowed && !typing && !mods.alt {
             if let Some(h) = hp {
                 if self.tool == Tool::Select {
                     let hit = self.hit_select(h);
@@ -3010,8 +3033,23 @@ impl SketchSession {
                 }
             }
         }
-        if resp.secondary_clicked() || resp.middle_clicked() {
+        // a right click ends what is being drawn; otherwise it opens the menu
+        let drawing = !self.clicks.is_empty() || self.chain.is_some() || !self.picks.is_empty();
+        if resp.middle_clicked() || (resp.secondary_clicked() && drawing) {
             self.click(Pos2::ZERO, true);
+        } else if resp.secondary_clicked() {
+            match hp.and_then(|h| self.hit_select(h)) {
+                Some(s) if !self.selection.contains(&s) => self.selection = vec![s],
+                Some(_) => {}
+                None => self.selection.clear(),
+            }
+        }
+        if !(resp.secondary_clicked() && drawing) {
+            resp.context_menu(|ui| {
+                if self.menu(ui) {
+                    ui.close_menu();
+                }
+            });
         }
         if resp.double_clicked() {
             if let Some(h) = hp {
@@ -3031,6 +3069,162 @@ impl SketchSession {
                 self.hit_dimension(h).map(SkSel::Con).or_else(|| self.hit_point(h, &[]).map(SkSel::Point)).or_else(|| self.hit_entity(h, false).map(SkSel::Ent))
             }
         });
+    }
+
+    /// The section is turned around its centerline.
+    fn turns(&self) -> bool {
+        matches!(self.requirement, Requirement::Revolve | Requirement::RevolveFeature { external_axis: false, .. })
+    }
+
+    /// Drehen starts with its axis: the Mittellinie tool is on until there is one.
+    pub fn start_with_axis(&mut self) {
+        if self.turns() && self.sketch.centerline_axis().is_none() {
+            self.set_tool(Tool::Centerline);
+            self.messages.clear();
+            self.say("Zuerst die Mittellinie zeichnen (zwei Punkte): um sie wird gedreht. Danach die Kontur auf einer Seite davon.", MsgKind::Prompt);
+        }
+    }
+
+    /// The centerline `id` becomes the one that is turned around (the first in the sketch).
+    pub fn use_as_axis(&mut self, id: i64) {
+        let Some(i) = self.sketch.entities.iter().position(|e| e.id == id && e.centerline) else { return };
+        let Some(first) = self.sketch.entities.iter().position(|e| e.centerline && e.kind == SkKind::Line) else { return };
+        if i == first {
+            return;
+        }
+        self.push_undo();
+        let e = self.sketch.entities.remove(i);
+        self.sketch.entities.insert(first, e);
+        self.after_change();
+        self.say("Drehachse geändert.", MsgKind::Success);
+    }
+
+    /// Line ↔ Mittellinie.
+    pub fn toggle_centerline(&mut self, id: i64) {
+        if !self.sketch.entity(id).is_some_and(|e| e.kind == SkKind::Line) || id < 0 {
+            return;
+        }
+        self.push_undo();
+        if let Some(e) = self.sketch.entities.iter_mut().find(|e| e.id == id) {
+            e.centerline = !e.centerline;
+            e.construction = e.centerline;
+        }
+        self.solve();
+    }
+
+    /// Applies a constraint to the selection and goes back to selecting; with too little
+    /// selected the tool stays on for the rest.
+    fn constrain_selection(&mut self, c: SkCType) {
+        self.set_tool(Tool::Con(c));
+        if self.picks.is_empty() {
+            self.set_tool(Tool::Select);
+        }
+    }
+
+    /// The right-click menu: first what fits the thing under the pointer, then the tools.
+    /// True when an entry was chosen.
+    fn menu(&mut self, ui: &mut egui::Ui) -> bool {
+        use super::icons::Icon;
+        use super::ribbon::{menu_row, menu_spacing};
+        menu_spacing(ui);
+        ui.set_min_width(230.0);
+        let mut hit = false;
+        let mut row = |ui: &mut egui::Ui, icon: Icon, label: &str, key: &str, on: bool, sel: bool| {
+            let c = menu_row(ui, Some(icon), label, key, on, sel).clicked();
+            hit |= c;
+            c
+        };
+        let ents: Vec<SkEntity> = self.selection.iter().filter_map(|s| if let SkSel::Ent(e) = s { self.sketch.entity(*e).filter(|e| e.id > 0).cloned() } else { None }).collect();
+        let dim = match self.selection[..] {
+            [SkSel::Con(id)] => self.sketch.constraints.iter().find(|c| c.id == id && c.ty.is_dimension()).cloned(),
+            _ => None,
+        };
+        if let Some(c) = &dim {
+            if row(ui, Icon::SkModify, "Wert ändern …", "", true, false) {
+                let t = c.expr.clone().unwrap_or_else(|| fmt_num(c.value, 2));
+                self.edit = Some((c.id, t.clone(), true, t));
+            }
+            if c.weak && row(ui, Icon::SkConvert, "Bemaßung stark machen", "", true, false) {
+                self.strengthen_selection();
+            }
+        }
+        if let [e] = &ents[..] {
+            if e.kind == SkKind::Line {
+                if e.centerline && self.turns() {
+                    let is_axis = self.sketch.entities.iter().find(|x| x.centerline && x.kind == SkKind::Line).is_some_and(|x| x.id == e.id);
+                    if row(ui, Icon::MoRevolve, if is_axis { "Ist die Drehachse" } else { "Als Drehachse verwenden" }, "", !is_axis, is_axis) {
+                        self.use_as_axis(e.id);
+                    }
+                }
+                if row(ui, Icon::SkCenterline, if e.centerline { "In Linie umwandeln" } else { "In Mittellinie umwandeln" }, "", true, false) {
+                    self.toggle_centerline(e.id);
+                }
+                if row(ui, Icon::ConH, "Horizontal", "", true, false) {
+                    self.constrain_selection(SkCType::Horizontal);
+                }
+                if row(ui, Icon::ConV, "Vertikal", "", true, false) {
+                    self.constrain_selection(SkCType::Vertical);
+                }
+            }
+        }
+        if let [a, b] = &ents[..] {
+            let lines = a.kind == SkKind::Line && b.kind == SkKind::Line;
+            let round = |e: &SkEntity| matches!(e.kind, SkKind::Circle | SkKind::Arc);
+            if lines && row(ui, Icon::ConPar, "Parallel", "", true, false) {
+                self.constrain_selection(SkCType::Parallel);
+            }
+            if lines && row(ui, Icon::ConPerp, "Senkrecht zueinander", "", true, false) {
+                self.constrain_selection(SkCType::Perpendicular);
+            }
+            if (lines || (round(a) && round(b))) && row(ui, Icon::ConEqual, "Gleich", "", true, false) {
+                self.constrain_selection(SkCType::Equal);
+            }
+            if (round(a) || round(b)) && row(ui, Icon::ConTan, "Tangential", "", true, false) {
+                self.constrain_selection(SkCType::Tangent);
+            }
+        }
+        if ents.iter().any(|e| !e.centerline) && row(ui, Icon::SkConstruction, "Konstruktion umschalten", &navinput::hint(ui.ctx(), Act::SkConstruction), true, false) {
+            self.toggle_construction();
+        }
+        if !self.selection.is_empty() {
+            if row(ui, Icon::Delete, "Löschen", &navinput::hint(ui.ctx(), Act::Delete), true, false) {
+                self.delete_selection();
+            }
+            ui.separator();
+        }
+        // Drehen: the axis comes first
+        let tools: &[(Tool, Icon, &str)] = &[
+            (Tool::Centerline, Icon::SkCenterline, if self.turns() { "Mittellinie (Drehachse)" } else { "Mittellinie" }),
+            (Tool::Line, Icon::SkLine, "Linie"),
+            (Tool::Rect, Icon::SkRect, "Rechteck"),
+            (Tool::Circle, Icon::SkCircle, "Kreis"),
+            (Tool::Arc3, Icon::SkArc3, "Bogen"),
+            (Tool::Spline, Icon::SkSpline, "Spline"),
+            (Tool::Fillet, Icon::SkFillet, "Verrundung"),
+            (Tool::Trim, Icon::SkDeleteSeg, "Segment löschen"),
+            (Tool::Dimension, Icon::SkDimension, "Bemaßung"),
+            (Tool::Select, Icon::SkSelect, "Auswählen"),
+        ];
+        for (t, icon, label) in tools {
+            if row(ui, *icon, label, &acts::tool_hint(ui.ctx(), *t), true, self.tool == *t) {
+                self.set_tool(*t);
+            }
+        }
+        ui.separator();
+        if row(ui, Icon::Undo, "Rückgängig", &navinput::hint(ui.ctx(), Act::Undo), self.can_undo(), false) {
+            self.undo();
+        }
+        if row(ui, Icon::SketchView, "Skizzenansicht", "", true, false) {
+            self.request = Some(SkRequest::View);
+        }
+        ui.separator();
+        if row(ui, Icon::Ok, "Skizze fertig", "", true, false) {
+            self.request = Some(SkRequest::Finish);
+        }
+        if row(ui, Icon::Cancel, "Skizze abbrechen", "", true, false) {
+            self.request = Some(SkRequest::Cancel);
+        }
+        hit
     }
 
     /// What a Select click picks, honouring the sketcher selection filter.
@@ -3074,7 +3268,30 @@ impl SketchSession {
 
     // ---------- drawing ----------
 
+    /// Drehen: the contour as it comes out on the other side of the Mittellinie, and the lines
+    /// that will close it along the axis.
+    fn draw_turned(&self, painter: &egui::Painter) {
+        let Some((ap, au)) = self.sketch.centerline_axis().filter(|_| self.turns()) else { return };
+        let col = Color32::from_rgb(28, 70, 170);
+        let mirrored = |p: V2| ap + au * (2.0 * au.dot(p - ap)) - (p - ap);
+        let closed = self.closed_section();
+        for e in closed.as_ref().unwrap_or(&self.sketch).profile_entities() {
+            let pts = self.sketch_sample(closed.as_ref(), e);
+            let other: Vec<Pos2> = pts.iter().map(|p| self.to_screen(mirrored(*p))).collect();
+            painter.extend(Shape::dashed_line(&other, Stroke::new(1.4_f32, col), 5.0, 4.0));
+            if self.sketch.entity(e.id).is_none() {
+                let own: Vec<Pos2> = pts.iter().map(|p| self.to_screen(*p)).collect();
+                painter.extend(Shape::dashed_line(&own, Stroke::new(1.4_f32, col), 5.0, 4.0));
+            }
+        }
+    }
+
+    fn sketch_sample(&self, closed: Option<&Sketch>, e: &SkEntity) -> Vec<V2> {
+        closed.unwrap_or(&self.sketch).sample(e, 48)
+    }
+
     pub fn draw(&self, painter: &egui::Painter) {
+        self.draw_turned(painter);
         let sk = &self.sketch;
         let ts = |p: V2| self.to_screen(p);
         if self.grid {
@@ -3207,8 +3424,12 @@ impl SketchSession {
                 painter.rect_filled(Rect::from_center_size(s, egui::vec2(4.5, 4.5)), 0.0, col);
             }
         }
-        if self.open_ends && !matches!(self.requirement, Requirement::Trajectory | Requirement::Helix) {
+        if self.open_ends && !matches!(self.requirement, Requirement::Trajectory | Requirement::Helix | Requirement::RevolveFeature { thin: true, .. }) {
+            let closes = self.revolve_closes_on_axis();
             for p in sk.open_ends() {
+                if closes {
+                    continue;
+                }
                 painter.rect_stroke(Rect::from_center_size(ts(p), egui::vec2(9.0, 9.0)), 0.0, Stroke::new(2.0_f32, Color32::RED), egui::StrokeKind::Middle);
             }
         }
@@ -3322,7 +3543,7 @@ impl SketchSession {
             Tool::Rect | Tool::CenterRect if self.clicks.len() == 1 => {
                 let c0 = self.clicks[0].pos;
                 let (lo, hi) = if self.tool == Tool::Rect { (c0, sn.pos) } else { (c0 * 2.0 - sn.pos, sn.pos) };
-                let pts = [lo, V2::new(hi.x, lo.y), hi, V2::new(lo.x, hi.y), lo].map(|p| ts(p));
+                let pts = [lo, V2::new(hi.x, lo.y), hi, V2::new(lo.x, hi.y), lo].map(&ts);
                 painter.add(Shape::line(pts.to_vec(), rb));
             }
             Tool::Circle if self.clicks.len() == 1 => {
@@ -3472,14 +3693,14 @@ impl SketchSession {
             let dims: Vec<SkConstraint> = self.sketch.constraints.iter().filter(|c| c.ty.is_dimension()).cloned().collect();
             let mut apply: Option<(i64, String)> = None;
             let texts = &mut self.modify_text;
-            egui::Window::new("Bemaßungen ändern").open(&mut open).collapsible(false).default_width(260.0).show(ctx, |ui| {
+            open &= dlgkit::Dlg::new("sk_modify", "Bemaßungen ändern").at(self.rect.left_top() + egui::vec2(20.0, 60.0)).width(300.0).show(ctx, |ui| {
                 ui.label("Werte editieren und Enter drücken. Geänderte schwache Bemaßungen werden stark.");
                 egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                     egui::Grid::new("moddims").striped(true).show(ui, |ui| {
                         for c in &dims {
                             ui.label(egui::RichText::new(format!("sd{}", c.id)).color(if c.weak { WEAKC } else { STRONG }));
                             let t = texts.entry(c.id).or_insert_with(|| c.expr.clone().unwrap_or_else(|| fmt_num(c.value, 4)));
-                            let r = ui.add(egui::TextEdit::singleline(t).desired_width(110.0));
+                            let r = ui.add(dlgkit::edit(t).desired_width(110.0));
                             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                 apply = Some((c.id, t.clone()));
                             }
@@ -3501,8 +3722,8 @@ impl SketchSession {
         if self.requirements_open {
             let mut open = true;
             let rows = self.requirement_rows();
-            egui::Window::new("KE-Anforderungen").open(&mut open).collapsible(false).default_width(330.0).show(ctx, |ui| {
-                egui::Grid::new("req").striped(true).show(ui, |ui| {
+            open &= dlgkit::Dlg::new("sk_requirements", "KE-Anforderungen").at(self.rect.left_top() + egui::vec2(20.0, 60.0)).width(330.0).show(ctx, |ui| {
+                egui::Grid::new("req").min_row_height(20.0).striped(true).show(ui, |ui| {
                     for (ok, t) in &rows {
                         ui.label(egui::RichText::new(if *ok { "✔" } else { "✖" }).color(if *ok { Color32::from_rgb(30, 150, 50) } else { Color32::from_rgb(200, 40, 30) }));
                         ui.label(t);
@@ -3526,12 +3747,11 @@ impl SketchSession {
             Pending::Thicken { .. } => "Aufdicken",
             Pending::Text { .. } => "Text",
         };
-        egui::Window::new(title).id(egui::Id::new("sk_pending")).collapsible(false).resizable(false).default_pos(self.rect.center() - egui::vec2(160.0, 80.0)).show(ctx, |ui| {
-            ui.set_width(320.0);
+        cancel |= !dlgkit::Dlg::new("sk_pending", title).at(self.rect.center() - egui::vec2(160.0, 80.0)).width(320.0).show(ctx, |ui| {
             match &mut p {
                 Pending::Offset { value, .. } => {
                     ui.label("Versatz in Pfeilrichtung eingeben");
-                    let r = ui.add(egui::TextEdit::singleline(value).desired_width(300.0));
+                    let r = ui.add(dlgkit::edit(value).desired_width(300.0));
                     r.request_focus();
                     if enter {
                         ok = true;
@@ -3540,17 +3760,17 @@ impl SketchSession {
                 Pending::Thicken { thick, off, cap, .. } => {
                     egui::Grid::new("thk").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                         ui.label("Endtyp");
-                        egui::ComboBox::from_id_salt("thk_cap").width(160.0).selected_text(["Offen", "Flach", "Kreisförmig"][*cap as usize]).show_ui(ui, |ui| {
+                        dlgkit::list("thk_cap").width(160.0).selected_text(["Offen", "Flach", "Kreisförmig"][*cap as usize]).show_ui(ui, |ui| {
                             for (i, n) in ["Offen", "Flach", "Kreisförmig"].iter().enumerate() {
                                 ui.selectable_value(cap, i as u8, *n);
                             }
                         });
                         ui.end_row();
                         ui.label("Dicke");
-                        ui.add(egui::TextEdit::singleline(thick).desired_width(160.0));
+                        ui.add(dlgkit::edit(thick).desired_width(160.0));
                         ui.end_row();
                         ui.label("Versatz in Pfeilrichtung");
-                        ui.add(egui::TextEdit::singleline(off).desired_width(160.0));
+                        ui.add(dlgkit::edit(off).desired_width(160.0));
                         ui.end_row();
                     });
                     if enter {
@@ -3559,7 +3779,7 @@ impl SketchSession {
                 }
                 Pending::Text { t, .. } => {
                     ui.label(egui::RichText::new("Text").strong());
-                    let r = ui.add(egui::TextEdit::singleline(&mut t.text).desired_width(300.0));
+                    let r = ui.add(dlgkit::edit(&mut t.text).desired_width(300.0));
                     if t.text.is_empty() {
                         r.request_focus();
                     }
@@ -3568,7 +3788,7 @@ impl SketchSession {
                     egui::Grid::new("txt").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                         ui.label("Schriftart");
                         let shown = if t.family.is_empty() { crate::sketch::text::FONTS[t.font as usize].to_string() } else { t.family.clone() };
-                        egui::ComboBox::from_id_salt("txt_font").width(200.0).height(320.0).selected_text(shown).show_ui(ui, |ui| {
+                        dlgkit::list("txt_font").width(200.0).height(320.0).selected_text(shown).show_ui(ui, |ui| {
                             for (i, n) in crate::sketch::text::FONTS.iter().enumerate() {
                                 if ui.selectable_label(t.family.is_empty() && t.font == i as u8, *n).clicked() {
                                     t.font = i as u8;
@@ -3592,17 +3812,9 @@ impl SketchSession {
                     });
                 }
             }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(egui::Button::new("Abbrechen").min_size(egui::vec2(90.0, 26.0))).clicked() {
-                        cancel = true;
-                    }
-                    if ui.add(egui::Button::new("OK").min_size(egui::vec2(70.0, 26.0))).clicked() {
-                        ok = true;
-                    }
-                });
-            });
+            let (o, c) = dlgkit::ok_cancel(ui, "OK", true);
+            ok |= o;
+            cancel |= c;
         });
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             cancel = true;
@@ -3812,7 +4024,7 @@ impl SketchSession {
             .chain(self.ref_names.iter().enumerate().map(|(i, n)| (RefRow::Line(i), n.clone())))
             .chain(self.sketch.entities.iter().filter(|e| !e.ref_name.is_empty()).map(|e| (RefRow::Point(e.id), e.ref_name.clone())))
             .collect();
-        egui::Window::new("Referenzen").id(egui::Id::new("sk_refs")).open(&mut open).collapsible(false).resizable(false).default_width(340.0).show(ctx, |ui| {
+        open &= dlgkit::Dlg::new("sk_refs", "Referenzen").at(self.rect.left_top() + egui::vec2(20.0, 60.0)).width(330.0).show(ctx, |ui| {
             egui::Frame::NONE.stroke(Stroke::new(1.0_f32, Color32::from_rgb(190, 194, 200))).inner_margin(4.0).show(ui, |ui| {
                 ui.set_min_height(150.0);
                 ui.set_width(320.0);
@@ -3906,35 +4118,25 @@ impl SketchSession {
     fn rot_resize_ui(&mut self, ctx: &egui::Context) {
         let Some(mut r) = self.rot_resize.clone() else { return };
         let (mut ok, mut cancel) = (false, false);
-        egui::Window::new("Drehen-Größe ändern")
-            .id(egui::Id::new("sk_rotres"))
-            .collapsible(false)
-            .resizable(false)
-            .default_pos(self.rect.left_top() + egui::vec2(20.0, 60.0))
-            .show(ctx, |ui| {
-                egui::Grid::new("rr").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                    ui.label("Verschieben H");
-                    ui.add(egui::DragValue::new(&mut r.dx).speed(0.5));
-                    ui.end_row();
-                    ui.label("Verschieben V");
-                    ui.add(egui::DragValue::new(&mut r.dy).speed(0.5));
-                    ui.end_row();
-                    ui.label("Drehen");
-                    ui.add(egui::DragValue::new(&mut r.angle).speed(0.5).suffix("°"));
-                    ui.end_row();
-                    ui.label("Skalieren");
-                    ui.add(egui::DragValue::new(&mut r.scale).speed(0.01).range(0.001..=1000.0));
-                    ui.end_row();
-                });
-                ui.horizontal(|ui| {
-                    if ui.button("OK").clicked() {
-                        ok = true;
-                    }
-                    if ui.button("Abbrechen").clicked() {
-                        cancel = true;
-                    }
-                });
+        cancel |= !dlgkit::Dlg::new("sk_rotres", "Drehen-Größe ändern").at(self.rect.left_top() + egui::vec2(20.0, 60.0)).width(280.0).show(ctx, |ui| {
+            egui::Grid::new("rr").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                ui.label("Verschieben H");
+                ui.add(egui::DragValue::new(&mut r.dx).speed(0.5));
+                ui.end_row();
+                ui.label("Verschieben V");
+                ui.add(egui::DragValue::new(&mut r.dy).speed(0.5));
+                ui.end_row();
+                ui.label("Drehen");
+                ui.add(egui::DragValue::new(&mut r.angle).speed(0.5).suffix("°"));
+                ui.end_row();
+                ui.label("Skalieren");
+                ui.add(egui::DragValue::new(&mut r.scale).speed(0.01).range(0.001..=1000.0));
+                ui.end_row();
             });
+            let (o, c) = dlgkit::ok_cancel(ui, "OK", true);
+            ok |= o;
+            cancel |= c;
+        });
         self.apply_rot_resize(&r);
         if cancel {
             if let Some(prev) = self.undo.pop() {
@@ -3974,8 +4176,7 @@ impl SketchSession {
         if ents.is_empty() {
             return;
         }
-        let mut clip = Sketch::default();
-        clip.entities = self.sketch.entities.iter().filter(|e| ents.contains(&e.id)).cloned().collect();
+        let mut clip = Sketch { entities: self.sketch.entities.iter().filter(|e| ents.contains(&e.id)).cloned().collect(), ..Default::default() };
         let pts: Vec<i64> = clip.entities.iter().flat_map(|e| e.pts.clone()).collect();
         clip.points = self.sketch.points.iter().filter(|p| pts.contains(&p.id)).cloned().collect();
         clip.constraints = self
@@ -4080,86 +4281,76 @@ impl SketchSession {
         let tabs = crate::sketch::palette::tabs();
         let (mut open, mut close) = (true, false);
         let mut pick = None;
-        egui::Window::new("Skizzierer-Palette")
-            .id(egui::Id::new("sk_palette"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_pos(self.rect.right_top() + egui::vec2(-360.0, 20.0))
-            .show(ctx, |ui| {
-                let w = 320.0;
-                ui.set_width(w);
-                // preview of the chosen shape
-                let (pr, _) = ui.allocate_exact_size(egui::vec2(w, 96.0), egui::Sense::hover());
-                ui.painter().rect_filled(pr, 0.0, BG);
-                if let Some(it) = self.palette_item.and_then(|(t, i)| tabs.get(t)?.items.get(i)) {
-                    palette_thumbnail(ui.painter(), pr, it);
-                }
-                ui.add_space(6.0);
-                // three rows of tabs; the row of the active tab sits directly on the list, as in Creo
-                let font = egui::FontId::proportional(14.0);
-                let mut rows: Vec<usize> = (0..tabs.len().div_ceil(3)).collect();
-                let active_row = self.palette_tab / 3;
-                rows.retain(|r| *r != active_row);
-                rows.push(active_row);
-                ui.spacing_mut().item_spacing.y = 0.0;
-                for row in rows {
-                    let n = tabs.len().min(row * 3 + 3) - row * 3;
-                    let (rr, _) = ui.allocate_exact_size(egui::vec2(w, 30.0), egui::Sense::hover());
-                    for k in 0..n {
-                        let i = row * 3 + k;
-                        let r = Rect::from_min_max(egui::pos2(rr.left() + w * k as f32 / n as f32, rr.top()), egui::pos2(rr.left() + w * (k + 1) as f32 / n as f32, rr.bottom()));
-                        let resp = ui.interact(r, ui.id().with(("pal_tab", i)), egui::Sense::click());
-                        let on = i == self.palette_tab;
-                        ui.painter().rect_filled(
-                            r,
-                            0.0,
-                            if on {
-                                Color32::WHITE
-                            } else if resp.hovered() {
-                                Color32::from_rgb(226, 238, 250)
-                            } else {
-                                Color32::from_rgb(240, 241, 243)
-                            },
-                        );
-                        ui.painter().rect_stroke(r, 0.0, border, egui::StrokeKind::Inside);
-                        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, tabs[i].name, font.clone(), Color32::from_rgb(40, 44, 50));
-                        if resp.clicked() {
-                            self.palette_tab = i;
-                        }
+        let w = 320.0;
+        open &= dlgkit::Dlg::new("sk_palette", "Skizzierer-Palette").at(self.rect.right_top() + egui::vec2(-360.0, 20.0)).width(w).show(ctx, |ui| {
+            // preview of the chosen shape
+            let (pr, _) = ui.allocate_exact_size(egui::vec2(w, 96.0), egui::Sense::hover());
+            ui.painter().rect_filled(pr, 0.0, BG);
+            if let Some(it) = self.palette_item.and_then(|(t, i)| tabs.get(t)?.items.get(i)) {
+                palette_thumbnail(ui.painter(), pr, it);
+            }
+            ui.add_space(6.0);
+            // three rows of tabs; the row of the active tab sits directly on the list, as in Creo
+            let font = egui::FontId::proportional(14.0);
+            let mut rows: Vec<usize> = (0..tabs.len().div_ceil(3)).collect();
+            let active_row = self.palette_tab / 3;
+            rows.retain(|r| *r != active_row);
+            rows.push(active_row);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for row in rows {
+                let n = tabs.len().min(row * 3 + 3) - row * 3;
+                let (rr, _) = ui.allocate_exact_size(egui::vec2(w, 30.0), egui::Sense::hover());
+                for k in 0..n {
+                    let i = row * 3 + k;
+                    let r = Rect::from_min_max(egui::pos2(rr.left() + w * k as f32 / n as f32, rr.top()), egui::pos2(rr.left() + w * (k + 1) as f32 / n as f32, rr.bottom()));
+                    let resp = ui.interact(r, ui.id().with(("pal_tab", i)), egui::Sense::click());
+                    let on = i == self.palette_tab;
+                    ui.painter().rect_filled(
+                        r,
+                        0.0,
+                        if on {
+                            Color32::WHITE
+                        } else if resp.hovered() {
+                            Color32::from_rgb(226, 238, 250)
+                        } else {
+                            Color32::from_rgb(240, 241, 243)
+                        },
+                    );
+                    ui.painter().rect_stroke(r, 0.0, border, egui::StrokeKind::Inside);
+                    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, tabs[i].name, font.clone(), Color32::from_rgb(40, 44, 50));
+                    if resp.clicked() {
+                        self.palette_tab = i;
                     }
                 }
-                let tab = self.palette_tab.min(tabs.len() - 1);
-                egui::Frame::NONE.fill(Color32::WHITE).stroke(border).inner_margin(4.0).show(ui, |ui| {
-                    egui::ScrollArea::vertical().id_salt(("pal_list", tab)).max_height(330.0).min_scrolled_height(330.0).auto_shrink([false, false]).show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        for (i, it) in tabs[tab].items.iter().enumerate() {
-                            let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 44.0), egui::Sense::click());
-                            if !ui.is_rect_visible(r) {
-                                continue;
-                            }
-                            let chosen = self.palette_item == Some((tab, i));
-                            if chosen {
-                                ui.painter().rect_filled(r, 0.0, SEL_ROW);
-                            } else if resp.hovered() {
-                                ui.painter().rect_filled(r, 0.0, Color32::from_rgb(226, 238, 250));
-                            }
-                            palette_thumbnail(ui.painter(), Rect::from_min_size(r.left_top() + egui::vec2(2.0, 2.0), egui::vec2(40.0, 40.0)), it);
-                            ui.painter().text(r.left_center() + egui::vec2(54.0, 0.0), egui::Align2::LEFT_CENTER, &it.name, font.clone(), Color32::from_rgb(40, 44, 50));
-                            if resp.clicked() || resp.double_clicked() {
-                                pick = Some((tab, i));
-                            }
-                            resp.on_hover_text("Klicken mit LMT, dann in der Skizze die Position der Form wählen.");
+            }
+            let tab = self.palette_tab.min(tabs.len() - 1);
+            egui::Frame::NONE.fill(Color32::WHITE).stroke(border).inner_margin(4.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt(("pal_list", tab)).max_height(330.0).min_scrolled_height(330.0).auto_shrink([false, false]).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    for (i, it) in tabs[tab].items.iter().enumerate() {
+                        let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 44.0), egui::Sense::click());
+                        if !ui.is_rect_visible(r) {
+                            continue;
                         }
-                    });
-                });
-                ui.add_space(8.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Schließen").clicked() {
-                        close = true;
+                        let chosen = self.palette_item == Some((tab, i));
+                        if chosen {
+                            ui.painter().rect_filled(r, 0.0, SEL_ROW);
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(r, 0.0, Color32::from_rgb(226, 238, 250));
+                        }
+                        palette_thumbnail(ui.painter(), Rect::from_min_size(r.left_top() + egui::vec2(2.0, 2.0), egui::vec2(40.0, 40.0)), it);
+                        ui.painter().text(r.left_center() + egui::vec2(54.0, 0.0), egui::Align2::LEFT_CENTER, &it.name, font.clone(), Color32::from_rgb(40, 44, 50));
+                        if resp.clicked() || resp.double_clicked() {
+                            pick = Some((tab, i));
+                        }
+                        resp.on_hover_text("Klicken mit LMT, dann in der Skizze die Position der Form wählen.");
                     }
                 });
             });
+            if dlgkit::footer(ui, &[], &[("Schließen", true)]).is_some() {
+                close = true;
+            }
+        });
         if let Some((t, i)) = pick {
             self.pick_palette(t, i);
         }
@@ -4182,7 +4373,7 @@ impl SketchSession {
         let data = std::fs::read(path).map_err(|e| e.to_string())?;
         let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         let curves = match ext.as_str() {
-            "dxf" => crate::sketch::import2d::parse_dxf(&String::from_utf8_lossy(&data))?,
+            "dxf" => crate::sketch::import2d::parse_dxf(&crate::sketch::dxfbin::text_of(&data)?)?,
             "igs" | "iges" => crate::sketch::import2d::parse_iges(&String::from_utf8_lossy(&data))?,
             "ai" => crate::sketch::import2d::parse_ai(&data)?,
             _ => return Err(format!("Dateityp .{} wird nicht unterstützt.", ext)),
@@ -4251,11 +4442,52 @@ impl SketchSession {
         Ok(n)
     }
 
+    /// The open contour of a Drehen feature as the feature closes it along the centerline.
+    fn closed_section(&self) -> Option<Sketch> {
+        if !matches!(self.requirement, Requirement::RevolveFeature { external_axis: false, thin: false }) {
+            return None;
+        }
+        let sk = &self.sketch;
+        let (ap, au) = sk.centerline_axis()?;
+        if sk.open_ends().is_empty() {
+            return None;
+        }
+        let ext = sk.bounds().map(|(a, b)| (b - a).length()).unwrap_or(1.0);
+        let tol = 1e-6 * (1.0 + ext + ap.length());
+        sk.closed_on_axis(ap, au, tol).or_else(|| sk.closed_to_axis(ap, au, tol)).filter(|c| c.profile_regions().is_ok())
+    }
+
+    fn revolve_closes_on_axis(&self) -> bool {
+        self.closed_section().is_some()
+    }
+
+    /// The contour lies on both sides of the centerline it is turned around.
+    fn crosses_axis(&self) -> bool {
+        let Some((ap, au)) = self.sketch.centerline_axis().filter(|_| self.turns()) else { return false };
+        let tol = 1e-6 * (1.0 + self.sketch.bounds().map(|(a, b)| (b - a).length()).unwrap_or(1.0) + ap.length());
+        let (mut l, mut r) = (false, false);
+        for e in self.sketch.profile_entities() {
+            for p in self.sketch.sample(e, 32) {
+                let c = cross2(au, p - ap);
+                l |= c > tol;
+                r |= c < -tol;
+            }
+        }
+        l && r
+    }
+
     pub fn requirement_rows(&self) -> Vec<(bool, String)> {
         let sk = &self.sketch;
         let mut rows = vec![];
         let open = sk.open_ends().len();
         match self.requirement {
+            Requirement::RevolveFeature { thin: true, .. } => {
+                let n = sk.profile_entities().len();
+                rows.push((n > 0, if n > 0 { "Dünn: die Kurven werden mit der Dicke aufgedickt (offen oder geschlossen).".into() } else { "Kurven für den dünnen Querschnitt skizzieren.".into() }));
+            }
+            Requirement::RevolveFeature { .. } if self.revolve_closes_on_axis() => {
+                rows.push((true, "Offene Kontur auf einer Seite der Mittellinie: sie wird zur Achse hin geschlossen.".into()));
+            }
             Requirement::Trajectory | Requirement::Helix => {
                 let t = sk.trajectory();
                 rows.push((t.is_ok(), t.err().unwrap_or_else(|| "Die Leitkurve ist eine zusammenhängende Kette.".into())));
@@ -4282,6 +4514,19 @@ impl SketchSession {
         if self.requirement == Requirement::Revolve {
             let has = sk.centerline_axis().is_some();
             rows.push((has, if has { "Die Mittellinie definiert die Drehachse.".into() } else { "Eine Mittellinie für die Drehachse skizzieren.".into() }));
+        }
+        if let Requirement::RevolveFeature { external_axis, .. } = self.requirement {
+            let has = sk.centerline_axis().is_some();
+            rows.push(if external_axis {
+                (true, "Die in der Registerkarte gewählte Achse ist die Drehachse.".into())
+            } else if has {
+                (true, "Die Mittellinie definiert die Drehachse.".into())
+            } else {
+                (false, "Eine Mittellinie skizzieren oder nach der Skizze in der Registerkarte eine Achse wählen.".into())
+            });
+        }
+        if self.crosses_axis() {
+            rows.push((false, "Die Kontur kreuzt die Mittellinie: nur eine Seite davon zeichnen.".into()));
         }
         let strong = sk.constraints.iter().filter(|c| c.ty.is_dimension() && !c.weak).count();
         let weak = sk.constraints.iter().filter(|c| c.weak).count();
@@ -4382,5 +4627,113 @@ pub(super) fn palette_thumbnail(p: &egui::Painter, r: Rect, it: &crate::sketch::
     }
     for e in it.sketch.entities.iter().filter(|e| !(e.centerline || e.construction)) {
         p.add(Shape::line(it.sketch.sample(e, 48).iter().map(|q| ts(*q)).collect(), Stroke::new(1.5_f32, INK)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(requirement: Requirement) -> SketchSession {
+        let mut s = SketchSession::new(Sketch::default(), Frame::WORLD, vec![], vec![], Slot::Main, "Test".into(), Vars::default());
+        s.requirement = requirement;
+        s
+    }
+
+    const TURN: Requirement = Requirement::RevolveFeature { external_axis: false, thin: false };
+
+    #[test]
+    fn drehen_starts_with_the_axis_and_goes_on_with_the_contour() {
+        let mut s = session(TURN);
+        s.start_with_axis();
+        assert_eq!(s.tool, Tool::Centerline);
+        s.click_at(V2::new(0.0, -30.0));
+        s.click_at(V2::new(0.0, 30.0));
+        assert_eq!(s.tool, Tool::Line);
+        assert!(s.sketch.centerline_axis().is_some());
+        // one line on one side, not touching the axis
+        s.click_at(V2::new(12.0, -20.0));
+        s.click_at(V2::new(17.0, 20.0));
+        s.end_chain();
+        let c = s.closed_section().expect("closed to the axis");
+        assert_eq!(c.profile_regions().unwrap().len(), 1);
+        assert!(!s.crosses_axis());
+        s.click_at(V2::new(17.0, 20.0));
+        s.click_at(V2::new(-9.0, 26.0));
+        assert!(s.crosses_axis());
+        // an extrusion starts as before
+        let mut e = session(Requirement::ClosedLoops);
+        e.start_with_axis();
+        assert_ne!(e.tool, Tool::Centerline);
+    }
+
+    /// The sketch in a window of its own, fed with mouse events.
+    fn frame(ctx: &egui::Context, s: &mut SketchSession, events: Vec<egui::Event>) {
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 900.0));
+        let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                let resp = ui.allocate_rect(screen, egui::Sense::click_and_drag());
+                let cam = s.cam;
+                s.interact(ui, &resp, screen, &cam);
+            });
+        });
+    }
+
+    fn press(ctx: &egui::Context, s: &mut SketchSession, pos: Pos2, button: egui::PointerButton) {
+        let b = |pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
+        frame(ctx, s, vec![egui::Event::PointerMoved(pos)]);
+        frame(ctx, s, vec![b(true)]);
+        frame(ctx, s, vec![b(false)]);
+        frame(ctx, s, vec![]);
+    }
+
+    #[test]
+    fn right_click_ends_the_line_then_opens_the_menu() {
+        use egui::PointerButton::{Primary, Secondary};
+        let ctx = egui::Context::default();
+        let mut s = session(TURN);
+        frame(&ctx, &mut s, vec![]);
+        s.set_tool(Tool::Line);
+        press(&ctx, &mut s, Pos2::new(300.0, 300.0), Primary);
+        press(&ctx, &mut s, Pos2::new(420.0, 330.0), Primary);
+        assert_eq!(s.sketch.profile_entities().len(), 1);
+        // the first right click only ends the line
+        press(&ctx, &mut s, Pos2::new(200.0, 100.0), Secondary);
+        assert!(s.chain.is_none() && !ctx.is_context_menu_open());
+        // the next one opens the menu; its first row is the Mittellinie
+        press(&ctx, &mut s, Pos2::new(200.0, 100.0), Secondary);
+        assert!(ctx.is_context_menu_open());
+        press(&ctx, &mut s, Pos2::new(260.0, 122.0), Primary);
+        assert_eq!(s.tool, Tool::Centerline);
+        assert!(!ctx.is_context_menu_open() && s.clicks.is_empty());
+        // a click beside the open menu closes it and draws nothing
+        press(&ctx, &mut s, Pos2::new(200.0, 100.0), Secondary);
+        assert!(ctx.is_context_menu_open());
+        press(&ctx, &mut s, Pos2::new(700.0, 700.0), Primary);
+        assert!(!ctx.is_context_menu_open() && s.clicks.is_empty());
+        // and the one after that draws again
+        press(&ctx, &mut s, Pos2::new(700.0, 700.0), Primary);
+        assert_eq!(s.clicks.len(), 1);
+    }
+
+    #[test]
+    fn another_centerline_or_a_line_becomes_the_axis() {
+        let mut s = session(TURN);
+        for x in [0.0, 40.0] {
+            s.set_tool(Tool::Centerline);
+            s.click_at(V2::new(x, -30.0));
+            s.click_at(V2::new(x, 30.0));
+        }
+        let second = s.sketch.entities.iter().filter(|e| e.centerline).nth(1).unwrap().id;
+        assert!(s.sketch.centerline_axis().unwrap().0.x.abs() < 1e-6);
+        s.use_as_axis(second);
+        assert!((s.sketch.centerline_axis().unwrap().0.x - 40.0).abs() < 1e-3);
+        s.undo();
+        assert!(s.sketch.centerline_axis().unwrap().0.x.abs() < 1e-6);
+        let first = s.sketch.entities.iter().find(|e| e.centerline).unwrap().id;
+        s.toggle_centerline(first);
+        assert!((s.sketch.centerline_axis().unwrap().0.x - 40.0).abs() < 1e-3);
+        assert_eq!(s.sketch.profile_entities().len(), 1);
     }
 }

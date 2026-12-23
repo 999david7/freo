@@ -31,7 +31,7 @@ fn bracket() -> Mesh {
     let mut m = ModelData::new_part("CAMTEST");
     extrude(&mut m, 10, Sketch::rect(60.0, 40.0, 0.0, 0.0), 15.0, false, PlaneRef::Datum(TOP_ID));
     let FeatureKind::Extrude(mut p) = FeatureKind::new_extrude() else { unreachable!() };
-    p.plane = Some(PlaneRef::Face(FaceRef { point: V3::new(0.0, 15.0, 0.0), normal: V3::Y }));
+    p.plane = Some(PlaneRef::Face(FaceRef { point: V3::new(0.0, 15.0, 0.0), normal: V3::Y, owner: None, key: None }));
     p.sketch = Sketch::rect(30.0, 16.0, -8.0, 0.0);
     p.depth = Dim::v(6.0);
     p.remove = true;
@@ -47,10 +47,11 @@ fn bracket() -> Mesh {
 }
 
 fn setup_for(material: &str, machine: &str) -> Setup {
-    let mut s = Setup::default();
-    s.material = materials::MATERIALS.iter().position(|m| m.name.starts_with(material)).unwrap();
-    s.machine = machines::all_machines().into_iter().find(|m| m.name() == machine).unwrap();
-    s
+    Setup {
+        material: materials::MATERIALS.iter().position(|m| m.name.starts_with(material)).unwrap(),
+        machine: machines::all_machines().into_iter().find(|m| m.name() == machine).unwrap(),
+        ..Default::default()
+    }
 }
 
 fn errors(o: &Output) -> Vec<String> {
@@ -229,7 +230,7 @@ fn plate_with_upright() -> Mesh {
     let mut m = ModelData::new_part("UPRIGHT");
     extrude(&mut m, 10, Sketch::rect(100.0, 50.0, 0.0, 0.0), 15.0, false, PlaneRef::Datum(TOP_ID));
     let FeatureKind::Extrude(mut u) = FeatureKind::new_extrude() else { unreachable!() };
-    u.plane = Some(PlaneRef::Face(FaceRef { point: V3::new(0.0, 15.0, 0.0), normal: V3::Y }));
+    u.plane = Some(PlaneRef::Face(FaceRef { point: V3::new(0.0, 15.0, 0.0), normal: V3::Y, owner: None, key: None }));
     u.sketch = Sketch::rect(30.0, 20.0, 10.0, 0.0);
     u.depth = Dim::v(30.0);
     m.features.push(Feature { id: 11, name: "Steg".into(), suppressed: false, hidden: false, kind: FeatureKind::Extrude(u) });
@@ -449,3 +450,4 @@ fn second_setup_starts_from_what_the_first_left() {
     assert!(in_air(&full) > 0, "full block roughs there");
     assert!(second.sim.time < full.sim.time * 1.05, "{} {}", second.sim.time, full.sim.time);
 }
+

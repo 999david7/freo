@@ -11,6 +11,7 @@ use crate::kernel::hlr::{self, ViewLines};
 use crate::kernel::topology::{Topology, BODY_SHIFT};
 use crate::model::assembly as am;
 use crate::model::drawing::*;
+use crate::model::sheetformat::{FormatItem, Shape, SheetFormat};
 use crate::sketch::sketch::{ProfileRegion, SkCType};
 use glam::DQuat;
 use std::collections::HashMap;
@@ -303,6 +304,8 @@ pub struct DrawSession {
     pub snap: Option<Snap>,
     pub view_dialog: Option<ViewDialog>,
     pub props: bool,
+    /// Zeichnungseigenschaften: the values as edited, until OK
+    pub props_draft: Option<DrawingData>,
     pub edit: Option<TextEdit>,
     pub drag: Option<(DSel, V2)>,
     pub lock_views: bool,
@@ -337,6 +340,7 @@ impl DrawSession {
             snap: None,
             view_dialog: None,
             props: false,
+            props_draft: None,
             edit: None,
             drag: None,
             lock_views: false,
@@ -1247,6 +1251,48 @@ impl App {
         true
     }
 
+    /// What `&NAME` stands for in the notes of a sheet.
+    fn note_values(&self, data: &DrawingData, sheet: &Sheet, si: usize) -> crate::model::drawing::NoteValues<'_> {
+        let mut unit_factor = HashMap::new();
+        for p in &self.data.parameters {
+            if let Ok((f, _)) = crate::eng::units::to_model(&p.unit) {
+                if !p.unit.trim().is_empty() {
+                    unit_factor.insert(p.name.to_uppercase(), f);
+                }
+            }
+        }
+        let scale = sheet.scale;
+        crate::model::drawing::NoteValues {
+            vars: &self.result.vars,
+            strs: &self.result.strings,
+            unit_factor,
+            decimals: data.decimals,
+            system: vec![
+                ("model_name", self.data.name.clone()),
+                ("dwg_name", data.name.clone()),
+                ("scale", if scale >= 1.0 { format!("{}:1", crate::model::drawing::fmt_trim(scale, 3)) } else { format!("1:{}", crate::model::drawing::fmt_trim(1.0 / scale, 3)) }),
+                ("current_sheet", (si + 1).to_string()),
+                ("total_sheets", data.sheets.len().to_string()),
+                ("todays_date", if data.date.is_empty() { crate::model::drawing::today() } else { data.date.clone() }),
+                ("material", data.material.clone()),
+            ],
+        }
+    }
+
+    /// … and in the texts of its format: the title block values as well.
+    fn format_values(&self, data: &DrawingData, sheet: &Sheet, si: usize) -> crate::model::drawing::NoteValues<'_> {
+        let mut v = self.note_values(data, sheet, si);
+        v.system.extend([
+            ("title", data.title.clone()),
+            ("company", data.company.clone()),
+            ("drawn_by", data.drawn_by.clone()),
+            ("date", data.date.clone()),
+            ("general_tol", data.general_tol.clone()),
+            ("sheet_size", sheet.size.name().to_string()),
+        ]);
+        v
+    }
+
     // ---------- scene ----------
 
     /// Vector primitives and clickable regions of a sheet. `hl` colours selected / hovered items.
@@ -1258,7 +1304,12 @@ impl App {
         let data = d.data.clone();
         let h = data.text_height;
         let colour = |s: DSel, base: Rgb| hl.iter().find(|x| x.0 == s).map(|x| x.1).unwrap_or(base);
-        format_prims(&data, &sheet, si, &mut prims);
+        {
+            let v = self.format_values(&data, &sheet, si);
+            let standard = || SheetFormat::standard("", sheet.size, sheet.orient);
+            let f = sheet.format.clone().unwrap_or_else(standard);
+            format_prims(&f, data.projection, &|t| crate::model::drawing::expand_note(t, &v), &mut prims);
+        }
         let ids: Vec<u32> = sheet.views.iter().map(|v| v.id).collect();
         let mut geoms: HashMap<u32, Arc<ViewGeom>> = HashMap::new();
         for id in &ids {
@@ -1512,11 +1563,13 @@ impl App {
             let hi = pts.iter().fold(V2::splat(f64::NEG_INFINITY), |m, q| m.max(*q));
             hits.push(Hit { min: lo, max: hi, sel });
         }
-        // notes
+        // notes (with &NAME replaced by parameter values and system names)
+        let nv = self.note_values(&data, &sheet, si);
         for n in &sheet.notes {
             let sel = DSel::Note(n.id);
             let c = colour(sel, INK);
-            let lines: Vec<&str> = n.text.lines().collect();
+            let expanded = crate::model::drawing::expand_note(&n.text, &nv);
+            let lines: Vec<&str> = expanded.lines().collect();
             let mut w: f64 = 4.0;
             for (k, l) in lines.iter().enumerate() {
                 prims.push(Prim::Text { pos: n.pos - V2::Y * (k as f64 * h * 1.6), text: l.to_string(), h, angle: 0.0, halign: -1, valign: 1, c });
@@ -1691,79 +1744,73 @@ fn auto_label(md: &ModelDim, g: &ViewGeom, pos: V2, stack: &mut HashMap<(u32, i3
     }
 }
 
-/// Border, frame, zone markers and the title block.
-fn format_prims(d: &DrawingData, sheet: &Sheet, si: usize, prims: &mut Vec<Prim>) {
-    let (w, h) = sheet.dims_mm();
+/// Border, frame, zone markers and what the format draws on the sheet. `shown` puts the
+/// drawing's values into its texts.
+pub fn format_prims(f: &SheetFormat, projection: Projection, shown: &dyn Fn(&str) -> String, prims: &mut Vec<Prim>) {
+    let (w, h) = f.dims_mm();
     let rect = |a: V2, b: V2| vec![a, V2::new(b.x, a.y), b, V2::new(a.x, b.y), a];
     prims.push(Prim::Line { pts: rect(V2::ZERO, V2::new(w, h)), w: 0.25, c: INK, dash: Dash::Solid });
-    let (fmin, fmax) = sheet.frame();
+    let (fmin, fmax) = f.frame();
     prims.push(Prim::Line { pts: rect(fmin, fmax), w: 0.7, c: INK, dash: Dash::Solid });
-    // zones
-    let nx = ((fmax.x - fmin.x) / 50.0).round().max(2.0) as usize;
-    let ny = ((fmax.y - fmin.y) / 50.0).round().max(2.0) as usize;
-    for i in 0..nx {
-        let x0 = fmin.x + (fmax.x - fmin.x) * i as f64 / nx as f64;
-        let xm = x0 + (fmax.x - fmin.x) / nx as f64 * 0.5;
-        if i > 0 {
-            for (ya, yb) in [(0.0, fmin.y), (fmax.y, h)] {
-                prims.push(Prim::Line { pts: vec![V2::new(x0, ya), V2::new(x0, yb)], w: 0.25, c: INK, dash: Dash::Solid });
+    // (a border too narrow for the letters has none)
+    if f.zones && f.margins.iter().all(|m| *m >= 5.0) {
+        let nx = ((fmax.x - fmin.x) / 50.0).round().max(2.0) as usize;
+        let ny = ((fmax.y - fmin.y) / 50.0).round().max(2.0) as usize;
+        for i in 0..nx {
+            let x0 = fmin.x + (fmax.x - fmin.x) * i as f64 / nx as f64;
+            let xm = x0 + (fmax.x - fmin.x) / nx as f64 * 0.5;
+            if i > 0 {
+                for (ya, yb) in [(0.0, fmin.y), (fmax.y, h)] {
+                    prims.push(Prim::Line { pts: vec![V2::new(x0, ya), V2::new(x0, yb)], w: 0.25, c: INK, dash: Dash::Solid });
+                }
+            }
+            let label = (nx - i).to_string();
+            for y in [fmin.y * 0.5, (fmax.y + h) * 0.5] {
+                prims.push(Prim::Text { pos: V2::new(xm, y), text: label.clone(), h: 2.5, angle: 0.0, halign: 0, valign: 0, c: INK });
             }
         }
-        let label = (nx - i).to_string();
-        for y in [fmin.y * 0.5, (fmax.y + h) * 0.5] {
-            prims.push(Prim::Text { pos: V2::new(xm, y), text: label.clone(), h: 2.5, angle: 0.0, halign: 0, valign: 0, c: INK });
-        }
-    }
-    for j in 0..ny {
-        let y0 = fmin.y + (fmax.y - fmin.y) * j as f64 / ny as f64;
-        let ym = y0 + (fmax.y - fmin.y) / ny as f64 * 0.5;
-        if j > 0 {
-            for (xa, xb) in [(0.0, fmin.x), (fmax.x, w)] {
-                prims.push(Prim::Line { pts: vec![V2::new(xa, y0), V2::new(xb, y0)], w: 0.25, c: INK, dash: Dash::Solid });
+        for j in 0..ny {
+            let y0 = fmin.y + (fmax.y - fmin.y) * j as f64 / ny as f64;
+            let ym = y0 + (fmax.y - fmin.y) / ny as f64 * 0.5;
+            if j > 0 {
+                for (xa, xb) in [(0.0, fmin.x), (fmax.x, w)] {
+                    prims.push(Prim::Line { pts: vec![V2::new(xa, y0), V2::new(xb, y0)], w: 0.25, c: INK, dash: Dash::Solid });
+                }
+            }
+            let label = ((b'A' + j as u8) as char).to_string();
+            for x in [fmin.x * 0.5, (fmax.x + w) * 0.5] {
+                prims.push(Prim::Text { pos: V2::new(x, ym), text: label.clone(), h: 2.5, angle: 0.0, halign: 0, valign: 0, c: INK });
             }
         }
-        let label = ((b'A' + j as u8) as char).to_string();
-        for x in [fmin.x * 0.5, (fmax.x + w) * 0.5] {
-            prims.push(Prim::Text { pos: V2::new(x, ym), text: label.clone(), h: 2.5, angle: 0.0, halign: 0, valign: 0, c: INK });
+    }
+    for i in &f.items {
+        item_prims(i, projection, shown, INK, prims);
+    }
+}
+
+/// One line, box, text or symbol of a format.
+pub fn item_prims(i: &FormatItem, projection: Projection, shown: &dyn Fn(&str) -> String, c: Rgb, prims: &mut Vec<Prim>) {
+    match &i.shape {
+        Shape::Line { a, b } => prims.push(Prim::Line { pts: vec![*a, *b], w: i.w, c, dash: Dash::Solid }),
+        Shape::Rect { a, b } => prims.push(Prim::Line { pts: vec![*a, V2::new(b.x, a.y), *b, V2::new(a.x, b.y), *a], w: i.w, c, dash: Dash::Solid }),
+        Shape::Text { pos, text, h, halign, valign } => {
+            let text = shown(text);
+            for (k, l) in text.lines().enumerate() {
+                prims.push(Prim::Text { pos: *pos - V2::Y * (k as f64 * h * 1.6), text: l.into(), h: *h, angle: 0.0, halign: *halign, valign: *valign, c });
+            }
+        }
+        // truncated cone and its view from the end
+        Shape::Projection { pos } => {
+            let third = projection == Projection::Third;
+            let (cone, ring) = (V2::new(pos.x + if third { -7.0 } else { 3.0 }, pos.y), V2::new(pos.x + if third { 5.0 } else { -5.0 }, pos.y));
+            prims.push(Prim::Line {
+                pts: vec![cone + V2::new(0.0, -1.5), cone + V2::new(6.0, -3.0), cone + V2::new(6.0, 3.0), cone + V2::new(0.0, 1.5), cone + V2::new(0.0, -1.5)],
+                w: i.w,
+                c,
+                dash: Dash::Solid,
+            });
+            prims.push(Prim::Circle { c: ring, r: 3.0, w: i.w, col: c, dash: Dash::Solid, fill: false });
+            prims.push(Prim::Circle { c: ring, r: 1.5, w: i.w, col: c, dash: Dash::Solid, fill: false });
         }
     }
-    // title block: 180 x 40 in the lower right corner
-    let (tmin, tmax) = sheet.title_block();
-    prims.push(Prim::Line { pts: rect(tmin, tmax), w: 0.7, c: INK, dash: Dash::Solid });
-    let rows = [tmin.y + 26.0, tmin.y + 13.0];
-    for y in rows {
-        prims.push(Prim::Line { pts: vec![V2::new(tmin.x, y), V2::new(tmax.x, y)], w: 0.35, c: INK, dash: Dash::Solid });
-    }
-    let cell = |prims: &mut Vec<Prim>, x0: f64, x1: f64, y0: f64, y1: f64, label: &str, value: &str, vh: f64| {
-        prims.push(Prim::Line { pts: vec![V2::new(x0, y0), V2::new(x0, y1)], w: 0.35, c: INK, dash: Dash::Solid });
-        prims.push(Prim::Text { pos: V2::new(x0 + 1.5, y1 - 1.2), text: label.into(), h: 1.8, angle: 0.0, halign: -1, valign: 1, c: INK });
-        prims.push(Prim::Text { pos: V2::new((x0 + x1) * 0.5, (y0 + y1) * 0.5 - 1.2), text: value.into(), h: vh, angle: 0.0, halign: 0, valign: 0, c: INK });
-    };
-    let (x, y) = (tmin.x, tmin.y);
-    // top row: company and title
-    cell(prims, x, x + 60.0, rows[0], tmax.y, "FIRMA", &d.company, 4.0);
-    cell(prims, x + 60.0, tmax.x, rows[0], tmax.y, "BENENNUNG", &d.title, 5.0);
-    // middle row
-    cell(prims, x, x + 60.0, rows[1], rows[0], "ZEICHNUNGSNR.", &d.name, 3.5);
-    cell(prims, x + 60.0, x + 90.0, rows[1], rows[0], "MASSSTAB", &scale_text(sheet.scale), 3.5);
-    cell(prims, x + 90.0, x + 110.0, rows[1], rows[0], "FORMAT", sheet.size.name(), 3.5);
-    cell(prims, x + 110.0, x + 145.0, rows[1], rows[0], "BLATT", &format!("{} VON {}", si + 1, d.sheets.len()), 3.5);
-    cell(prims, x + 145.0, tmax.x, rows[1], rows[0], "PROJEKTION", "", 3.5);
-    // projection symbol (truncated cone)
-    let pc = V2::new(x + 162.5, rows[1] + 5.0);
-    let (cone, ring) =
-        (V2::new(pc.x + if d.projection == Projection::Third { -7.0 } else { 3.0 }, pc.y), V2::new(pc.x + if d.projection == Projection::Third { 5.0 } else { -5.0 }, pc.y));
-    prims.push(Prim::Line {
-        pts: vec![cone + V2::new(0.0, -1.5), cone + V2::new(6.0, -3.0), cone + V2::new(6.0, 3.0), cone + V2::new(0.0, 1.5), cone + V2::new(0.0, -1.5)],
-        w: 0.25,
-        c: INK,
-        dash: Dash::Solid,
-    });
-    prims.push(Prim::Circle { c: ring, r: 3.0, w: 0.25, col: INK, dash: Dash::Solid, fill: false });
-    prims.push(Prim::Circle { c: ring, r: 1.5, w: 0.25, col: INK, dash: Dash::Solid, fill: false });
-    // bottom row
-    cell(prims, x, x + 60.0, y, rows[1], "GEZEICHNET", &d.drawn_by, 3.5);
-    cell(prims, x + 60.0, x + 110.0, y, rows[1], "DATUM", &d.date, 3.5);
-    cell(prims, x + 110.0, x + 145.0, y, rows[1], "WERKSTOFF", &d.material, 3.0);
-    cell(prims, x + 145.0, tmax.x, y, rows[1], "ALLGEMEINTOL.", &d.general_tol, 2.6);
 }

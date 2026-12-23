@@ -341,7 +341,7 @@ fn weld_table_totals() {
     assert!(csv.lines().last().unwrap().starts_with(";Summe;"), "{}", csv);
     assert!(csv.contains("Naht B;Kehlnaht;a4 ◺ 3×40 (40) < 135;135;120.0;3"));
     // a seam whose edge is gone is listed with its error
-    asm.welds.welds[0].refs = vec![WeldRef::Edge { comp: 101, edge: EdgeRef { a: V3::splat(900.0), m: V3::splat(900.0), b: V3::splat(900.0), n1: V3::new(0.6, 0.8, 0.0), n2: V3::new(0.0, 0.6, 0.8), closed: false } }];
+    asm.welds.welds[0].refs = vec![WeldRef::Edge { comp: 101, edge: EdgeRef { a: V3::splat(900.0), m: V3::splat(900.0), b: V3::splat(900.0), n1: V3::new(0.6, 0.8, 0.0), n2: V3::new(0.0, 0.6, 0.8), closed: false, owners: None, keys: None } }];
     let t3 = table(&asm.welds, &Ctx::of(&asm, &res));
     assert!(t3.rows[0].error.is_some());
     assert!((t3.length - 120.0).abs() < 1e-6);

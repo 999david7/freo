@@ -218,7 +218,7 @@ fn collector(ui: &mut egui::Ui, title: &str, h: f32, active: bool, details: bool
     let mut hit = false;
     ui.horizontal(|ui| {
         let (r, resp) =
-            white_box(ui, ui.available_width() - if details { 76.0 } else { 0.0 }, h, if active { Color32::from_rgb(232, 250, 214) } else { Color32::from_rgb(244, 242, 252) });
+            white_box(ui, ui.available_width() - if details { 76.0 } else { 0.0 }, h, if active { super::themes::tint(Color32::from_rgb(232, 250, 214)) } else { Color32::from_rgb(244, 242, 252) });
         ui.painter().with_clip_rect(r.shrink(2.0)).text(
             r.left_top() + vec2(22.0, 16.0),
             Align2::LEFT_CENTER,
@@ -264,7 +264,7 @@ impl App {
         };
         let links = self.data.features.iter().filter(|f| !f.kind.references().is_empty()).count();
         let (mut close, mut hit) = (false, None);
-        let open = cwin(ctx, "dlg_refv", "Referenz-Viewer", true, pos2(200.0, 86.0), 1044.0, |ui| {
+        let open = cwin(ctx, "dlg_refv", "Referenz-Viewer", pos2(200.0, 86.0), 1044.0, |ui| {
             hit = menubar(
                 ui,
                 "refv",
@@ -570,13 +570,14 @@ impl App {
                         }
                     });
                 });
-                ui.vertical_centered(|ui| {
-                    if btn(ui, "Schließen", 80.0, 0) {
-                        close = true;
-                    }
-                });
+                if dlgkit::footer(ui, &[], &[("Schließen", true)]).is_some() {
+                    close = true;
+                }
             });
         });
+        if self.text_ready("Pfade laden") {
+            hit = Some("Pfade laden");
+        }
         match hit {
             Some("Schließen") => close = true,
             Some("Eltern und Kinder") => rv.view = 0,
@@ -656,7 +657,7 @@ impl App {
         let model = format!("{}.PRT", self.data.name.to_uppercase());
         let names: Vec<String> = self.data.features.iter().map(|f| f.name.to_uppercase()).collect();
         let (mut close, mut go, mut reset, mut opt) = (false, false, false, None);
-        let open = cwin(ctx, "dlg_find", "Such-Tool:1", false, pos2(470.0, 110.0), 520.0, |ui| {
+        let open = cwin(ctx, "dlg_find", "Such-Tool:1", pos2(470.0, 110.0), 520.0, |ui| {
             pad(ui, 10.0, |ui| {
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
@@ -807,17 +808,13 @@ impl App {
                     });
                 }
             });
-            hline(ui);
-            pad(ui, 10.0, |ui| {
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if btn(ui, "Schließen", 84.0, 0) {
-                            close = true;
-                        }
-                    });
-                });
-            });
+            if dlgkit::footer(ui, &[], &[("Schließen", true)]).is_some() {
+                close = true;
+            }
         });
+        if self.text_ready("Abfragedatei abrufen") {
+            opt = Some("Abfragedatei abrufen...");
+        }
         if let Some(o) = opt {
             match o {
                 "Unterdrückt" => fu.opts[0] = !fu.opts[0],
@@ -834,7 +831,7 @@ impl App {
                     self.save_text("Abfrage speichern", "abfrage.qry", &q);
                 }
                 "Abfragedatei abrufen..." => {
-                    if let Some(s) = self.load_text("Abfragedatei abrufen").or_else(|| fu.saved.clone()) {
+                    if let Some(s) = self.load_text("Abfragedatei abrufen") {
                         for l in s.lines() {
                             if let Some((k, v)) = l.split_once('=') {
                                 match k {
@@ -933,7 +930,7 @@ impl App {
         }
         let mut items = iu.draft.clone().unwrap_or_default();
         let (mut ok, mut cancel, mut add) = (false, false, false);
-        let open = cwin(ctx, "dlg_iface", "KOMPONENTENSCHNITTSTELLE", false, pos2(440.0, 160.0), 583.0, |ui| {
+        let open = cwin(ctx, "dlg_iface", "KOMPONENTENSCHNITTSTELLE", pos2(440.0, 160.0), 583.0, |ui| {
             pad(ui, 12.0, |ui| {
                 ui.add_space(10.0);
                 ui.horizontal_top(|ui| {
@@ -1057,12 +1054,7 @@ impl App {
                     });
                 });
             });
-            hline(ui);
-            pad(ui, 10.0, |ui| {
-                ui.horizontal(|ui| {
-                    (ok, cancel) = ok_cancel_icons(ui);
-                });
-            });
+            (ok, cancel) = dlgkit::ok_cancel(ui, "OK", true);
         });
         if add {
             if self.selection.is_empty() {
@@ -1118,7 +1110,7 @@ impl App {
             })
             .collect();
         let counts = [faces.len(), 0, edges, refs.len()];
-        let open = cwin(ctx, "dlg_publish", "Publiziergeometrie", false, pos2(360.0, 96.0), 386.0, |ui| {
+        let open = cwin(ctx, "dlg_publish", "Publiziergeometrie", pos2(360.0, 96.0), 386.0, |ui| {
             pad(ui, 12.0, |ui| {
                 ui.add_space(8.0);
                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -1153,12 +1145,7 @@ impl App {
                     });
                 });
             });
-            hline(ui);
-            pad(ui, 10.0, |ui| {
-                ui.horizontal(|ui| {
-                    (ok, cancel) = ok_cancel_icons(ui);
-                });
-            });
+            (ok, cancel) = dlgkit::ok_cancel(ui, "OK", true);
         });
         if ok {
             if faces.is_empty() && edges == 0 && refs.is_empty() {
@@ -1180,73 +1167,69 @@ impl App {
     pub(super) fn dlg_udf(&mut self, ctx: &egui::Context, t: &mut ToolsUi) {
         let Some(db) = t.udf else { return };
         let mut hit: Option<(bool, &str)> = None;
-        let frame = egui::Frame::window(&ctx.style()).fill(Color32::WHITE).inner_margin(0.0).corner_radius(3.0).stroke(Stroke::new(1.0_f32, Color32::from_rgb(150, 156, 164)));
-        egui::Window::new("Menü-Manager").id(egui::Id::new("dlg_udf")).title_bar(false).collapsible(false).resizable(false).default_pos(pos2(1040.0, 150.0)).frame(frame).show(
-            ctx,
-            |ui| {
-                ui.set_width(154.0);
-                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                let (r, _) = ui.allocate_exact_size(vec2(154.0, 32.0), Sense::hover());
-                ui.painter().rect_filled(r, egui::CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }, Color32::from_rgb(218, 222, 224));
-                ui.painter().text(r.center(), Align2::CENTER_CENTER, "Menü-Manager", font(), TEXT);
-                let band = |ui: &mut egui::Ui, name: &str| {
-                    let (r, _) = ui.allocate_exact_size(vec2(154.0, 30.0), Sense::hover());
-                    ui.painter().rect_filled(r, 0.0, Color32::from_rgb(196, 200, 204));
-                    let c = r.left_center() + vec2(15.0, 0.0);
-                    ui.painter().add(egui::Shape::convex_polygon(vec![c + vec2(-6.0, -3.0), c + vec2(6.0, -3.0), c + vec2(0.0, 4.0)], Color32::from_rgb(30, 32, 36), Stroke::NONE));
-                    ui.painter().text(r.left_center() + vec2(36.0, 0.0), Align2::LEFT_CENTER, name, font(), TEXT);
+        let open = dlgkit::Dlg::new("dlg_udf", "Menü-Manager").palette().at(pos2(1040.0, 150.0)).flush().width(190.0).show(ctx, |ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            let band = |ui: &mut egui::Ui, name: &str| {
+                let (r, _) = ui.allocate_exact_size(vec2(190.0, 30.0), Sense::hover());
+                ui.painter().rect_filled(r, 0.0, Color32::from_rgb(196, 200, 204));
+                let c = r.left_center() + vec2(15.0, 0.0);
+                ui.painter().add(egui::Shape::convex_polygon(vec![c + vec2(-6.0, -3.0), c + vec2(6.0, -3.0), c + vec2(0.0, 4.0)], Color32::from_rgb(30, 32, 36), Stroke::NONE));
+                ui.painter().text(r.left_center() + vec2(36.0, 0.0), Align2::LEFT_CENTER, name, font(), TEXT);
+            };
+            let item = |ui: &mut egui::Ui, name: &str, style: u8| -> bool {
+                // style: 0 normal, 1 chosen (dark), 2 not available, 3 bold
+                let (r, resp) = ui.allocate_exact_size(vec2(190.0, 30.0), if style == 2 { Sense::hover() } else { Sense::click() });
+                if style == 1 {
+                    ui.painter().rect_filled(r, 0.0, Color32::from_rgb(84, 88, 92));
+                } else if style != 2 && resp.hovered() {
+                    ui.painter().rect_filled(r, 0.0, Color32::from_rgb(214, 238, 252));
+                }
+                let col = match style {
+                    1 => Color32::WHITE,
+                    2 => DIM_TEXT,
+                    _ => TEXT,
                 };
-                let item = |ui: &mut egui::Ui, name: &str, style: u8| -> bool {
-                    // style: 0 normal, 1 chosen (dark), 2 not available, 3 bold
-                    let (r, resp) = ui.allocate_exact_size(vec2(154.0, 30.0), if style == 2 { Sense::hover() } else { Sense::click() });
-                    if style == 1 {
-                        ui.painter().rect_filled(r, 0.0, Color32::from_rgb(84, 88, 92));
-                    } else if style != 2 && resp.hovered() {
-                        ui.painter().rect_filled(r, 0.0, Color32::from_rgb(214, 238, 252));
-                    }
-                    let col = match style {
-                        1 => Color32::WHITE,
-                        2 => DIM_TEXT,
-                        _ => TEXT,
-                    };
-                    ui.painter().text(r.left_center() + vec2(28.0, 0.0), Align2::LEFT_CENTER, name, font(), col);
-                    if style == 3 {
-                        ui.painter().text(r.left_center() + vec2(28.6, 0.0), Align2::LEFT_CENTER, name, font(), col);
-                    }
-                    resp.clicked()
+                ui.painter().text(r.left_center() + vec2(28.0, 0.0), Align2::LEFT_CENTER, name, font(), col);
+                if style == 3 {
+                    ui.painter().text(r.left_center() + vec2(28.6, 0.0), Align2::LEFT_CENTER, name, font(), col);
+                }
+                resp.clicked()
+            };
+            band(ui, "UDF");
+            for n in ["Erzeugen", "Ändern", "Auflisten", "Datenbank", "Integrieren", "Fertig/Zurück"] {
+                let style = if n == "Datenbank" && db {
+                    1
+                } else if n == "Fertig/Zurück" && !db {
+                    3
+                } else {
+                    0
                 };
-                band(ui, "UDF");
-                for n in ["Erzeugen", "Ändern", "Auflisten", "Datenbank", "Integrieren", "Fertig/Zurück"] {
-                    let style = if n == "Datenbank" && db {
-                        1
-                    } else if n == "Fertig/Zurück" && !db {
-                        3
-                    } else {
-                        0
-                    };
-                    if item(ui, n, style) {
-                        hit = Some((false, n));
+                if item(ui, n, style) {
+                    hit = Some((false, n));
+                }
+            }
+            if db {
+                band(ui, "DATENBANK");
+                for n in ["Speichern", "Speichern als", "Sicherung", "Umbenennen", "Löschen", "Unterdr löschen", "Aufräumen", "Varianten DB", "Alle löschen", "Fertig/Zurück"]
+                {
+                    if item(
+                        ui,
+                        n,
+                        match n {
+                            "Varianten DB" => 2,
+                            "Fertig/Zurück" => 3,
+                            _ => 0,
+                        },
+                    ) {
+                        hit = Some((true, n));
                     }
                 }
-                if db {
-                    band(ui, "DATENBANK");
-                    for n in ["Speichern", "Speichern als", "Sicherung", "Umbenennen", "Löschen", "Unterdr löschen", "Aufräumen", "Varianten DB", "Alle löschen", "Fertig/Zurück"]
-                    {
-                        if item(
-                            ui,
-                            n,
-                            match n {
-                                "Varianten DB" => 2,
-                                "Fertig/Zurück" => 3,
-                                _ => 0,
-                            },
-                        ) {
-                            hit = Some((true, n));
-                        }
-                    }
-                }
-            },
-        );
+            }
+        });
+        if !open {
+            t.udf = None;
+            return;
+        }
         match hit {
             Some((false, "Fertig/Zurück")) => t.udf = None,
             Some((true, "Fertig/Zurück")) => t.udf = Some(false),
@@ -1271,22 +1254,22 @@ impl App {
             Some((true, "Aufräumen")) => self.say("Aufräumen: Es sind keine alten Versionen von UDF-Dateien vorhanden.", MsgKind::Info),
             Some((true, "Unterdr löschen")) => self.say("Die UDFs der Bibliothek enthalten keine unterdrückten KEs.", MsgKind::Info),
             Some((true, n @ ("Löschen" | "Umbenennen"))) => {
-                if let Some(p) = rfd::FileDialog::new().set_title(format!("UDF {}", n.to_lowercase())).set_directory(self.work_dir()).add_filter("UDF", &["gph"]).pick_file() {
+                let (dir, delete) = (self.work_dir(), n == "Löschen");
+                self.pick(super::creo::PickMode::Open, &format!("UDF {}", n.to_lowercase()), "UDF (.gph)", &["gph"], Some(dir.clone()), "", move |app, p| {
                     let file = p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-                    if n == "Löschen" {
-                        if super::ask("UDF löschen", &format!("{} wirklich löschen? Das lässt sich nicht rückgängig machen.", file), "Löschen", "Abbrechen") {
-                            match std::fs::remove_file(&p) {
-                                Ok(_) => self.say(format!("UDF {} gelöscht.", file), MsgKind::Info),
-                                Err(e) => self.say(format!("Löschen fehlgeschlagen: {}", e), MsgKind::Error),
-                            }
-                        }
-                    } else if let Some(to) = rfd::FileDialog::new().set_title("Neuer Name des UDF").set_directory(self.work_dir()).set_file_name(&file).save_file() {
-                        match std::fs::rename(&p, &to) {
-                            Ok(_) => self.say(format!("UDF {} umbenannt.", file), MsgKind::Info),
-                            Err(e) => self.say(format!("Umbenennen fehlgeschlagen: {}", e), MsgKind::Error),
-                        }
+                    if delete {
+                        app.ask("UDF löschen", format!("{} wirklich löschen? Das lässt sich nicht rückgängig machen.", file), &["Löschen", "Abbrechen"], move |app| match std::fs::remove_file(&p) {
+                            Ok(_) => app.say(format!("UDF {} gelöscht.", file), MsgKind::Info),
+                            Err(e) => app.say(format!("Löschen fehlgeschlagen: {}", e), MsgKind::Error),
+                        });
+                        return;
                     }
-                }
+                    let name = file.clone();
+                    app.pick(super::creo::PickMode::Save, "Neuer Name des UDF", "UDF (.gph)", &["gph"], Some(dir), &name, move |app, to| match std::fs::rename(&p, &to) {
+                        Ok(_) => app.say(format!("UDF {} umbenannt.", file), MsgKind::Info),
+                        Err(e) => app.say(format!("Umbenennen fehlgeschlagen: {}", e), MsgKind::Error),
+                    });
+                });
             }
             Some((true, "Alle löschen")) => {
                 let dir = self.work_dir();
@@ -1295,14 +1278,18 @@ impl App {
                     .unwrap_or_default();
                 if files.is_empty() {
                     self.say("Die Bibliothek enthält keine UDFs.", MsgKind::Info);
-                } else if super::ask("Alle UDFs löschen", &format!("{} UDF-Datei(en) in {} wirklich löschen? Das lässt sich nicht rückgängig machen.", files.len(), dir.display()), "Alle löschen", "Abbrechen") {
-                    let n = files.iter().filter(|p| std::fs::remove_file(p).is_ok()).count();
-                    self.say(format!("{} UDF-Datei(en) gelöscht.", n), MsgKind::Info);
+                } else {
+                    let text = format!("{} UDF-Datei(en) in {} wirklich löschen? Das lässt sich nicht rückgängig machen.", files.len(), dir.display());
+                    self.ask("Alle UDFs löschen", text, &["Alle löschen", "Abbrechen"], move |app| {
+                        let n = files.iter().filter(|p| std::fs::remove_file(p).is_ok()).count();
+                        app.say(format!("{} UDF-Datei(en) gelöscht.", n), MsgKind::Info);
+                    });
                 }
             }
             Some((true, "Sicherung")) => {
-                if let Some(to) = rfd::FileDialog::new().set_title("Sicherungsverzeichnis für UDFs").pick_folder() {
-                    let n = std::fs::read_dir(self.work_dir())
+                let wd = self.work_dir();
+                self.pick(super::creo::PickMode::Folder, "Sicherungsverzeichnis für UDFs", "Ordner", &[], None, "", move |app, to| {
+                    let n = std::fs::read_dir(&wd)
                         .map(|rd| {
                             rd.filter_map(|e| e.ok())
                                 .map(|e| e.path())
@@ -1311,8 +1298,8 @@ impl App {
                                 .count()
                         })
                         .unwrap_or(0);
-                    self.say(format!("{} UDF-Datei(en) nach {} gesichert.", n, to.display()), MsgKind::Info);
-                }
+                    app.say(format!("{} UDF-Datei(en) nach {} gesichert.", n, to.display()), MsgKind::Info);
+                });
             }
             // Ändern, Integrieren, Speichern, Speichern als work in the UDF library dialog
             Some((_, _)) => {
@@ -1336,7 +1323,7 @@ impl App {
         let (mut close, mut info, mut reg, mut start, mut stop, mut del) = (false, false, false, false, false, false);
         let sel = t.aux_sel.filter(|i| *i < t.aux_apps.len());
         let running = sel.is_some_and(|i| t.aux_apps[i].child.is_some());
-        let open = cwin(ctx, "dlg_aux", "Hilfsanwendungen", false, pos2(300.0, 200.0), 408.0, |ui| {
+        let open = cwin(ctx, "dlg_aux", "Hilfsanwendungen", pos2(300.0, 200.0), 408.0, |ui| {
             pad(ui, 12.0, |ui| {
                 ui.add_space(6.0);
                 ui.horizontal_top(|ui| {
@@ -1396,23 +1383,17 @@ impl App {
                     });
                 });
             });
-            hline(ui);
-            pad(ui, 10.0, |ui| {
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if btn(ui, "Schließen", 84.0, 0) {
-                            close = true;
-                        }
-                    });
-                });
-            });
+            if dlgkit::footer(ui, &[], &[("Schließen", true)]).is_some() {
+                close = true;
+            }
         });
         if reg {
-            if let Some(p) = rfd::FileDialog::new().set_title("Hilfsanwendung registrieren").pick_file() {
+            self.pick(super::creo::PickMode::Open, "Hilfsanwendung registrieren", "Programme und Dateien", &[], Some(std::path::PathBuf::from("/Applications")), "", |app, p| {
                 let name = p.file_stem().map(|s| s.to_string_lossy().to_uppercase()).unwrap_or_default();
+                let t = &mut app.creo.tools;
                 t.aux_apps.push(AuxApp { name, path: p, child: None });
                 t.aux_sel = Some(t.aux_apps.len() - 1);
-            }
+            });
         }
         if let Some(i) = sel {
             if start {
@@ -1480,7 +1461,7 @@ impl App {
                 ctx.load_texture("bildeditor", egui::ColorImage::from_rgba_unmultiplied([im.width() as usize, im.height() as usize], im.as_raw()), egui::TextureOptions::LINEAR)
             });
         }
-        let open = cwin(ctx, "dlg_image", "Bildeditor", true, pos2(380.0, 130.0), 665.0, |ui| {
+        let open = cwin(ctx, "dlg_image", "Bildeditor", pos2(380.0, 130.0), 665.0, |ui| {
             hit = menubar(
                 ui,
                 "image",
@@ -1610,7 +1591,21 @@ impl App {
                     let p = if h == "Neu laden" {
                         iu.path.clone()
                     } else {
-                        rfd::FileDialog::new().set_title("Bild öffnen").set_directory(self.work_dir()).add_filter("PNG-Bild", &["png"]).pick_file()
+                        // chosen in the explorer, then opened like Neu laden
+                        let dir = self.work_dir();
+                        self.pick(super::creo::PickMode::Open, "Bild öffnen", "PNG-Bild (.png)", &["png"], Some(dir), "", |app, p| {
+                            let iu = &mut app.creo.tools.image_ui;
+                            match image::open(&p) {
+                                Ok(im) => {
+                                    iu.undo = iu.img.take();
+                                    iu.img = Some(im.to_rgba8());
+                                    iu.path = Some(p);
+                                    iu.stale = true;
+                                }
+                                Err(e) => app.say(format!("Bild konnte nicht geöffnet werden: {}", e), MsgKind::Error),
+                            }
+                        });
+                        None
                     };
                     if let Some(p) = p {
                         match image::open(&p) {
@@ -1625,10 +1620,22 @@ impl App {
                     }
                 }
                 "Speichern" | "Speichern als..." => {
-                    let p = if h == "Speichern" {
+                    let p = if h == "Speichern" && iu.path.is_some() {
                         iu.path.clone()
                     } else {
-                        rfd::FileDialog::new().set_title("Bild speichern").set_directory(self.work_dir()).set_file_name("bild.png").add_filter("PNG-Bild", &["png"]).save_file()
+                        let dir = self.work_dir();
+                        self.pick(super::creo::PickMode::Save, "Bild speichern", "PNG-Bild (.png)", &["png"], Some(dir), "bild.png", |app, p| {
+                            let iu = &mut app.creo.tools.image_ui;
+                            let Some(im) = &iu.img else { return };
+                            match im.save(&p) {
+                                Ok(_) => {
+                                    iu.path = Some(p.clone());
+                                    app.say(format!("Bild in {} gespeichert.", p.display()), MsgKind::Info);
+                                }
+                                Err(e) => app.say(format!("Bild konnte nicht gespeichert werden: {}", e), MsgKind::Error),
+                            }
+                        });
+                        None
                     };
                     if let (Some(p), Some(im)) = (p, &iu.img) {
                         match im.save(&p) {
@@ -1761,7 +1768,7 @@ impl App {
         let mut close = false;
         let mut file: Option<&str> = None;
         let rgb = |c: [u8; 3]| Color32::from_rgb(c[0], c[1], c[2]);
-        let open = cwin(ctx, "dlg_hatch", "Schraffur-Designer", false, pos2(560.0, 86.0), 497.0, |ui| {
+        let open = cwin(ctx, "dlg_hatch", "Schraffur-Designer", pos2(560.0, 86.0), 497.0, |ui| {
             pad(ui, 12.0, |ui| {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -1926,17 +1933,13 @@ impl App {
                     }
                 });
             });
-            hline(ui);
-            pad(ui, 10.0, |ui| {
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if btn(ui, "Schließen", 80.0, 0) {
-                            close = true;
-                        }
-                    });
-                });
-            });
+            if dlgkit::footer(ui, &[], &[("Schließen", true)]).is_some() {
+                close = true;
+            }
         });
+        if self.text_ready("Schraffur öffnen") {
+            file = Some("öffnen");
+        }
         match file {
             Some("neu") => *h = HatchUi::default(),
             Some("speichern") => {
@@ -1984,14 +1987,14 @@ impl App {
         let rgb = |c: [u8; 3]| Color32::from_rgb(c[0], c[1], c[2]);
         let model_col = Color32::from_rgb((a.color[0] * 255.0) as u8, (a.color[1] * 255.0) as u8, (a.color[2] * 255.0) as u8);
         let (mut close, mut hit) = (false, None);
-        let open = cwin(ctx, "dlg_farb", "Farbeffekte-Manager", false, pos2(300.0, 60.0), 747.0, |ui| {
+        let open = cwin(ctx, "dlg_farb", "Farbeffekte-Manager", pos2(300.0, 60.0), 747.0, |ui| {
             pad(ui, 12.0, |ui| {
                 ui.add_space(8.0);
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
                         ui.set_width(330.0);
                         ui.horizontal(|ui| {
-                            ui.add_sized(vec2(120.0, 32.0), egui::TextEdit::singleline(&mut fu.search).hint_text("Suchen...").margin(vec2(8.0, 7.0)));
+                            ui.add_sized(vec2(120.0, 28.0), dlgkit::edit(&mut fu.search).hint_text("Suchen..."));
                             tool(ui, Icon::Search, true, "Farbeffekte suchen");
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let r = tiny_drop(ui, Icon::Appearance);
@@ -2203,17 +2206,15 @@ impl App {
                     });
                 });
             });
-            hline(ui);
-            pad(ui, 10.0, |ui| {
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if btn(ui, "Schließen", 84.0, 0) {
-                            close = true;
-                        }
-                    });
-                });
-            });
+            if dlgkit::footer(ui, &[], &[("Schließen", true)]).is_some() {
+                close = true;
+            }
         });
+        for (title, item) in [("Farbeffektdatei öffnen", "Öffnen..."), ("Farbeffektdatei anhängen", "Anhängen...")] {
+            if self.text_ready(title) {
+                hit = Some(item);
+            }
+        }
         if let Some(h) = hit {
             let fu = &mut t.farb;
             let parse = |s: &str| -> Vec<[u8; 3]> {
@@ -2244,7 +2245,7 @@ impl App {
                     self.save_text("Farbeffekte speichern", "farbeffekte.dmt", &s);
                 }
                 "Öffnen..." | "Anhängen..." => {
-                    if let Some(s) = self.load_text("Farbeffektdatei öffnen") {
+                    if let Some(s) = self.load_text(if h == "Öffnen..." { "Farbeffektdatei öffnen" } else { "Farbeffektdatei anhängen" }) {
                         let cols = parse(&s);
                         if cols.is_empty() {
                             self.say("Die Datei enthält keine Farbeffekte.", MsgKind::Warning);

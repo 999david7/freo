@@ -5,7 +5,7 @@
 //! and cavity (on a worker thread), the opening of the mould played back along the pull
 //! direction, and the halves written as STL or STEP. The engine is `crate::apps::mould`.
 
-use super::dlgkit::{chk, cwin};
+use super::dlgkit::chk;
 use super::export::{self, Format};
 use super::icons::{self, Icon};
 use super::render::FrameData;
@@ -15,7 +15,7 @@ use crate::apps::mold::DraftClass;
 use crate::apps::mould::{self, Cooling, Gate, MouldModel, MouldSetup, Runner, Split, Sprue};
 use crate::kernel::csg::CPolygon;
 use crate::kernel::topology::Topology;
-use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, RichText, Sense, Stroke, StrokeKind};
 use std::hash::{Hash, Hasher};
 
 const COL_PART: [f32; 3] = [0.95, 0.76, 0.30];
@@ -64,13 +64,13 @@ pub struct MouldUi {
     last: Option<std::time::Instant>,
     scene: Option<(u64, Arc<ModelBuffers>)>,
     counter: u64,
+    /// the mould's own view (the model keeps its camera meanwhile)
+    pub camera: super::camera::Camera,
     fitted: bool,
     // dialogs
     pub shrink_dlg: bool,
     pub workpiece_dlg: bool,
     pub feed_dlg: bool,
-    /// File ▸ New: Fertigung chosen as type
-    pub new_mfg: bool,
 }
 
 impl Default for MouldUi {
@@ -102,11 +102,11 @@ impl Default for MouldUi {
             last: None,
             scene: None,
             counter: 0,
+            camera: Default::default(),
             fitted: false,
             shrink_dlg: false,
             workpiece_dlg: false,
             feed_dlg: false,
-            new_mfg: false,
         }
     }
 }
@@ -148,7 +148,7 @@ pub fn demo_part() -> ModelData {
     e.taper = Dim::v(-2.0);
     m.features.push(Feature { id: 10, name: "Profil 1".into(), suppressed: false, hidden: false, kind: FeatureKind::Extrude(e) });
     let FeatureKind::Shell(mut s) = FeatureKind::new_shell() else { unreachable!() };
-    s.faces = vec![FaceRef { point: V3::new(0.0, 0.0, 0.0), normal: -V3::Y }];
+    s.faces = vec![FaceRef { point: V3::new(0.0, 0.0, 0.0), normal: -V3::Y, owner: None, key: None }];
     s.thickness = Dim::v(2.5);
     m.features.push(Feature { id: 11, name: "Schale 1".into(), suppressed: false, hidden: false, kind: FeatureKind::Shell(s) });
     let FeatureKind::Extrude(mut b) = FeatureKind::new_extrude() else { unreachable!() };
@@ -244,12 +244,10 @@ impl App {
     // ------------------------------------------------------------------ open / close
 
     pub fn mould_open(&mut self) {
-        if self.in_asm() {
-            self.say("Formenbau: bitte ein Teil öffnen – Baugruppen werden nicht unterstützt.", MsgKind::Warning);
+        if !self.enter_tool(Tab::Mould) {
             return;
         }
         self.mould.open = true;
-        self.tab = Tab::Mould;
         if self.mould.name.is_empty() {
             self.mould.name = format!("{}_FORM", self.data.name);
         }
@@ -257,32 +255,33 @@ impl App {
         if (self.mould.reference.is_none() || stale) && !self.result.polys.is_empty() {
             self.mould_take_part();
         }
-        self.mould.fitted = false;
     }
 
     pub fn mould_close(&mut self) {
         self.mould.open = false;
         self.mould.playing = false;
-        self.tab = Tab::Tools;
-        self.fit_pending = true;
+        self.tab = self.tool_back_tab(Tab::Tools);
+        self.leave_tools();
     }
 
     /// Datei ▸ Neu ▸ Fertigung ▸ Formenbau: the open part becomes the reference model; without
     /// one a new part is started and the reference is read from a file.
     pub fn mould_new(&mut self, name: &str) {
-        let has_part = !self.creo.home && !self.in_asm() && !self.result.polys.is_empty();
-        if !has_part {
-            if !self.confirm_discard() {
-                return;
-            }
-            self.new_part_named(name);
-            self.mould.reference = None;
+        let has_part = !self.creo.home && !self.result.polys.is_empty();
+        let name = name.to_string();
+        if has_part {
+            self.mould.name = name;
+            self.mould_open();
+            return;
         }
-        self.mould.name = name.to_string();
-        self.mould_open();
-        if !has_part {
-            self.say("Formenbau: Referenzmodell wählen (Referenzmodell ▸ Aus Datei …) oder das Teil modellieren und „Aktuelles Teil“ übernehmen.", MsgKind::Info);
-        }
+        self.discard_then(move |app| {
+            app.new_dialog = None;
+            app.new_part_named(&name);
+            app.mould.reference = None;
+            app.mould.name = name;
+            app.mould_open();
+            app.say("Formenbau: Referenzmodell wählen (Referenzmodell ▸ Aus Datei …) oder das Teil modellieren und „Aktuelles Teil“ übernehmen.", MsgKind::Info);
+        });
     }
 
     /// The open part becomes the reference model.
@@ -291,7 +290,18 @@ impl App {
             self.say("Formenbau: das Teil hat noch keine Volumengeometrie.", MsgKind::Warning);
             return;
         }
-        self.mould.reference = Some((self.data.name.clone(), Arc::new(self.result.polys.clone()), self.result.generation));
+        // an assembly is moulded as one part: its components fused (an insert or two-shot part)
+        let (name, polys) = if self.in_asm() {
+            let name = self.asm.as_ref().map(|a| a.data.name.clone()).unwrap_or_else(|| self.data.name.clone());
+            (name, crate::model::assembly::bonded_solid(&self.result.polys))
+        } else {
+            (self.data.name.clone(), self.result.polys.clone())
+        };
+        if polys.is_empty() {
+            self.say("Formenbau: die Komponenten ergeben kein Volumen.", MsgKind::Warning);
+            return;
+        }
+        self.mould.reference = Some((name, Arc::new(polys), self.result.generation));
         self.mould.split = None;
         self.mould.fitted = false;
     }
@@ -301,7 +311,7 @@ impl App {
         let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         let name = path.file_stem().map(|s| s.to_string_lossy().to_uppercase()).unwrap_or_default();
         let polys: Result<Vec<CPolygon>, String> = match ext.as_str() {
-            "pfprt" => std::fs::read_to_string(path)
+            "swprt" | "pfprt" => std::fs::read_to_string(path)
                 .map_err(|e| e.to_string())
                 .and_then(|s| serde_json::from_str::<ModelData>(&s).map_err(|e| e.to_string()))
                 .map(|d| regen::run(&d).polys),
@@ -337,15 +347,8 @@ impl App {
     }
 
     fn mould_pick_reference(&mut self) {
-        let Some(p) = rfd::FileDialog::new()
-            .set_title("Referenzmodell wählen")
-            .set_directory(self.work_dir())
-            .add_filter("Teil, STEP oder STL", &["pfprt", "step", "stp", "stl"])
-            .pick_file()
-        else {
-            return;
-        };
-        self.mould_load_reference(&p);
+        let dir = self.work_dir();
+        self.pick(super::creo::PickMode::Open, "Referenzmodell wählen", "Teil, STEP oder STL", &["swprt", "pfprt", "step", "stp", "stl"], Some(dir), "", |app, p| app.mould_load_reference(&p));
     }
 
     // ------------------------------------------------------------------ computing
@@ -430,9 +433,8 @@ impl App {
     }
 
     pub fn mould_tick(&mut self, ctx: &egui::Context) {
-        if self.mould.open && self.tab != Tab::Mould {
-            self.mould.open = false;
-            self.mould.playing = false;
+        if self.tab != Tab::Mould {
+            self.leave_tools();
         }
         if self.mould.job.is_some() {
             self.mould_poll();
@@ -487,14 +489,13 @@ impl App {
         let what = ["KERN", "KAVITAET", "FORMTEIL"][which.min(2)];
         let (ext, label) = if fmt == Format::Step { ("stp", "STEP") } else { ("stl", "STL") };
         let file = format!("{}_{}.{}", self.mould.name, what.to_lowercase(), ext);
-        let Some(path) = rfd::FileDialog::new().set_title(format!("{} als {} exportieren", what, label)).set_directory(self.work_dir()).set_file_name(&file).add_filter(label, &[ext]).save_file()
-        else {
-            return;
-        };
-        match write_body(&polys, &format!("{}_{}", self.mould.name, what), fmt, &path) {
-            Ok(()) => self.say(format!("Formenbau: {} gespeichert: {}", what, path.display()), MsgKind::Success),
-            Err(e) => self.say(format!("Formenbau: Export fehlgeschlagen: {}", e), MsgKind::Error),
-        }
+        let (dir, body) = (self.work_dir(), format!("{}_{}", self.mould.name, what));
+        self.pick(super::creo::PickMode::Save, &format!("{} als {} exportieren", what, label), &format!("{} (.{})", label, ext), &[ext], Some(dir), &file, move |app, path| {
+            match write_body(&polys, &body, fmt, &path) {
+                Ok(()) => app.say(format!("Formenbau: {} gespeichert: {}", what, path.display()), MsgKind::Success),
+                Err(e) => app.say(format!("Formenbau: Export fehlgeschlagen: {}", e), MsgKind::Error),
+            }
+        });
     }
 
     // ------------------------------------------------------------------ ribbon
@@ -770,12 +771,10 @@ impl App {
                 let c = (m.part_lo + m.part_hi) * 0.5;
                 m.frame.world(c)
             });
-            mu.shrink_dlg = cwin(ctx, "mould_shrink", "Schwindung", false, pos2(460.0, 170.0), 340.0, |ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-                ui.add_space(6.0);
+            mu.shrink_dlg = dlgkit::Dlg::new("mould_shrink", "Schwindung").at(pos2(460.0, 170.0)).width(340.0).show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.radio_value(&mut s.per_axis, false, "Isotrop");
-                    ui.radio_value(&mut s.per_axis, true, "Je Achse");
+                    dlgkit::choice_value(ui, &mut s.per_axis, false, "Isotrop");
+                    dlgkit::choice_value(ui, &mut s.per_axis, true, "Je Achse");
                 });
                 if s.per_axis {
                     for (i, a) in ["X", "Y", "Z"].iter().enumerate() {
@@ -787,11 +786,11 @@ impl App {
                 ui.label(RichText::new("Die Form wird um 1 + S/100 größer als das Formteil.").size(12.0).color(DIM_TEXT));
                 ui.horizontal(|ui| {
                     ui.label("Bezug:");
-                    if ui.radio(org == V3::ZERO, "KS-Ursprung").clicked() {
+                    if dlgkit::choice(ui, org == V3::ZERO, "KS-Ursprung").clicked() {
                         org = V3::ZERO;
                     }
                     if let Some(c) = part_c {
-                        if ui.radio(org != V3::ZERO, "Teilmitte").clicked() {
+                        if dlgkit::choice(ui, org != V3::ZERO, "Teilmitte").clicked() {
                             org = c;
                         }
                     }
@@ -802,9 +801,7 @@ impl App {
         }
         if mu.workpiece_dlg {
             let m = &mut mu.setup.margin;
-            mu.workpiece_dlg = cwin(ctx, "mould_wp", "Werkstück", false, pos2(480.0, 190.0), 340.0, |ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-                ui.add_space(6.0);
+            mu.workpiece_dlg = dlgkit::Dlg::new("mould_wp", "Werkstück").at(pos2(480.0, 190.0)).width(340.0).show(ctx, |ui| {
                 ui.label(RichText::new("Aufmaß um das Formteil, je Seite").size(12.5).color(DIM_TEXT));
                 num(ui, "Längs (e1)", &mut m[0], 1.0, 300.0, "mm", 1);
                 num(ui, "Quer (e2)", &mut m[1], 1.0, 300.0, "mm", 1);
@@ -814,9 +811,7 @@ impl App {
         }
         if mu.feed_dlg {
             let s = &mut mu.setup;
-            mu.feed_dlg = cwin(ctx, "mould_feed", "Anguss und Kühlung", false, pos2(500.0, 170.0), 360.0, |ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-                ui.add_space(4.0);
+            mu.feed_dlg = dlgkit::Dlg::new("mould_feed", "Anguss und Kühlung").at(pos2(500.0, 170.0)).width(360.0).show(ctx, |ui| {
                 if let Some(sp) = &mut s.sprue {
                     lbl(ui, "Angusskegel");
                     num(ui, "Ø oben (Düse)", &mut sp.d_top, 1.0, 20.0, "mm", 1);
@@ -984,33 +979,7 @@ impl App {
         }
         self.camera.depth = bb.diagonal() * 10.0 + 2000.0;
         // navigation as everywhere in SolidWork
-        let (scroll, zoom, mods, pointer) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers, i.pointer.clone()));
-        let local = |p: Pos2| (p.x - rect.min.x, p.y - rect.min.y);
-        if let Some(hp) = resp.hover_pos() {
-            if zoom != 1.0 {
-                self.camera.zoom_at(1.0 / zoom as f64, local(hp), size);
-            }
-            if scroll.y != 0.0 || scroll.x != 0.0 {
-                if mods.shift {
-                    self.camera.pan(-scroll.x, -scroll.y, size.1);
-                } else if mods.alt {
-                    self.camera.orbit(-scroll.x, -scroll.y);
-                } else {
-                    self.camera.zoom_at((-scroll.y as f64 * 0.0025).exp(), local(hp), size);
-                }
-            }
-        }
-        let delta = pointer.delta();
-        let orbit_btn = pointer.middle_down() || pointer.secondary_down() || pointer.primary_down();
-        if resp.dragged() && orbit_btn && (delta.x != 0.0 || delta.y != 0.0) {
-            if mods.shift {
-                self.camera.pan(delta.x, delta.y, size.1);
-            } else if mods.ctrl {
-                self.camera.zoom_at((delta.y as f64 * 0.01).exp(), (size.0 / 2.0, size.1 / 2.0), size);
-            } else {
-                self.camera.orbit(delta.x, delta.y);
-            }
-        }
+        navinput::read(ui, &resp, navinput::View::Space { left: true }, true).apply(&mut self.camera, rect);
         // ---- frame
         let model = self.mould_scene();
         let (off_cav, off_core) = self.mould_offsets();

@@ -271,7 +271,7 @@ struct Shot {
     fov: f32,
 }
 
-const FOV: f32 = 0.5235988; // 30°
+const FOV: f32 = std::f32::consts::FRAC_PI_6; // 30°
 const FLAT: f32 = 0.0261799; // 1.5°: as good as orthographic
 
 fn look_rot(eye: Vec3, tg: Vec3) -> Quat {
@@ -303,8 +303,6 @@ pub struct FilAnim {
     pub new: Look,
     pub old_name: String,
     pub new_name: String,
-    old_id: String,
-    new_id: String,
     pub stage: Stage,
     /// the user's view: target, orientation, half height, perspective
     pub home: Option<(Vec3, Quat, f32, bool)>,
@@ -342,8 +340,6 @@ impl FilAnim {
             new: Look::of(new),
             old_name: short(old),
             new_name: short(new),
-            old_id,
-            new_id,
             stage,
             home: None,
             start: None,
@@ -537,7 +533,7 @@ impl FilAnim {
         let side = Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2);
         let spool = |p: Vec3, a: f32| Mat4::from_translation(p) * side * Mat4::from_rotation_z(a);
         let mut items = vec![];
-        let mut push_spool = |m: Mat4, look: Look, items: &mut Vec<Item>| {
+        let push_spool = |m: Mat4, look: Look, items: &mut Vec<Item>| {
             items.push(Item { part: Part::Shell, model: m, tint: None });
             items.push(Item { part: Part::Fil, model: m, tint: Some(look) });
         };
@@ -679,7 +675,7 @@ fn tube(p: &[Vec3], look: Look) -> Vec<f32> {
 fn spool_mesh(file: &str) -> Vec<f32> {
     let Some(mm) = print_models::assets_root().and_then(|r| print_models::load(&r.join("Filaments/Models").join(file)).ok()) else { return fallback_spool(file) };
     let mut out = mm.opaque.clone();
-    for v in out.chunks_exact_mut(print_models::STRIDE) {
+    for v in out.as_chunks_mut::<{ print_models::STRIDE }>().0 {
         let (y, z) = (v[1], v[2]);
         v[1] = z;
         v[2] = -y;

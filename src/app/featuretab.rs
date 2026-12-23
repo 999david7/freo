@@ -26,6 +26,9 @@ pub(crate) fn dim_field(ui: &mut egui::Ui, d: &mut Dim, vars: &Vars, width: f32)
         te = te.text_color(Color32::from_rgb(200, 30, 30));
     }
     let response = ui.add(te).on_hover_text("Wert, Rechnung (z. B. 10-7) oder Beziehung (z. B. W/2 + 5). Mit Enter bestätigen.");
+    if ui.is_enabled() && featkeys::take_value_focus(ui.ctx()) {
+        featkeys::focus_value(ui.ctx(), &response, d.0.chars().count());
+    }
     let calculated = response.lost_focus() && d.calculate();
     response.changed() || calculated
 }
@@ -49,6 +52,9 @@ fn dim_combo(ui: &mut egui::Ui, d: &mut Dim, vars: &Vars, width: f32, key: &str)
             te = te.text_color(Color32::from_rgb(200, 30, 30));
         }
         let r = ui.add(te).on_hover_text("Wert, Rechnung (z. B. 10-7) oder Beziehung (z. B. W/2 + 5). Mit Enter bestätigen.");
+        if ui.is_enabled() && featkeys::take_value_focus(ui.ctx()) {
+            featkeys::focus_value(ui.ctx(), &r, d.0.chars().count());
+        }
         if r.changed() {
             d.0 = text.clone();
             changed = true;
@@ -108,7 +114,7 @@ pub(crate) fn collector(ui: &mut egui::Ui, text: &str, active: bool, width: f32)
 /// Collector that also marks a missing required reference with Creo's red dot.
 pub(crate) fn collector_req(ui: &mut egui::Ui, text: &str, active: bool, missing: bool, width: f32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click());
-    let (bg, border) = if active { (Color32::from_rgb(230, 248, 212), Color32::from_rgb(150, 205, 120)) } else { (Color32::WHITE, BORDER) };
+    let (bg, border) = if active { (super::themes::tint(Color32::from_rgb(230, 248, 212)), super::themes::tint(Color32::from_rgb(150, 205, 120))) } else { (Color32::WHITE, BORDER) };
     ui.painter().rect_filled(rect, 2.0, bg);
     ui.painter().rect_stroke(rect, 2.0, Stroke::new(1.0_f32, if resp.hovered() { SEL_BORDER } else { border }), StrokeKind::Inside);
     let mut x = rect.left() + 6.0;
@@ -185,10 +191,7 @@ pub(crate) fn labeled<R>(ui: &mut egui::Ui, label: &str, f: impl FnOnce(&mut egu
 pub(crate) fn option_menu<T: Copy + PartialEq>(ui: &mut egui::Ui, key: &str, value: &mut T, opts: &[(T, Icon, &str)]) -> bool {
     let cur = opts.iter().find(|o| o.0 == *value).copied().unwrap_or(opts[0]);
     let (rect, resp) = ui.allocate_exact_size(vec2(40.0, 26.0), Sense::click());
-    if resp.hovered() {
-        ui.painter().rect_filled(rect, 3.0, HOVER_BG);
-        ui.painter().rect_stroke(rect, 3.0, Stroke::new(1.0_f32, HOVER_BORDER), StrokeKind::Inside);
-    }
+    super::ribbon::button_bg(ui, rect, &resp, true, false);
     icons::paint(ui.painter(), Rect::from_center_size(rect.left_center() + vec2(13.0, 0.0), vec2(20.0, 20.0)), cur.1, true);
     ui.painter().text(rect.right_center() - vec2(8.0, 0.0), Align2::CENTER_CENTER, "▾", FontId::proportional(11.0), TEXT);
     let resp = resp.on_hover_text(cur.2);
@@ -210,7 +213,11 @@ pub(crate) fn option_menu<T: Copy + PartialEq>(ui: &mut egui::Ui, key: &str, val
 }
 
 fn toggle_small(ui: &mut egui::Ui, icon: Icon, label: &str, value: &mut bool) -> bool {
-    if small(ui, icon, label, true, *value).clicked() {
+    let mut r = small(ui, icon, label, true, *value);
+    if let Some(a) = featkeys::act_of_icon(icon) {
+        r = r.on_hover_text(navinput::tip(ui.ctx(), label, a));
+    }
+    if r.clicked() {
         *value = !*value;
         true
     } else {
@@ -243,7 +250,7 @@ fn edge_name(r: &crate::model::regen::RegenResult, data: &ModelData, e: &EdgeRef
 fn edge_references(ui: &mut egui::Ui, edges: &mut Vec<EdgeRef>, names: &[String], active: bool, key: &str) -> bool {
     let mut remove = None;
     let mut clicked = false;
-    egui::Frame::NONE.fill(if active { Color32::from_rgb(235, 252, 219) } else { Color32::WHITE }).stroke(Stroke::new(1.0_f32, BORDER)).inner_margin(6.0).show(ui, |ui| {
+    egui::Frame::NONE.fill(if active { super::themes::tint(Color32::from_rgb(235, 252, 219)) } else { Color32::WHITE }).stroke(Stroke::new(1.0_f32, BORDER)).inner_margin(6.0).show(ui, |ui| {
         ui.set_min_size(vec2(290.0, 80.0));
         if edges.is_empty() {
             clicked |= ui.add(egui::Label::new("Keine Elemente").sense(Sense::click())).clicked();
@@ -271,7 +278,7 @@ fn edge_references(ui: &mut egui::Ui, edges: &mut Vec<EdgeRef>, names: &[String]
     if ui.ctx().data(|m| m.get_temp::<bool>(id)).unwrap_or(false) {
         let mut open = true;
         let mut ok = false;
-        egui::Window::new("Ketten").id(id.with("win")).open(&mut open).collapsible(false).resizable(false).default_width(340.0).show(ui.ctx(), |ui| {
+        open &= dlgkit::Dlg::new(id.with("win"), "Ketten").width(340.0).show(&ui.ctx().clone(), |ui| {
             ui.label(RichText::new("Referenzen").strong());
             egui::Frame::NONE.stroke(Stroke::new(1.0_f32, BORDER)).inner_margin(6.0).show(ui, |ui| {
                 ui.set_width(320.0);
@@ -294,8 +301,7 @@ fn edge_references(ui: &mut egui::Ui, edges: &mut Vec<EdgeRef>, names: &[String]
                     remove = Some(usize::MAX);
                 }
             });
-            ui.separator();
-            ok = ui.button("OK").clicked();
+            ok = dlgkit::footer(ui, &[], &[("OK", true)]).is_some();
         });
         if !open || ok {
             ui.ctx().data_mut(|m| m.insert_temp(id, false));
@@ -314,7 +320,7 @@ fn edge_references(ui: &mut egui::Ui, edges: &mut Vec<EdgeRef>, names: &[String]
 /// Creo's "Bemaßungsschema" list of a chamfer.
 fn chamfer_scheme_combo(ui: &mut egui::Ui, id: &str, set: &mut ChamferSet, width: f32) -> bool {
     let mut changed = false;
-    egui::ComboBox::from_id_salt(id).width(width).selected_text(set.kind.label()).show_ui(ui, |ui| {
+    dlgkit::list(id).width(width).selected_text(set.kind.label()).show_ui(ui, |ui| {
         for k in ChamferKind::ALL {
             changed |= ui.selectable_value(&mut set.kind, k, k.label()).changed();
         }
@@ -328,7 +334,7 @@ fn round_section_combo(ui: &mut egui::Ui, id: &str, set: &mut RoundSet, width: f
     use crate::kernel::corner::CornerShape;
     let text = if set.section == RoundSection::Circular && set.shape != CornerShape::Circular { set.shape.label() } else { set.section.label() };
     let before = (set.section, set.shape);
-    egui::ComboBox::from_id_salt(id).width(width).selected_text(text).show_ui(ui, |ui| {
+    dlgkit::list(id).width(width).selected_text(text).show_ui(ui, |ui| {
         for sec in RoundSection::ALL {
             if ui.selectable_label(set.section == sec && (sec != RoundSection::Circular || set.shape == CornerShape::Circular), sec.label()).clicked() {
                 set.section = sec;
@@ -351,7 +357,7 @@ impl App {
         self.preview.as_ref().map(|p| p.vars.clone()).unwrap_or_else(|| self.result.vars.clone())
     }
 
-    fn uses_dialog(k: &FeatureKind) -> bool {
+    pub(super) fn uses_dialog(k: &FeatureKind) -> bool {
         matches!(
             k,
             FeatureKind::DatumPlane(_) | FeatureKind::DatumAxis(_) | FeatureKind::DatumPoint(_) | FeatureKind::Sketch(_) | FeatureKind::DatumCsys(_) | FeatureKind::Curve(_)
@@ -435,13 +441,13 @@ impl App {
                     let pick_list = |ui: &mut egui::Ui, id: &str, title: &str, cands: &[(u64, String)], sel: &mut Vec<u64>| -> bool {
                         let mut ch = false;
                         let text = if sel.is_empty() { format!("{} wählen", title) } else { format!("{} gewählt", sel.len()) };
-                        egui::ComboBox::from_id_salt(id).width(170.0).selected_text(text).show_ui(ui, |ui| {
+                        dlgkit::list(id).width(170.0).selected_text(text).show_ui(ui, |ui| {
                             if cands.is_empty() {
                                 ui.label(RichText::new("Keine vorhanden").color(DIM_TEXT));
                             }
                             for (cid, name) in cands {
                                 let mut on = sel.contains(cid);
-                                if ui.checkbox(&mut on, name).changed() {
+                                if dlgkit::check(ui, &mut on, name).changed() {
                                     if on {
                                         sel.push(*cid);
                                     } else {
@@ -538,7 +544,7 @@ impl App {
                                         changed = true;
                                     }
                                     if matches!(op, SurfOp::Thicken | SurfOp::Solidify) {
-                                        changed |= ui.checkbox(&mut d.remove, "Material entfernen").changed();
+                                        changed |= dlgkit::check(ui, &mut d.remove, "Material entfernen").changed();
                                     }
                                 });
                             });
@@ -586,7 +592,7 @@ impl App {
                     let body_box = |ui: &mut egui::Ui, id: &str, v: &mut u64| -> bool {
                         let mut ch = false;
                         let cur = bodies.iter().find(|b| b.0 == *v).map(|b| b.1.clone()).unwrap_or_else(|| "?".into());
-                        egui::ComboBox::from_id_salt(id).width(150.0).selected_text(cur).show_ui(ui, |ui| {
+                        dlgkit::list(id).width(150.0).selected_text(cur).show_ui(ui, |ui| {
                             for (bid, n) in &bodies {
                                 ch |= ui.selectable_value(v, *bid, n).changed();
                             }
@@ -650,8 +656,18 @@ impl App {
                     ui.painter().line_segment([pos2(sep.center().x, sep.top() + 6.0), pos2(sep.center().x, sep.bottom() - 4.0)], Stroke::new(1.0_f32, SEP));
                     let has = !d.sketch.is_empty();
                     group(ui, "Typ", |ui| {
-                        large(ui, Icon::Body, "Volumen", has, true).on_hover_text("Ein Volumen-Profil erzeugen");
-                        large(ui, Icon::FillSurf, "Fläche", false, false).on_hover_text("Flächen-Profile werden in SolidWork nicht unterstützt");
+                        if large(ui, Icon::Body, "Volumen", has, !d.surface).on_hover_text("Ein Volumen-Profil erzeugen").clicked() && d.surface {
+                            d.surface = false;
+                            changed = true;
+                        }
+                        if large(ui, Icon::FillSurf, "Fläche", has, d.surface)
+                            .on_hover_text("Eine Sammelfläche erzeugen statt Material hinzuzufügen – auch aus offenen Skizzen")
+                            .clicked()
+                            && !d.surface
+                        {
+                            d.surface = true;
+                            changed = true;
+                        }
                     });
                     group(ui, "Tiefe", |ui| {
                         stack(ui, |ui| {
@@ -667,26 +683,37 @@ impl App {
                                         (DepthType::ToNext, Icon::DepthNext, "Bis zur nächsten"),
                                         (DepthType::ThroughAll, Icon::DepthThrough, "Durch alle"),
                                         (DepthType::ToSelected, Icon::DepthSelected, "Bis zur ausgewählten"),
+                                        (DepthType::ThroughUntil, Icon::DepthSelected, "Durch bis"),
                                     ],
                                 );
                                 match d.depth_type {
                                     DepthType::Blind | DepthType::Symmetric => {
                                         changed |= dim_field(ui, &mut d.depth, &vars, 90.0);
                                     }
-                                    DepthType::ToSelected => {
-                                        if collector(ui, &pn(self, &d.to_ref), pick == Some(PickTarget::DepthRef), 90.0).clicked() {
+                                    DepthType::ToSelected
+                                        if collector(ui, &self.end_ref_name(&d.to_ref, d.to_point), pick == Some(PickTarget::DepthRef), 90.0).clicked() => {
                                             act = Act::Pick(PickTarget::DepthRef);
                                         }
-                                    }
+                                    DepthType::ThroughUntil
+                                        if collector(ui, if d.until_face.is_some() { "1 Fläche" } else { "Fläche wählen" }, pick == Some(PickTarget::UntilFace), 90.0).clicked() => {
+                                            act = Act::Pick(PickTarget::UntilFace);
+                                        }
                                     _ => {}
                                 }
-                                if icon_button(ui, Icon::Flip, "Profil in die andere Richtung der Skizze erzeugen", true, d.flip, 18.0).clicked() {
+                                if icon_button(ui, Icon::Flip, &navinput::tip(ui.ctx(), "Profil in die andere Richtung der Skizze erzeugen", keymap::Act::InFlip), true, d.flip, 18.0).clicked() {
                                     d.flip = !d.flip;
                                     changed = true;
                                 }
                             });
                             ui.add_space(6.0);
-                            small(ui, Icon::Shell, "Geschlossene Enden", false, false).on_hover_text("Nur für Flächen-Profile");
+                            if small(ui, Icon::Shell, "Geschlossene Enden", d.surface, d.capped)
+                                .on_hover_text(if d.surface { "Die Fläche an beiden Enden schließen (geschlossene Sammelfläche)" } else { "Nur für Flächen-Profile" })
+                                .clicked()
+                                && d.surface
+                            {
+                                d.capped = !d.capped;
+                                changed = true;
+                            }
                         });
                     });
                     group(ui, "Einstellungen", |ui| {
@@ -706,23 +733,94 @@ impl App {
                     group(ui, "Winkel", |ui| {
                         stack(ui, |ui| {
                             ui.horizontal(|ui| {
-                                let mut sym = d.symmetric;
-                                if option_menu(ui, "revang", &mut sym, &[(false, Icon::DepthBlind, "Variabel"), (true, Icon::DepthSymmetric, "Symmetrisch")]) {
-                                    d.symmetric = sym;
+                                // Variabel / Symmetrisch / Bis ausgewählt (an end plane through the
+                                // axis or a datum point)
+                                let sel_id = egui::Id::new(("rev_to_sel", ed.feature.id));
+                                let sel_flag = ui.ctx().data(|m| m.get_temp::<bool>(sel_id)).unwrap_or(false);
+                                let has_sel = d.to_ref.is_some() || d.to_point.is_some();
+                                let mut mode: u8 = if has_sel || sel_flag { 2 } else if d.symmetric { 1 } else { 0 };
+                                if option_menu(ui, "revang", &mut mode, &[(0u8, Icon::DepthBlind, "Variabel"), (1u8, Icon::DepthSymmetric, "Symmetrisch"), (2u8, Icon::DepthSelected, "Bis ausgewählt")]) {
+                                    d.symmetric = mode == 1;
+                                    if mode != 2 {
+                                        d.to_ref = None;
+                                        d.to_point = None;
+                                    } else {
+                                        act = Act::Pick(PickTarget::DepthRef);
+                                    }
+                                    ui.ctx().data_mut(|m| m.insert_temp(sel_id, mode == 2));
                                     changed = true;
                                 }
-                                changed |= dim_field(ui, &mut d.angle, &vars, 62.0);
-                                if icon_button(ui, Icon::Flip, "Winkelrichtung ändern", true, d.flip, 18.0).clicked() {
+                                if mode == 2 {
+                                    if collector(ui, &self.end_ref_name(&d.to_ref, d.to_point), pick == Some(PickTarget::DepthRef), 90.0)
+                                        .on_hover_text("Eine Ebene oder ebene Fläche durch die Drehachse oder einen Bezugspunkt wählen")
+                                        .clicked()
+                                    {
+                                        act = Act::Pick(PickTarget::DepthRef);
+                                    }
+                                } else {
+                                    changed |= dim_field(ui, &mut d.angle, &vars, 62.0);
+                                }
+                                if let (Some(a2), false) = (&mut d.angle2, d.symmetric) {
+                                    ui.label("Seite 2");
+                                    changed |= dim_field(ui, a2, &vars, 50.0);
+                                }
+                                if icon_button(ui, Icon::Flip, &navinput::tip(ui.ctx(), "Winkelrichtung ändern", keymap::Act::InFlip), true, d.flip, 18.0).clicked() {
                                     d.flip = !d.flip;
                                     changed = true;
                                 }
                             });
-                            ui.label(RichText::new("Achse: interne Mittellinie").size(11.0).color(LABEL));
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Achse:").size(11.0).color(LABEL));
+                                let name = if d.axis_edge.is_some() { "Kante".into() } else { d.axis.as_ref().map(|a| self.axis_name(a)).unwrap_or_else(|| "Interne Mittellinie".into()) };
+                                if collector(ui, &name, pick == Some(PickTarget::RevolveAxis), 110.0)
+                                    .on_hover_text("Eine Achse oder eine gerade/kreisförmige Kante im Modell wählen; ohne Wahl gilt die Mittellinie der Skizze")
+                                    .clicked()
+                                {
+                                    act = Act::Pick(PickTarget::RevolveAxis);
+                                }
+                                dlgkit::list("revaxis").width(18.0).selected_text("").show_ui(ui, |ui| {
+                                    if ui.selectable_label(d.axis.is_none() && d.axis_edge.is_none(), "Interne Mittellinie").clicked() {
+                                        d.axis = None;
+                                        d.axis_edge = None;
+                                        changed = true;
+                                    }
+                                    let mut opts = vec![AxisRef::WorldX, AxisRef::WorldY, AxisRef::WorldZ];
+                                    opts.extend(self.result.axes.iter().filter(|a| a.feature != f.id).map(|a| AxisRef::Axis(a.id)));
+                                    for a in opts {
+                                        if ui.selectable_label(d.axis == Some(a) && d.axis_edge.is_none(), self.axis_name(&a)).clicked() {
+                                            d.axis = Some(a);
+                                            d.axis_edge = None;
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                            });
                         });
                     });
                     group(ui, "Einstellungen", |ui| {
                         stack(ui, |ui| {
                             changed |= toggle_small(ui, Icon::RemoveMaterial, "Material entfernen", &mut d.remove);
+                            if !d.surface {
+                                changed |= toggle_small(ui, Icon::Thicken, "Dünn", &mut d.thin);
+                                if d.thin {
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(22.0);
+                                        changed |= dim_field(ui, &mut d.thickness, &vars, 56.0);
+                                        dlgkit::list("revthinside").width(70.0).selected_text(d.thin_side.label()).show_ui(ui, |ui| {
+                                            for s in ThinSide::ALL {
+                                                if ui.selectable_label(d.thin_side == s, s.label()).clicked() {
+                                                    d.thin_side = s;
+                                                    changed = true;
+                                                }
+                                            }
+                                        });
+                                    });
+                                }
+                            }
+                            changed |= toggle_small(ui, Icon::FillSurf, "Als Fläche", &mut d.surface);
+                            if d.surface {
+                                changed |= toggle_small(ui, Icon::Shell, "Geschlossene Enden", &mut d.capped);
+                            }
                         });
                     });
                     group(ui, "Skizze", |ui| {
@@ -769,6 +867,10 @@ impl App {
                     group(ui, "Einstellungen", |ui| {
                         stack(ui, |ui| {
                             changed |= toggle_small(ui, Icon::RemoveMaterial, "Material entfernen", &mut d.remove);
+                            changed |= toggle_small(ui, Icon::FillSurf, "Als Fläche", &mut d.surface);
+                            if d.surface {
+                                changed |= toggle_small(ui, Icon::Shell, "Geschlossene Enden", &mut d.capped);
+                            }
                         });
                     });
                 }
@@ -801,6 +903,10 @@ impl App {
                         stack(ui, |ui| {
                             changed |= toggle_small(ui, Icon::RemoveMaterial, "Material entfernen", &mut d.remove);
                             changed |= toggle_small(ui, Icon::Flip, "Richtung umkehren", &mut d.flip);
+                            changed |= toggle_small(ui, Icon::FillSurf, "Als Fläche", &mut d.surface);
+                            if d.surface {
+                                changed |= toggle_small(ui, Icon::Shell, "Geschlossene Enden", &mut d.capped);
+                            }
                         });
                     });
                 }
@@ -880,7 +986,7 @@ impl App {
                         group(ui, "Gewinde", |ui| {
                             stack(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    egui::ComboBox::from_id_salt("thstd")
+                                    dlgkit::list("thstd")
                                         .width(56.0)
                                         .selected_text(match d.standard {
                                             ThreadStd::Iso => "ISO",
@@ -894,7 +1000,7 @@ impl App {
                                                 }
                                             }
                                         });
-                                    egui::ComboBox::from_id_salt("thsize").width(70.0).selected_text(d.size.clone()).show_ui(ui, |ui| {
+                                    dlgkit::list("thsize").width(70.0).selected_text(d.size.clone()).show_ui(ui, |ui| {
                                         for t in crate::model::threads::table(d.standard) {
                                             if ui.selectable_label(d.size == t.name, t.name).clicked() {
                                                 d.size = t.name.to_string();
@@ -922,7 +1028,7 @@ impl App {
                                         }
                                     });
                                 } else {
-                                    egui::ComboBox::from_id_salt("thfit").width(80.0).selected_text(format!("Passung {}", d.fit.label())).show_ui(ui, |ui| {
+                                    dlgkit::list("thfit").width(80.0).selected_text(format!("Passung {}", d.fit.label())).show_ui(ui, |ui| {
                                         for f2 in [HoleFit::Close, HoleFit::Medium, HoleFit::Free] {
                                             changed |= ui.selectable_value(&mut d.fit, f2, f2.label()).changed();
                                         }
@@ -975,11 +1081,10 @@ impl App {
                                     DepthType::Blind | DepthType::Symmetric => {
                                         changed |= dim_combo(ui, &mut d.depth, &vars, 120.0, "hole_depth");
                                     }
-                                    DepthType::ToSelected => {
-                                        if collector(ui, &if d.depth_ref.is_some() { pn(self, &d.depth_ref) } else { "Fläche wählen".into() }, pick == Some(PickTarget::DepthRef), 120.0).clicked() {
+                                    DepthType::ToSelected
+                                        if collector(ui, &if d.depth_ref.is_some() { pn(self, &d.depth_ref) } else { "Fläche wählen".into() }, pick == Some(PickTarget::DepthRef), 120.0).clicked() => {
                                             act = Act::Pick(PickTarget::DepthRef);
                                         }
-                                    }
                                     _ => {}
                                 }
                             });
@@ -1007,6 +1112,17 @@ impl App {
                             self.dash_panel = Some("Übergänge");
                             act = Act::PickOff;
                         }
+                    });
+                    group(ui, "Qualität", |ui| {
+                        stack(ui, |ui| {
+                            let r = small(ui, Icon::MoRound, "Feine Rundungen", true, d.fine).on_hover_text(
+                                "Feinere Rundungsflächen (48 statt 15 Facetten); wo sich zwei gerundete Kanten eines Satzes in einer Ecke treffen, werden die Rundungen auf Gehrung geschnitten statt eckig zu enden",
+                            );
+                            if r.clicked() {
+                                d.fine = !d.fine;
+                                changed = true;
+                            }
+                        });
                     });
                     let set = &mut d.sets[active];
                     group(ui, "Bemaßungsschema", |ui| {
@@ -1175,7 +1291,7 @@ impl App {
                     });
                     let dir_combo = |ui: &mut egui::Ui, id: &str, dir: &mut FlexDir| -> bool {
                         let mut ch = false;
-                        egui::ComboBox::from_id_salt(id).width(130.0).selected_text(dir.name()).show_ui(ui, |ui| {
+                        dlgkit::list(id).width(130.0).selected_text(dir.name()).show_ui(ui, |ui| {
                             for k in FlexDir::ALL {
                                 if ui.selectable_label(*dir == k, k.name()).clicked() && *dir != k {
                                     *dir = k;
@@ -1197,7 +1313,7 @@ impl App {
                                 stack(ui, |ui| {
                                     labeled(ui, "Achse", |ui| {
                                         let cur = d.rot_axis.map(|a| a.name()).unwrap_or("Keine Drehung");
-                                        egui::ComboBox::from_id_salt("flex_rot").width(130.0).selected_text(cur).show_ui(ui, |ui| {
+                                        dlgkit::list("flex_rot").width(130.0).selected_text(cur).show_ui(ui, |ui| {
                                             if ui.selectable_label(d.rot_axis.is_none(), "Keine Drehung").clicked() && d.rot_axis.is_some() {
                                                 d.rot_axis = None;
                                                 changed = true;
@@ -1258,6 +1374,7 @@ impl App {
                             labeled(ui, "Dicke", |ui| {
                                 changed |= dim_field(ui, &mut d.thickness, &vars, 64.0);
                             });
+                            changed |= dlgkit::check(ui, &mut d.outward, "Nach außen").on_hover_text("Die Wände wachsen nach außen; die ursprünglichen Flächen werden zu den Innenflächen.").changed();
                         });
                     });
                     group(ui, "Entfernte Flächen", |ui| {
@@ -1271,6 +1388,53 @@ impl App {
                         {
                             act = Act::Pick(PickTarget::Faces);
                         }
+                    });
+                    group(ui, "Nicht-Standard-Dicke", |ui| {
+                        stack(ui, |ui| {
+                            if collector(
+                                ui,
+                                &if d.other.is_empty() { "Flächen wählen (optional)".to_string() } else { format!("{} Fläche(n)", d.other.len()) },
+                                pick == Some(PickTarget::ShellOther),
+                                170.0,
+                            )
+                            .clicked()
+                            {
+                                act = Act::Pick(PickTarget::ShellOther);
+                            }
+                            let mut remove = None;
+                            for (i, o) in d.other.iter_mut().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.label(format!("Fläche {}", i + 1));
+                                    changed |= dim_field(ui, &mut o.thickness, &vars, 56.0);
+                                    if ui.small_button("✕").clicked() {
+                                        remove = Some(i);
+                                    }
+                                });
+                            }
+                            if let Some(i) = remove {
+                                d.other.remove(i);
+                                changed = true;
+                            }
+                        });
+                    });
+                    group(ui, "Ausgeschlossen", |ui| {
+                        stack(ui, |ui| {
+                            if collector(
+                                ui,
+                                &if d.excluded.is_empty() { "Flächen wählen (optional)".to_string() } else { format!("{} Fläche(n)", d.excluded.len()) },
+                                pick == Some(PickTarget::ShellExclude),
+                                170.0,
+                            )
+                            .on_hover_text("Die KEs dieser Flächen (Zapfen, Rippe …) bleiben massiv; die Höhlung reicht nicht in sie hinein")
+                            .clicked()
+                            {
+                                act = Act::Pick(PickTarget::ShellExclude);
+                            }
+                            if !d.excluded.is_empty() && ui.small_button("Alle entfernen").clicked() {
+                                d.excluded.clear();
+                                changed = true;
+                            }
+                        });
                     });
                 }
                 FeatureKind::Draft(d) => {
@@ -1299,15 +1463,14 @@ impl App {
                         stack(ui, |ui| {
                             ui.horizontal(|ui| {
                                 changed |= dim_field(ui, &mut d.angle, &vars, 56.0);
-                                if icon_button(ui, Icon::Flip, "Formschrägenrichtung umkehren", true, d.flip, 18.0).clicked() {
+                                if icon_button(ui, Icon::Flip, &navinput::tip(ui.ctx(), "Formschrägenrichtung umkehren", keymap::Act::InFlip), true, d.flip, 18.0).clicked() {
                                     d.flip = !d.flip;
                                     changed = true;
                                 }
                             });
                             ui.horizontal(|ui| {
                                 let mut var = d.angle2.is_some();
-                                if ui
-                                    .checkbox(&mut var, "Variabel bis")
+                                if dlgkit::check(ui, &mut var, "Variabel bis")
                                     .on_hover_text("Variable Zugschräge: der Winkel läuft über die Flächen (entlang der Scharnier-X-Richtung) bis zu diesem Wert")
                                     .changed()
                                 {
@@ -1345,7 +1508,93 @@ impl App {
                         d.kind = PatternKind::Table;
                         changed = true;
                     }
+                    if large(ui, Icon::Pattern, "Bemaßung", true, d.kind == PatternKind::Dimension).on_hover_text("Jede Instanz wird mit hochgezählten Maßen des Ausgangs-KEs neu erzeugt (Bemaßungsmuster)").clicked() {
+                        d.kind = PatternKind::Dimension;
+                        changed = true;
+                    }
+                    if large(ui, Icon::Pattern, "Punkt", true, d.kind == PatternKind::Point).on_hover_text("Eine Instanz an jedem skizzierten Punkt und jedem gewählten Bezugspunkt (Punktmuster)").clicked() {
+                        d.kind = PatternKind::Point;
+                        changed = true;
+                    }
+                    if large(ui, Icon::Pattern, "Referenz", true, d.kind == PatternKind::Reference).on_hover_text("Den Instanzen eines vorhandenen Musters folgen, z. B. eine Fase an jeder gemusterten Bohrung (Referenzmuster)").clicked() {
+                        d.kind = PatternKind::Reference;
+                        changed = true;
+                    }
                     match d.kind {
+                        PatternKind::Point => {
+                            group(ui, "Punkte", |ui| {
+                                stack(ui, |ui| {
+                                    labeled(ui, "Ebene", |ui| {
+                                        if collector(ui, &pn(self, &d.sketch_plane), pick == Some(PickTarget::SketchPlane), 110.0).clicked() {
+                                            act = Act::Pick(PickTarget::SketchPlane);
+                                        }
+                                    });
+                                    if ui.button(if d.sketch.is_empty() { "✎ Punkte skizzieren..." } else { "✎ Punkte editieren..." }).clicked() {
+                                        act = if d.sketch_plane.is_some() { Act::Sketch(Slot::Pattern) } else { Act::Pick(PickTarget::SketchPlane) };
+                                    }
+                                    labeled(ui, "Bezugspunkte", |ui| {
+                                        let label = if d.point_ids.is_empty() { "wählen (optional)".to_string() } else { format!("{} Punkt(e)", d.point_ids.len()) };
+                                        if collector(ui, &label, pick == Some(PickTarget::PatternPoints), 110.0).clicked() {
+                                            act = Act::Pick(PickTarget::PatternPoints);
+                                        }
+                                    });
+                                });
+                            });
+                        }
+                        PatternKind::Reference => {
+                            let me = self.editor.as_ref().map(|e| e.feature.id);
+                            let earlier: Vec<(u64, String)> = self
+                                .data
+                                .features
+                                .iter()
+                                .take_while(|f| Some(f.id) != me)
+                                .filter(|f| matches!(&f.kind, FeatureKind::Pattern(p) if p.kind != PatternKind::Dimension))
+                                .map(|f| (f.id, f.name.clone()))
+                                .collect();
+                            group(ui, "Folgt", |ui| {
+                                let cur = d.ref_pattern.and_then(|r| earlier.iter().find(|e| e.0 == r)).map(|e| e.1.clone()).unwrap_or_else(|| "Automatisch".into());
+                                dlgkit::list("refpat").width(140.0).selected_text(cur).show_ui(ui, |ui| {
+                                    changed |= ui.selectable_value(&mut d.ref_pattern, None, "Automatisch (Muster des Elternelements)").changed();
+                                    for (id, name) in &earlier {
+                                        changed |= ui.selectable_value(&mut d.ref_pattern, Some(*id), name).changed();
+                                    }
+                                });
+                            });
+                        }
+                        PatternKind::Dimension => {
+                            // the leader's numeric fields as choices
+                            let fields: Vec<String> = d.features.first().and_then(|id| self.data.feature(*id)).map(|f| numeric_fields(&f.kind, &vars)).unwrap_or_default();
+                            group(ui, "Maße", |ui| {
+                                ui.vertical(|ui| {
+                                    labeled(ui, "Elemente", |ui| {
+                                        changed |= dim_field(ui, &mut d.count1, &vars, 40.0);
+                                    });
+                                    let mut del = None;
+                                    for (i, x) in d.dim_incs.iter_mut().enumerate() {
+                                        ui.horizontal(|ui| {
+                                            dlgkit::list(("pdim", i)).width(130.0).selected_text(x.path.clone()).show_ui(ui, |ui| {
+                                                for p in &fields {
+                                                    changed |= ui.selectable_value(&mut x.path, p.clone(), p).changed();
+                                                }
+                                            });
+                                            ui.label("+");
+                                            changed |= dim_field(ui, &mut x.inc, &vars, 48.0);
+                                            if ui.small_button("✕").clicked() {
+                                                del = Some(i);
+                                            }
+                                        });
+                                    }
+                                    if let Some(i) = del {
+                                        d.dim_incs.remove(i);
+                                        changed = true;
+                                    }
+                                    if ui.small_button("+ Maß").clicked() {
+                                        d.dim_incs.push(DimIncrement { path: fields.first().cloned().unwrap_or_default(), inc: Dim::v(10.0) });
+                                        changed = true;
+                                    }
+                                });
+                            });
+                        }
                         PatternKind::Table => {
                             group(ui, "Mustertabelle", |ui| {
                                 ui.vertical(|ui| {
@@ -1380,7 +1629,7 @@ impl App {
                             group(ui, "Erste Richtung", |ui| {
                                 stack(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        egui::ComboBox::from_id_salt("pd1").width(80.0).selected_text(self.axis_name(&d.dir1)).show_ui(ui, |ui| {
+                                        dlgkit::list("pd1").width(80.0).selected_text(self.axis_name(&d.dir1)).show_ui(ui, |ui| {
                                             for a in [AxisRef::WorldX, AxisRef::WorldY, AxisRef::WorldZ] {
                                                 changed |= ui.selectable_value(&mut d.dir1, a, self.axis_name(&a)).changed();
                                             }
@@ -1399,9 +1648,9 @@ impl App {
                             });
                             group(ui, "Zweite Richtung", |ui| {
                                 stack(ui, |ui| {
-                                    changed |= ui.checkbox(&mut d.use_dir2, "Verwenden").changed();
+                                    changed |= dlgkit::check(ui, &mut d.use_dir2, "Verwenden").changed();
                                     if d.use_dir2 {
-                                        egui::ComboBox::from_id_salt("pd2").width(80.0).selected_text(self.axis_name(&d.dir2)).show_ui(ui, |ui| {
+                                        dlgkit::list("pd2").width(80.0).selected_text(self.axis_name(&d.dir2)).show_ui(ui, |ui| {
                                             for a in [AxisRef::WorldX, AxisRef::WorldY, AxisRef::WorldZ] {
                                                 changed |= ui.selectable_value(&mut d.dir2, a, self.axis_name(&a)).changed();
                                             }
@@ -1453,8 +1702,8 @@ impl App {
                             if fill {
                                 group(ui, "Raster", |ui| {
                                     stack(ui, |ui| {
-                                        egui::ComboBox::from_id_salt("fillgrid").width(90.0).selected_text(d.fill_grid.label()).show_ui(ui, |ui| {
-                                            for g in [FillGrid::Square, FillGrid::Diamond, FillGrid::Triangle] {
+                                        dlgkit::list("fillgrid").width(90.0).selected_text(d.fill_grid.label()).show_ui(ui, |ui| {
+                                            for g in FillGrid::ALL {
                                                 changed |= ui.selectable_value(&mut d.fill_grid, g, g.label()).changed();
                                             }
                                         });
@@ -1489,7 +1738,7 @@ impl App {
                                         } else {
                                             changed |= dim_field(ui, &mut d.curve_count, &vars, 56.0);
                                         }
-                                        changed |= ui.checkbox(&mut d.curve_follow, "Kurvenrichtung folgen").changed();
+                                        changed |= dlgkit::check(ui, &mut d.curve_follow, "Kurvenrichtung folgen").changed();
                                     });
                                 });
                             }
@@ -1506,7 +1755,7 @@ impl App {
                                     d.side = (d.side + 1) % 3;
                                     changed = true;
                                 }
-                                if icon_button(ui, Icon::Flip, "Materialseite umkehren", true, d.flip, 18.0).clicked() {
+                                if icon_button(ui, Icon::Flip, &navinput::tip(ui.ctx(), "Materialseite umkehren", keymap::Act::InFlip), true, d.flip, 18.0).clicked() {
                                     d.flip = !d.flip;
                                     changed = true;
                                 }
@@ -1542,6 +1791,22 @@ impl App {
                             act = Act::Sketch(Slot::Section);
                         }
                     });
+                    group(ui, "Typ", |ui| {
+                        stack(ui, |ui| {
+                            if ui.selectable_label(!d.volume, "Spiralzug").on_hover_text("Der Querschnitt wird entlang der Spirale gezogen").clicked() {
+                                d.volume = false;
+                                changed = true;
+                            }
+                            if ui
+                                .selectable_label(d.volume, "Volumen-Spiralzug")
+                                .on_hover_text("Der Querschnitt wird um seine eigene Mittellinie zu einem Werkzeug gedreht (konvex, z. B. Scheibe oder Kugel), das entlang der Spirale geführt wird")
+                                .clicked()
+                            {
+                                d.volume = true;
+                                changed = true;
+                            }
+                        });
+                    });
                     group(ui, "Steigung", |ui| {
                         stack(ui, |ui| {
                             labeled(ui, "Steigung", |ui| {
@@ -1557,6 +1822,37 @@ impl App {
                                     changed = true;
                                 }
                             });
+                        });
+                    });
+                    group(ui, "Variable Steigung", |ui| {
+                        ui.vertical(|ui| {
+                            egui::ScrollArea::vertical().id_salt("pitchpts").max_height(70.0).show(ui, |ui| {
+                                let mut del = None;
+                                for (i, p) in d.pitch_points.iter_mut().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("bei").size(11.0).color(LABEL));
+                                        changed |= dim_field(ui, &mut p.at, &vars, 44.0);
+                                        ui.label(RichText::new("Steigung").size(11.0).color(LABEL));
+                                        changed |= dim_field(ui, &mut p.pitch, &vars, 40.0);
+                                        if ui.small_button("✕").on_hover_text("Steigungspunkt entfernen").clicked() {
+                                            del = Some(i);
+                                        }
+                                    });
+                                }
+                                if let Some(i) = del {
+                                    d.pitch_points.remove(i);
+                                    changed = true;
+                                }
+                            });
+                            if ui.small_button("+ Punkt").on_hover_text("Steigung an einer Stelle entlang der Achse (Abstand vom Profilanfang); dazwischen ändert sie sich linear").clicked() {
+                                let last = d.pitch_points.last().map(|p| (p.at.0.clone(), p.pitch.0.clone()));
+                                let (at, pitch) = match last {
+                                    Some((a, p)) => (Dim(format!("({a}) + 10")), Dim(p)),
+                                    None => (Dim::v(10.0), d.pitch.clone()),
+                                };
+                                d.pitch_points.push(PitchPoint { at, pitch });
+                                changed = true;
+                            }
                         });
                     });
                     group(ui, "Einstellungen", |ui| {
@@ -1636,7 +1932,7 @@ impl App {
                     });
                     if ui.ctx().data(|m| m.get_temp::<bool>(egui::Id::new("feature_help_more"))).unwrap_or(false) {
                         let mut open = true;
-                        egui::Window::new(ed.feature.kind.type_name()).id(egui::Id::new("feature_help_win")).open(&mut open).collapsible(false).resizable(false).default_width(360.0).show(ui.ctx(), |ui| {
+                        open &= dlgkit::Dlg::new("feature_help_win", ed.feature.kind.type_name()).width(380.0).show(&ui.ctx().clone(), |ui| {
                             ui.label(RichText::new(help).size(13.0));
                             if let Some(more) = feature_help_more(&ed.feature.kind) {
                                 ui.add_space(6.0);
@@ -1710,7 +2006,7 @@ impl App {
                     }
                 } else {
                     let mut prev = ed.preview;
-                    if large(ui, Icon::Preview, "Vorschau", true, prev).on_hover_text("Geometrievorschau").clicked() {
+                    if large(ui, Icon::Preview, "Vorschau", true, prev).on_hover_text(navinput::tip(ui.ctx(), "Geometrievorschau", keymap::Act::InPreview)).clicked() {
                         prev = !prev;
                         if let Some(e) = &mut self.editor {
                             e.preview = prev;
@@ -1723,6 +2019,8 @@ impl App {
                 }
             });
         });
+        // no value field here: the next dashboard must not take the keyboard
+        featkeys::take_value_focus(ui.ctx());
         if let (Some(cut), FeatureKind::Flex(d)) = (flex_grow, &mut f.kind) {
             if let Some(t) = self.context.as_ref().map(|c| c.topo.clone()) {
                 if let Ok(seeds) = crate::model::flex::find_faces(&t, &d.faces) {
@@ -1814,30 +2112,12 @@ impl App {
         let mut close = false;
         let missing = Self::panel_incomplete(&ed.feature.kind, panel);
         egui::Area::new(egui::Id::new("dash_panel")).fixed_pos(self.dash_panel_anchor).order(egui::Order::Foreground).show(ctx, |ui| {
-            egui::Frame::popup(ui.style()).fill(Color32::WHITE).inner_margin(0.0).show(ui, |ui| {
-                // Creo's panel title bar: centred title, pink while a required reference is missing
-                let (bar, _) = ui.allocate_exact_size(vec2(340.0, 30.0), Sense::hover());
-                ui.painter().rect_filled(
-                    bar,
-                    egui::CornerRadius { nw: 4, ne: 4, sw: 0, se: 0 },
-                    if missing { Color32::from_rgb(255, 224, 226) } else { Color32::from_rgb(236, 240, 244) },
-                );
-                ui.painter().text(bar.center(), Align2::CENTER_CENTER, panel, FontId::proportional(14.0), Color32::from_rgb(120, 126, 134));
-                let xr = Rect::from_center_size(pos2(bar.right() - 16.0, bar.center().y), vec2(22.0, 22.0));
-                let xresp = ui.interact(xr, ui.id().with("dash_close"), Sense::click()).on_hover_text("Schließen");
-                let xc = if xresp.hovered() { Color32::from_rgb(214, 48, 40) } else { Color32::from_rgb(110, 116, 124) };
-                for d in [vec2(4.5, 4.5), vec2(4.5, -4.5)] {
-                    ui.painter().line_segment([xr.center() - d, xr.center() + d], Stroke::new(1.8_f32, xc));
-                }
-                if xresp.clicked() {
-                    close = true;
-                }
-                egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 12 }).show(ui, |ui| {
-                    ui.set_width(316.0);
+            // the title bar is pink while a required reference is missing
+            close = dlgkit::panel(ui, panel, 340.0, missing, |ui| {
                     let pn = |s: &App, r: &Option<PlaneRef>| s.plane_name(r);
                     if panel == "Eigenschaften" {
                         labeled(ui, "Name", |ui| {
-                            ui.add(egui::TextEdit::singleline(&mut f.name).desired_width(200.0));
+                            ui.add(dlgkit::edit(&mut f.name).desired_width(200.0));
                         });
                         ui.label(RichText::new(format!("KE-Typ: {}   •   ID {}", ed.feature.kind.type_name(), ed.feature.id)).size(11.0).color(LABEL));
                     }
@@ -1858,7 +2138,7 @@ impl App {
                             });
                         }
                         ("Körperoptionen", FeatureKind::Extrude(_) | FeatureKind::Revolve(_) | FeatureKind::Hole(_)) => {
-                            ui.add_enabled(false, egui::Checkbox::new(&mut false, "Neuen Körper erzeugen"));
+                            ui.add_enabled_ui(false, |ui| dlgkit::check(ui, &mut false, "Neuen Körper erzeugen")).inner;
                             labeled(ui, "Körper", |ui| {
                                 ui.label("Körper 1 (Standardkörper)");
                             });
@@ -1868,13 +2148,14 @@ impl App {
                             egui::Grid::new("extopts").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
                                 ui.label("Seite 1");
                                 ui.horizontal(|ui| {
-                                    egui::ComboBox::from_id_salt("s1").width(100.0).selected_text(d.depth_type.label()).show_ui(ui, |ui| {
+                                    dlgkit::list("s1").width(100.0).selected_text(d.depth_type.label()).show_ui(ui, |ui| {
                                         for (t, n) in [
                                             (DepthType::Blind, "Variabel"),
                                             (DepthType::Symmetric, "Symmetrisch"),
                                             (DepthType::ToNext, "Bis zur nächsten"),
                                             (DepthType::ThroughAll, "Durch alle"),
                                             (DepthType::ToSelected, "Bis zur ausgewählten"),
+                                            (DepthType::ThroughUntil, "Durch bis"),
                                         ] {
                                             ui.selectable_value(&mut d.depth_type, t, n);
                                         }
@@ -1887,13 +2168,16 @@ impl App {
                                 ui.label("Seite 2");
                                 ui.horizontal(|ui| {
                                     ui.add_enabled_ui(d.depth_type != DepthType::Symmetric, |ui| {
-                                        egui::ComboBox::from_id_salt("s2").width(100.0).selected_text(d.side2.label()).show_ui(ui, |ui| {
-                                            for t in [Side2::None, Side2::Blind, Side2::ThroughAll] {
+                                        dlgkit::list("s2").width(130.0).selected_text(d.side2.label()).show_ui(ui, |ui| {
+                                            for t in Side2::ALL {
                                                 ui.selectable_value(&mut d.side2, t, t.label());
                                             }
                                         });
                                         if d.side2 == Side2::Blind {
                                             dim_field(ui, &mut d.depth2, &vars, 60.0);
+                                        }
+                                        if d.side2 == Side2::ToSelected && collector(ui, &self.end_ref_name(&d.to_ref2, d.to_point2), pick == Some(PickTarget::DepthRef2), 110.0).clicked() {
+                                            act = Act::Pick(PickTarget::DepthRef2);
                                         }
                                     });
                                 });
@@ -1904,12 +2188,86 @@ impl App {
                                     ui.label("°");
                                 });
                                 ui.end_row();
+                                ui.label("Verdrehung");
+                                ui.horizontal(|ui| {
+                                    dim_field(ui, &mut d.twist, &vars, 60.0);
+                                    ui.label("°").on_hover_text("Das Profil dreht sich über die gesamte Tiefe um seinen Skizzenursprung (z. B. Schrägverzahnung). 0 = gerade.");
+                                });
+                                ui.end_row();
                             });
                         }
                         ("Optionen", FeatureKind::Revolve(d)) => {
-                            ui.checkbox(&mut d.symmetric, "Symmetrisch zur Skizzierebene");
+                            labeled(ui, "Drehachse", |ui| {
+                                let name = if d.axis_edge.is_some() { "Kante".into() } else { d.axis.as_ref().map(|a| self.axis_name(a)).unwrap_or_else(|| "Interne Mittellinie".into()) };
+                                dlgkit::list("revaxis2").width(160.0).selected_text(name).show_ui(ui, |ui| {
+                                    if ui.selectable_label(d.axis.is_none() && d.axis_edge.is_none(), "Interne Mittellinie").clicked() {
+                                        d.axis = None;
+                                        d.axis_edge = None;
+                                    }
+                                    let mut opts = vec![AxisRef::WorldX, AxisRef::WorldY, AxisRef::WorldZ];
+                                    opts.extend(self.result.axes.iter().filter(|a| a.feature != f.id).map(|a| AxisRef::Axis(a.id)));
+                                    for a in opts {
+                                        if ui.selectable_label(d.axis == Some(a) && d.axis_edge.is_none(), self.axis_name(&a)).clicked() {
+                                            d.axis = Some(a);
+                                            d.axis_edge = None;
+                                        }
+                                    }
+                                });
+                                if ui.button("Im Modell…").on_hover_text("Eine Achse oder Kante im Modell wählen").clicked() {
+                                    act = Act::Pick(PickTarget::RevolveAxis);
+                                }
+                            });
+                            ui.add_enabled_ui(!d.surface, |ui| {
+                                dlgkit::check(ui, &mut d.thin, "Dünn (Kurven aufdicken)");
+                                if d.thin {
+                                    labeled(ui, "Dicke", |ui| {
+                                        dim_field(ui, &mut d.thickness, &vars, 60.0);
+                                    });
+                                    labeled(ui, "Wandseite", |ui| {
+                                        dlgkit::list("revthinside2").width(90.0).selected_text(d.thin_side.label()).show_ui(ui, |ui| {
+                                            for s in ThinSide::ALL {
+                                                ui.selectable_value(&mut d.thin_side, s, s.label());
+                                            }
+                                        });
+                                    });
+                                }
+                            });
+                            ui.separator();
+                            labeled(ui, "Seite 1 bis", |ui| {
+                                let txt = if d.to_ref.is_some() || d.to_point.is_some() { self.end_ref_name(&d.to_ref, d.to_point) } else { "Winkel".into() };
+                                if collector(ui, &txt, pick == Some(PickTarget::DepthRef), 120.0).on_hover_text("Bis ausgewählt: Ebene durch die Achse oder Bezugspunkt").clicked() {
+                                    act = Act::Pick(PickTarget::DepthRef);
+                                }
+                                if (d.to_ref.is_some() || d.to_point.is_some()) && ui.small_button("✕").on_hover_text("Wieder mit Winkel drehen").clicked() {
+                                    d.to_ref = None;
+                                    d.to_point = None;
+                                }
+                            });
+                            labeled(ui, "Seite 2 bis", |ui| {
+                                let txt = if d.to_ref2.is_some() || d.to_point2.is_some() { self.end_ref_name(&d.to_ref2, d.to_point2) } else { "Winkel / keine".into() };
+                                if collector(ui, &txt, pick == Some(PickTarget::DepthRef2), 120.0).on_hover_text("Bis ausgewählt für Seite 2").clicked() {
+                                    act = Act::Pick(PickTarget::DepthRef2);
+                                }
+                                if (d.to_ref2.is_some() || d.to_point2.is_some()) && ui.small_button("✕").clicked() {
+                                    d.to_ref2 = None;
+                                    d.to_point2 = None;
+                                }
+                            });
+                            ui.separator();
+                            dlgkit::check(ui, &mut d.symmetric, "Symmetrisch zur Skizzierebene");
                             labeled(ui, "Winkel", |ui| {
                                 dim_field(ui, &mut d.angle, &vars, 60.0);
+                            });
+                            ui.add_enabled_ui(!d.symmetric, |ui| {
+                                let mut two = d.angle2.is_some();
+                                if dlgkit::check(ui, &mut two, "Seite 2").changed() {
+                                    d.angle2 = if two { Some(Dim::v(90.0)) } else { None };
+                                }
+                                if let Some(a2) = &mut d.angle2 {
+                                    labeled(ui, "Winkel Seite 2", |ui| {
+                                        dim_field(ui, a2, &vars, 60.0);
+                                    });
+                                }
                             });
                         }
                         ("Referenzen", FeatureKind::Sweep(d)) => {
@@ -1927,6 +2285,88 @@ impl App {
                                 }
                             });
                             ui.label(RichText::new("Der Querschnitt wird senkrecht zum Anfang der Leitkurve skizziert.").size(11.0).color(LABEL));
+                            ui.separator();
+                            ui.label(RichText::new("Schnittebenensteuerung").strong());
+                            ui.add_enabled_ui(d.mode == SweepMode::Normal, |ui| {
+                                ui.horizontal(|ui| {
+                                    dlgkit::list("sworient").width(190.0).selected_text(d.orient.label()).show_ui(ui, |ui| {
+                                        for o in SweepOrient::ALL {
+                                            ui.selectable_value(&mut d.orient, o, o.label());
+                                        }
+                                    });
+                                    if d.orient != SweepOrient::NormalToTrajectory {
+                                        let cur = match (&d.orient_dir, &d.orient_plane) {
+                                            (Some(a), _) => self.axis_name(a),
+                                            (None, Some(p)) => format!("Normale von {}", self.plane_name(&Some(*p))),
+                                            _ => "Richtung wählen".into(),
+                                        };
+                                        dlgkit::list("sworientdir").width(150.0).selected_text(cur).show_ui(ui, |ui| {
+                                            let mut opts = vec![AxisRef::WorldX, AxisRef::WorldY, AxisRef::WorldZ];
+                                            opts.extend(self.result.axes.iter().filter(|a| a.feature != f.id).map(|a| AxisRef::Axis(a.id)));
+                                            for a in opts {
+                                                if ui.selectable_label(d.orient_dir == Some(a), self.axis_name(&a)).clicked() {
+                                                    d.orient_dir = Some(a);
+                                                    d.orient_plane = None;
+                                                }
+                                            }
+                                            ui.separator();
+                                            let planes: Vec<u64> = self.data.features.iter().filter(|x| matches!(x.kind, FeatureKind::DatumPlane(_)) && x.id != f.id).map(|x| x.id).collect();
+                                            for id in planes {
+                                                let p = PlaneRef::Datum(id);
+                                                if ui.selectable_label(d.orient_dir.is_none() && d.orient_plane == Some(p), format!("Normale von {}", self.plane_name(&Some(p)))).clicked() {
+                                                    d.orient_dir = None;
+                                                    d.orient_plane = Some(p);
+                                                }
+                                            }
+                                        });
+                                    }
+                                });
+                            });
+                            ui.separator();
+                            ui.label(RichText::new("Zusätzliche Leitkurven (variabler Querschnitt)").strong());
+                            let mut del = None;
+                            for i in 0..d.trajectories.len() {
+                                ui.horizontal(|ui| {
+                                    ui.label(format!("Zusätzliche Leitkurve {}  (TRAJ{}_X, TRAJ{}_Y)", i + 1, i + 1, i + 1));
+                                    if ui.button("Editieren...").clicked() {
+                                        act = Act::Sketch(Slot::Rail(i));
+                                    }
+                                    if ui.small_button("✕").on_hover_text("Leitkurve entfernen").clicked() {
+                                        del = Some(i);
+                                    }
+                                });
+                            }
+                            if !d.trajectories.is_empty() {
+                                ui.horizontal(|ui| {
+                                    ui.label("X-Leitkurve");
+                                    let cur = d.x_traj.map(|i| format!("Zusätzliche Leitkurve {}", i + 1)).unwrap_or("Automatisch".into());
+                                    dlgkit::list("swxtraj").width(170.0).selected_text(cur).show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut d.x_traj, None, "Automatisch");
+                                        for i in 0..d.trajectories.len() {
+                                            ui.selectable_value(&mut d.x_traj, Some(i), format!("Zusätzliche Leitkurve {}", i + 1));
+                                        }
+                                    })
+                                    .response
+                                    .on_hover_text("Die x-Achse des Querschnitts zeigt zum Durchstoßpunkt dieser Leitkurve");
+                                });
+                            }
+                            if let Some(i) = del {
+                                // keep the X-Leitkurve pointing at the same sketch
+                                d.x_traj = match d.x_traj {
+                                    Some(x) if x == i => None,
+                                    Some(x) if x > i => Some(x - 1),
+                                    x => x,
+                                };
+                                d.trajectories.remove(i);
+                            }
+                            if ui.add_enabled(!d.trajectory.is_empty() && d.mode == SweepMode::Normal, egui::Button::new("Leitkurve hinzufügen...")).clicked() {
+                                act = Act::Sketch(Slot::Rail(d.trajectories.len()));
+                            }
+                            ui.label(
+                                RichText::new("Querschnittsbemaßungen können TRAJPAR (0 am Anfang, 1 am Ende der Leitkurve) und TRAJn_X/TRAJn_Y (Durchstoßpunkt der Leitkurve n im Querschnitt) verwenden.")
+                                    .size(11.0)
+                                    .color(LABEL),
+                            );
                         }
                         ("Schnitte", FeatureKind::Blend(d)) => {
                             labeled(ui, "Skizzierebene", |ui| {
@@ -1960,7 +2400,7 @@ impl App {
                             }
                         }
                         ("Optionen", FeatureKind::Blend(d)) => {
-                            ui.checkbox(&mut d.flip, "Verbundrichtung umkehren");
+                            dlgkit::check(ui, &mut d.flip, "Verbundrichtung umkehren");
                             ui.label(
                                 RichText::new(if d.rotational {
                                     "Querschnitte werden um die Mittellinie von Querschnitt 1 gedreht und glatt verbunden."
@@ -1974,7 +2414,7 @@ impl App {
                         ("Platzierung", FeatureKind::Hole(d)) => {
                             section_rule(ui, "Typ");
                             ui.horizontal(|ui| {
-                                egui::ComboBox::from_id_salt("hole_place_type").width(250.0).selected_text(d.placement.label()).show_ui(ui, |ui| {
+                                dlgkit::list("hole_place_type").width(250.0).selected_text(d.placement.label()).show_ui(ui, |ui| {
                                     for t in HolePlacement::ALL {
                                         ui.selectable_value(&mut d.placement, t, t.label());
                                     }
@@ -2070,7 +2510,7 @@ impl App {
                             }
                         }
                         ("Notiz", FeatureKind::Hole(d)) => {
-                            ui.checkbox(&mut d.note, "Notiz hinzufügen");
+                            dlgkit::check(ui, &mut d.note, "Notiz hinzufügen");
                             ui.add_space(6.0);
                             egui::Frame::NONE.stroke(Stroke::new(1.0_f32, BORDER)).fill(if d.note { Color32::WHITE } else { Color32::from_rgb(244, 245, 246) }).inner_margin(8.0).show(ui, |ui| {
                                 ui.set_width(288.0);
@@ -2115,12 +2555,12 @@ impl App {
                                             dim_field(ui, &mut set.rho, &vars, 176.0);
                                         } else {
                                             let mut zero = "0.000".to_string();
-                                            ui.add(egui::TextEdit::singleline(&mut zero).desired_width(176.0));
+                                            ui.add(dlgkit::edit(&mut zero).desired_width(176.0));
                                         }
                                     })
                                     .response
                                     .on_hover_text("Konischer Parameter (0.05 bis 0.95)");
-                                    egui::ComboBox::from_id_salt("round_method").width(176.0).selected_text(set.method.label()).show_ui(ui, |ui| {
+                                    dlgkit::list("round_method").width(176.0).selected_text(set.method.label()).show_ui(ui, |ui| {
                                         for m in [RoundMethod::RollingBall, RoundMethod::NormalToSpine] {
                                             ui.selectable_value(&mut set.method, m, m.label());
                                         }
@@ -2321,7 +2761,7 @@ impl App {
                             if !corner {
                                 ui.add_space(6.0);
                                 ui.horizontal(|ui| {
-                                    egui::ComboBox::from_id_salt("chamfer_value_kind").width(120.0).selected_text(if set.by_reference { "Referenz" } else { "Wert" }).show_ui(ui, |ui| {
+                                    dlgkit::list("chamfer_value_kind").width(120.0).selected_text(if set.by_reference { "Referenz" } else { "Wert" }).show_ui(ui, |ui| {
                                         ui.selectable_value(&mut set.by_reference, false, "Wert").on_hover_text("Den Abstand als Wert eingeben");
                                         if ui.selectable_value(&mut set.by_reference, true, "Referenz").on_hover_text("Der Abstand reicht bis zu einem gewählten Bezugspunkt").clicked() {
                                             act = Act::Pick(PickTarget::ChamferRef);
@@ -2337,7 +2777,7 @@ impl App {
                                 ui.add_space(4.0);
                                 chamfer_scheme_combo(ui, "chamfer_panel_scheme", set, 150.0);
                                 ui.add_space(4.0);
-                                egui::ComboBox::from_id_salt("chamfer_method").width(240.0).selected_text(set.method.label()).show_ui(ui, |ui| {
+                                dlgkit::list("chamfer_method").width(240.0).selected_text(set.method.label()).show_ui(ui, |ui| {
                                     for m in [ChamferMethod::OffsetSurfaces, ChamferMethod::TangentDistance] {
                                         ui.selectable_value(&mut set.method, m, m.label());
                                     }
@@ -2374,7 +2814,7 @@ impl App {
                                         ui.label(format!("Übergang {}  ({} Kanten)", k + 1, edges.len())).on_hover_text(format!("Ecke bei ({}, {}, {})", fmt_num(p.x, 1), fmt_num(p.y, 1), fmt_num(p.z, 1)));
                                         let mut cur = crate::model::regen::transition_at(list, *p, tol);
                                         let before = cur;
-                                        egui::ComboBox::from_id_salt(("trans", k)).width(150.0).selected_text(cur.label()).show_ui(ui, |ui| {
+                                        dlgkit::list(("trans", k)).width(150.0).selected_text(cur.label()).show_ui(ui, |ui| {
                                             for t in kinds {
                                                 ui.selectable_value(&mut cur, *t, t.label());
                                             }
@@ -2421,7 +2861,7 @@ impl App {
                                     for (i, e) in edges.iter().enumerate() {
                                         let len = topo.match_chain(e).map(|ci| topo.chains[ci].points.windows(2).map(|w| (w[1] - w[0]).length()).sum::<f64>()).unwrap_or(0.0);
                                         let mut on = !excluded.contains(&i);
-                                        if ui.checkbox(&mut on, format!("Stück {}   Länge {}", i + 1, fmt_num(len, 2))).on_hover_text("Ausgeschaltete Stücke werden nicht gerundet").changed() {
+                                        if dlgkit::check(ui, &mut on, format!("Stück {}   Länge {}", i + 1, fmt_num(len, 2))).on_hover_text("Ausgeschaltete Stücke werden nicht gerundet").changed() {
                                             if on {
                                                 excluded.retain(|&x| x != i);
                                             } else {
@@ -2440,16 +2880,21 @@ impl App {
                                 _ => unreachable!(),
                             };
                             section_rule(ui, "Anhängen");
-                            if ui.radio(!*surface, "Volumenkörper").on_hover_text("Den Volumenkörper abrunden bzw. abschrägen").clicked() {
+                            if dlgkit::choice(ui, !*surface, "Volumenkörper").on_hover_text("Den Volumenkörper abrunden bzw. abschrägen").clicked() {
                                 *surface = false;
                             }
-                            if ui.radio(*surface, "Fläche").on_hover_text("Die Rundung als Fläche erzeugen; der Volumenkörper bleibt unverändert").clicked() {
+                            if dlgkit::choice(ui, *surface, "Fläche").on_hover_text("Die Rundung als Fläche erzeugen; der Volumenkörper bleibt unverändert").clicked() {
                                 *surface = true;
                             }
                             ui.add_space(6.0);
                             let mut new_surface = *surface;
-                            ui.add_enabled(false, egui::Checkbox::new(&mut new_surface, "Neue Fläche erstellen"))
+                            ui.add_enabled_ui(false, |ui| dlgkit::check(ui, &mut new_surface, "Neue Fläche erstellen")).inner
                                 .on_disabled_hover_text("Eine Fläche aus Kanten eines Volumenkörpers ist immer eine neue Sammelfläche.");
+                            if let FeatureKind::Round(d) = &mut f.kind {
+                                section_rule(ui, "Qualität");
+                                dlgkit::check(ui, &mut d.fine, "Feine Rundungen")
+                                    .on_hover_text("Feinere Rundungsflächen; Rundungen, die sich in einer Ecke treffen, werden auf Gehrung geschnitten");
+                            }
                         }
                         ("Referenzen", FeatureKind::Shell(ShellDef { faces, .. })) | ("Referenzen", FeatureKind::Draft(DraftDef { faces, .. })) => {
                             ui.label("Flächen");
@@ -2508,7 +2953,7 @@ impl App {
                             labeled(ui, "Steigung", |ui| {
                                 dim_field(ui, &mut d.pitch, &vars, 70.0);
                             });
-                            ui.checkbox(&mut d.left_handed, "Linksgängig (sonst rechtsgängig)");
+                            dlgkit::check(ui, &mut d.left_handed, "Linksgängig (sonst rechtsgängig)");
                             ui.label(RichText::new("Querschnittsausrichtung: durch die Achse").size(11.0).color(LABEL));
                         }
                         ("Referenzen", FeatureKind::Thread(d)) => {
@@ -2517,7 +2962,7 @@ impl App {
                                     act = Act::Pick(PickTarget::Surface);
                                 }
                             });
-                            ui.checkbox(&mut d.flip, "Am anderen Ende der Fläche beginnen");
+                            dlgkit::check(ui, &mut d.flip, "Am anderen Ende der Fläche beginnen");
                             egui::Grid::new("thr").show(ui, |ui| {
                                 ui.label("Durchmesser");
                                 dim_field(ui, &mut d.diameter, &vars, 70.0);
@@ -2550,12 +2995,35 @@ impl App {
                                 act = Act::Pick(PickTarget::Features);
                             }
                         }
-                        ("Optionen", FeatureKind::Pattern(_)) => {
+                        ("Optionen", FeatureKind::Pattern(d)) => {
                             ui.label(RichText::new("Musterelemente werden als identische Kopien der gewählten KEs regeneriert.").size(11.0).color(LABEL));
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("Instanzen").strong());
+                            ui.label(RichText::new("Abgewählte Instanzen werden ausgelassen (Index Richtung 1, Richtung 2).").size(11.0).color(LABEL));
+                            let list = self.displayed().pattern_instances.get(&ed.feature.id).cloned().unwrap_or_default();
+                            if list.is_empty() {
+                                ui.label("Nach dem Regenerieren erscheinen hier die Instanzen.");
+                            }
+                            egui::ScrollArea::vertical().max_height(160.0).id_salt("patinst").show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    for (l, _) in &list {
+                                        let mut on = !d.excluded.contains(l);
+                                        if dlgkit::check(ui, &mut on, format!("{},{}", l[0], l[1])).changed() {
+                                            if on {
+                                                d.excluded.retain(|x| x != l);
+                                            } else {
+                                                d.excluded.push(*l);
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+                            if !d.excluded.is_empty() && ui.button("Alle wieder einschließen").clicked() {
+                                d.excluded.clear();
+                            }
                         }
                         _ => {}
                     }
-                });
             });
         });
         if close {
@@ -2585,83 +3053,66 @@ impl App {
         let mut use_prev = false;
         let mut cancel = false;
         let mut x_open = true;
-        egui::Window::new("Skizze")
-            .id(egui::Id::new("sketch_setup"))
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
-            .default_pos(pos2(self.viewport_size.0 + 20.0, 170.0))
-            .show(ctx, |ui| {
-                if super::creo::dialog_header(ui, "Skizze") {
-                    x_open = false;
-                }
-                ui.set_width(470.0);
-                ui.add_space(6.0);
+        x_open &= dlgkit::Dlg::new("sketch_setup", "Skizze").at(pos2(self.viewport_size.0 + 20.0, 170.0)).width(470.0).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let _ = ui.selectable_label(true, RichText::new("Platzierung").size(13.5));
+            });
+            egui::Frame::NONE.stroke(Stroke::new(1.0_f32, BORDER)).inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
+                ui.set_width(446.0);
+                ui.spacing_mut().item_spacing.y = 8.0;
+                section_rule(ui, "Skizzierebene");
                 ui.horizontal(|ui| {
-                    let _ = ui.selectable_label(true, RichText::new("Platzierung").size(13.5));
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("Ebene").size(13.5));
+                    let active = pick == Some(PickTarget::SketchPlane);
+                    let name = if plane.is_some() { self.plane_name(&plane) } else { String::new() };
+                    if collector(ui, &name, active, 160.0).clicked() && !active {
+                        act = Act::Pick(PickTarget::SketchPlane);
+                    }
+                    if ui
+                        .add_enabled(prev.is_some(), egui::Button::new(RichText::new("Vorherig. verwenden").size(13.5)).min_size(vec2(0.0, 26.0)))
+                        .on_hover_text("Die Skizzierebene des vorherigen Skizzen-KEs verwenden")
+                        .clicked()
+                    {
+                        use_prev = true;
+                    }
                 });
-                egui::Frame::NONE.stroke(Stroke::new(1.0_f32, BORDER)).inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
-                    ui.set_width(446.0);
-                    ui.spacing_mut().item_spacing.y = 8.0;
-                    section_rule(ui, "Skizzierebene");
+                section_rule(ui, "Skizzenorientierung");
+                ui.horizontal(|ui| {
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("Skizzen-Ansichtsrichtung").size(13.5));
+                    if ui
+                        .add_enabled(plane.is_some(), egui::Button::new(RichText::new("Umkehren").size(13.5)).min_size(vec2(0.0, 26.0)))
+                        .on_hover_text("Die Seite umkehren, von der auf die Skizzierebene geschaut wird (und in die das Profil zeigt)")
+                        .clicked()
+                    {
+                        flip = true;
+                    }
+                });
+                egui::Grid::new("sk_orient").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.add_space(12.0);
-                        ui.label(RichText::new("Ebene").size(13.5));
-                        let active = pick == Some(PickTarget::SketchPlane);
-                        let name = if plane.is_some() { self.plane_name(&plane) } else { String::new() };
-                        if collector(ui, &name, active, 160.0).clicked() && !active {
-                            act = Act::Pick(PickTarget::SketchPlane);
-                        }
-                        if ui
-                            .add_enabled(prev.is_some(), egui::Button::new(RichText::new("Vorherig. verwenden").size(13.5)).min_size(vec2(0.0, 26.0)))
-                            .on_hover_text("Die Skizzierebene des vorherigen Skizzen-KEs verwenden")
-                            .clicked()
-                        {
-                            use_prev = true;
-                        }
+                        ui.label(RichText::new("Referenz").size(13.5));
                     });
-                    section_rule(ui, "Skizzenorientierung");
+                    collector(ui, &orient.as_ref().map(|o| o.0.clone()).unwrap_or_default(), false, 300.0)
+                        .on_hover_text("Standardreferenz: SolidWork richtet die Skizze nach der Standardbezugsebene aus");
+                    ui.end_row();
                     ui.horizontal(|ui| {
                         ui.add_space(12.0);
-                        ui.label(RichText::new("Skizzen-Ansichtsrichtung").size(13.5));
-                        if ui
-                            .add_enabled(plane.is_some(), egui::Button::new(RichText::new("Umkehren").size(13.5)).min_size(vec2(0.0, 26.0)))
-                            .on_hover_text("Die Seite umkehren, von der auf die Skizzierebene geschaut wird (und in die das Profil zeigt)")
-                            .clicked()
-                        {
-                            flip = true;
-                        }
+                        ui.label(RichText::new("Orientierung").size(13.5));
                     });
-                    egui::Grid::new("sk_orient").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.add_space(12.0);
-                            ui.label(RichText::new("Referenz").size(13.5));
-                        });
-                        collector(ui, &orient.as_ref().map(|o| o.0.clone()).unwrap_or_default(), false, 300.0)
-                            .on_hover_text("Standardreferenz: SolidWork richtet die Skizze nach der Standardbezugsebene aus");
-                        ui.end_row();
-                        ui.horizontal(|ui| {
-                            ui.add_space(12.0);
-                            ui.label(RichText::new("Orientierung").size(13.5));
-                        });
-                        ui.add_enabled_ui(false, |ui| {
-                            egui::ComboBox::from_id_salt("sk_orient_dir").width(90.0).selected_text(orient.as_ref().map(|o| o.1).unwrap_or("")).show_ui(ui, |_| {});
-                        });
-                        ui.end_row();
+                    ui.add_enabled_ui(false, |ui| {
+                        dlgkit::list("sk_orient_dir").width(90.0).selected_text(orient.as_ref().map(|o| o.1).unwrap_or("")).show_ui(ui, |_| {});
                     });
-                });
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(egui::Button::new(RichText::new("Abbrechen").size(13.5)).min_size(vec2(110.0, 30.0))).clicked() {
-                            cancel = true;
-                        }
-                        if ui.add_enabled(plane.is_some(), egui::Button::new(RichText::new("Skizze").size(13.5)).min_size(vec2(110.0, 30.0))).clicked() {
-                            act = Act::Sketch(Slot::Main);
-                        }
-                    });
+                    ui.end_row();
                 });
             });
+            let (go, no) = dlgkit::ok_cancel(ui, "Skizze", plane.is_some());
+            if go {
+                act = Act::Sketch(Slot::Main);
+            }
+            cancel |= no;
+        });
         if use_prev {
             if let Some(p) = prev {
                 self.update_editor(|f| f.kind.set_sketch_plane(p));
@@ -2692,72 +3143,53 @@ impl App {
         let orient = shown.frame_for(&plane).and_then(|fr| default_orientation(&shown, &fr));
         let prev = self.previous_sketch_plane();
         let (mut go, mut cancel, mut x_open, mut new_flip, mut new_plane) = (false, false, true, flip, plane);
-        egui::Window::new("Skizze")
-            .id(egui::Id::new("sketch_resetup"))
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
-            .default_pos(pos2(self.viewport_size.0 + 20.0, 170.0))
-            .show(ctx, |ui| {
-                if super::creo::dialog_header(ui, "Skizze") {
-                    x_open = false;
-                }
-                ui.set_width(470.0);
-                ui.add_space(6.0);
+        x_open &= dlgkit::Dlg::new("sketch_resetup", "Skizze").at(pos2(self.viewport_size.0 + 20.0, 170.0)).width(470.0).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let _ = ui.selectable_label(true, RichText::new("Platzierung").size(13.5));
+            });
+            egui::Frame::NONE.stroke(Stroke::new(1.0_f32, BORDER)).inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
+                ui.set_width(446.0);
+                ui.spacing_mut().item_spacing.y = 8.0;
+                section_rule(ui, "Skizzierebene");
                 ui.horizontal(|ui| {
-                    let _ = ui.selectable_label(true, RichText::new("Platzierung").size(13.5));
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("Ebene").size(13.5));
+                    collector(ui, &self.plane_name(&Some(plane)), true, 160.0);
+                    if ui.add_enabled(prev.is_some(), egui::Button::new(RichText::new("Vorherig. verwenden").size(13.5)).min_size(vec2(0.0, 26.0))).clicked() {
+                        if let Some(p) = prev {
+                            new_plane = p;
+                        }
+                    }
                 });
-                egui::Frame::NONE.stroke(Stroke::new(1.0_f32, BORDER)).inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
-                    ui.set_width(446.0);
-                    ui.spacing_mut().item_spacing.y = 8.0;
-                    section_rule(ui, "Skizzierebene");
+                section_rule(ui, "Skizzenorientierung");
+                ui.horizontal(|ui| {
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("Skizzen-Ansichtsrichtung").size(13.5));
+                    if ui.add(egui::Button::new(RichText::new("Umkehren").size(13.5)).selected(flip).min_size(vec2(0.0, 26.0))).clicked() {
+                        new_flip = !flip;
+                    }
+                });
+                egui::Grid::new("sk_reorient").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.add_space(12.0);
-                        ui.label(RichText::new("Ebene").size(13.5));
-                        collector(ui, &self.plane_name(&Some(plane)), true, 160.0);
-                        if ui.add_enabled(prev.is_some(), egui::Button::new(RichText::new("Vorherig. verwenden").size(13.5)).min_size(vec2(0.0, 26.0))).clicked() {
-                            if let Some(p) = prev {
-                                new_plane = p;
-                            }
-                        }
+                        ui.label(RichText::new("Referenz").size(13.5));
                     });
-                    section_rule(ui, "Skizzenorientierung");
+                    collector(ui, &orient.as_ref().map(|o| o.0.clone()).unwrap_or_default(), false, 300.0);
+                    ui.end_row();
                     ui.horizontal(|ui| {
                         ui.add_space(12.0);
-                        ui.label(RichText::new("Skizzen-Ansichtsrichtung").size(13.5));
-                        if ui.add(egui::Button::new(RichText::new("Umkehren").size(13.5)).selected(flip).min_size(vec2(0.0, 26.0))).clicked() {
-                            new_flip = !flip;
-                        }
+                        ui.label(RichText::new("Orientierung").size(13.5));
                     });
-                    egui::Grid::new("sk_reorient").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.add_space(12.0);
-                            ui.label(RichText::new("Referenz").size(13.5));
-                        });
-                        collector(ui, &orient.as_ref().map(|o| o.0.clone()).unwrap_or_default(), false, 300.0);
-                        ui.end_row();
-                        ui.horizontal(|ui| {
-                            ui.add_space(12.0);
-                            ui.label(RichText::new("Orientierung").size(13.5));
-                        });
-                        ui.add_enabled_ui(false, |ui| {
-                            egui::ComboBox::from_id_salt("sk_reorient_dir").width(90.0).selected_text(orient.as_ref().map(|o| o.1).unwrap_or("")).show_ui(ui, |_| {});
-                        });
-                        ui.end_row();
+                    ui.add_enabled_ui(false, |ui| {
+                        dlgkit::list("sk_reorient_dir").width(90.0).selected_text(orient.as_ref().map(|o| o.1).unwrap_or("")).show_ui(ui, |_| {});
                     });
-                });
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(egui::Button::new(RichText::new("Abbrechen").size(13.5)).min_size(vec2(110.0, 30.0))).clicked() {
-                            cancel = true;
-                        }
-                        if ui.add(egui::Button::new(RichText::new("Skizze").size(13.5)).min_size(vec2(110.0, 30.0))).clicked() {
-                            go = true;
-                        }
-                    });
+                    ui.end_row();
                 });
             });
+            let (o, c) = dlgkit::ok_cancel(ui, "Skizze", true);
+            go |= o;
+            cancel |= c;
+        });
         if cancel || !x_open {
             self.resetup = None;
             return;
@@ -2798,11 +3230,7 @@ impl App {
         };
         let err = self.editor_error();
         let mut x_open = true;
-        egui::Window::new(title).id(egui::Id::new("datum_dialog")).title_bar(false).collapsible(false).resizable(false).default_pos(pos2(320.0, 170.0)).show(ctx, |ui| {
-            if super::creo::dialog_header(ui, title) {
-                x_open = false;
-            }
-            ui.set_width(330.0);
+        x_open &= dlgkit::Dlg::new("datum_dialog", title).at(pos2(320.0, 170.0)).width(330.0).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 for (i, t) in tabs.iter().enumerate() {
                     if ui.selectable_label(self.dialog_tab == i as u8, *t).clicked() {
@@ -2816,40 +3244,93 @@ impl App {
             match (tab, &mut f.kind) {
                 ("Eigenschaften", _) => {
                     labeled(ui, "Name", |ui| {
-                        ui.add(egui::TextEdit::singleline(&mut f.name).desired_width(200.0));
+                        ui.add(dlgkit::edit(&mut f.name).desired_width(200.0));
                     });
                 }
                 ("Platzierung", FeatureKind::DatumPlane(d)) => {
-                    ui.label("Referenzen");
-                    ui.horizontal(|ui| {
-                        if collector(ui, &pn(self, &d.reference), pick == Some(PickTarget::Plane), 170.0).clicked() {
-                            act = Act::Pick(PickTarget::Plane);
+                    dlgkit::list("dpk").width(200.0).selected_text(d.kind.label()).show_ui(ui, |ui| {
+                        for (k, label) in PlaneKind::USER {
+                            ui.selectable_value(&mut d.kind, k, label);
                         }
-                        egui::ComboBox::from_id_salt("dpk").width(110.0).selected_text(if d.kind == PlaneKind::Angle { "Durch Achse" } else { "Versatz" }).show_ui(ui, |ui| {
-                            ui.selectable_value(&mut d.kind, PlaneKind::Offset, "Versatz");
-                            ui.selectable_value(&mut d.kind, PlaneKind::Angle, "Durch Achse");
-                        });
                     });
-                    if d.kind == PlaneKind::Angle {
+                    ui.label("Referenzen");
+                    let point_names = |s: &App, ids: &[u64]| -> String {
+                        if ids.is_empty() {
+                            return String::new();
+                        }
+                        ids.iter().map(|id| s.data.feature(*id).map(|f| f.name.clone()).unwrap_or_else(|| "?".into())).collect::<Vec<_>>().join(", ")
+                    };
+                    let uses_ref = matches!(d.kind, PlaneKind::Offset | PlaneKind::Angle | PlaneKind::Midplane | PlaneKind::ParallelThroughPoint | PlaneKind::Tangent);
+                    if d.kind == PlaneKind::Tangent {
+                        ui.horizontal(|ui| {
+                            let text = if d.face.is_some() { "1 Zylinderfläche" } else { "Zylinderfläche wählen" };
+                            if collector(ui, text, pick == Some(PickTarget::Faces), 200.0).clicked() {
+                                act = Act::Pick(PickTarget::Faces);
+                            }
+                            ui.label("Tangential");
+                        });
+                    }
+                    if uses_ref {
+                        ui.horizontal(|ui| {
+                            if collector(ui, &pn(self, &d.reference), pick == Some(PickTarget::Plane), 200.0).clicked() {
+                                act = Act::Pick(PickTarget::Plane);
+                            }
+                            ui.label(match d.kind {
+                                PlaneKind::Offset => "Versatz",
+                                PlaneKind::Midplane => "Mittelebene",
+                                PlaneKind::ParallelThroughPoint | PlaneKind::Tangent => "Parallel",
+                                _ => "Versatz",
+                            });
+                        });
+                    }
+                    if d.kind == PlaneKind::Midplane {
+                        ui.horizontal(|ui| {
+                            if collector(ui, &pn(self, &d.reference2), pick == Some(PickTarget::Plane2), 200.0).clicked() {
+                                act = Act::Pick(PickTarget::Plane2);
+                            }
+                            ui.label("Mittelebene");
+                        });
+                    }
+                    if matches!(d.kind, PlaneKind::Angle | PlaneKind::NormalToAxis) {
                         ui.horizontal(|ui| {
                             let an = d.axis.map(|a| self.axis_name(&a)).unwrap_or("Eine Achse wählen".into());
-                            if collector(ui, &an, pick == Some(PickTarget::Plane2), 170.0).clicked() {
+                            if collector(ui, &an, pick == Some(PickTarget::Plane2), 200.0).clicked() {
                                 act = Act::Pick(PickTarget::Plane2);
+                            }
+                            ui.label(if d.kind == PlaneKind::Angle { "Durch" } else { "Normal" });
+                        });
+                    }
+                    if matches!(d.kind, PlaneKind::ThreePoints | PlaneKind::NormalToAxis | PlaneKind::ParallelThroughPoint) {
+                        let want = if d.kind == PlaneKind::ThreePoints { 3 } else { 1 };
+                        ui.horizontal(|ui| {
+                            let names = point_names(self, &d.points);
+                            let text = if names.is_empty() { if want == 3 { "Drei Bezugspunkte wählen".to_string() } else { "Einen Bezugspunkt wählen".to_string() } } else { names };
+                            if collector(ui, &text, pick == Some(PickTarget::Points), 200.0).clicked() {
+                                act = Act::Pick(PickTarget::Points);
                             }
                             ui.label("Durch");
                         });
-                        ui.group(|ui| {
-                            labeled(ui, "Drehung", |ui| {
-                                dim_field(ui, &mut d.angle, &vars, 80.0);
-                                ui.label("°");
+                    }
+                    match d.kind {
+                        PlaneKind::Angle => {
+                            ui.group(|ui| {
+                                labeled(ui, "Drehung", |ui| {
+                                    dim_field(ui, &mut d.angle, &vars, 80.0);
+                                    ui.label("°");
+                                });
                             });
-                        });
-                    } else {
-                        ui.group(|ui| {
-                            labeled(ui, "Versatz   Verschiebung", |ui| {
-                                dim_field(ui, &mut d.offset, &vars, 80.0);
+                        }
+                        PlaneKind::Offset => {
+                            ui.group(|ui| {
+                                labeled(ui, "Versatz   Verschiebung", |ui| {
+                                    dim_field(ui, &mut d.offset, &vars, 80.0);
+                                });
                             });
-                        });
+                        }
+                        PlaneKind::Midplane => {
+                            ui.label(RichText::new("Parallele Referenzen: Ebene in der Mitte. Nicht parallele: Winkelhalbierende (Anzeige ▸ Umkehren wählt die zweite).").size(11.0).color(LABEL));
+                        }
+                        _ => {}
                     }
                 }
                 ("Anzeige", FeatureKind::DatumPlane(d)) => {
@@ -2859,18 +3340,11 @@ impl App {
                     ui.label(RichText::new("Kehrt die Ebene auf die andere Seite ihrer Referenz.").size(11.0).color(LABEL));
                 }
                 ("Platzierung", FeatureKind::DatumAxis(d)) => {
-                    egui::ComboBox::from_id_salt("dak")
-                        .width(160.0)
-                        .selected_text(match d.kind {
-                            AxisKind::TwoPlanes => "Schnitt zweier Ebenen",
-                            AxisKind::World => "Koordinatensystemachse",
-                            AxisKind::Normal => "Senkrecht zur Ebene",
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut d.kind, AxisKind::TwoPlanes, "Schnitt zweier Ebenen");
-                            ui.selectable_value(&mut d.kind, AxisKind::World, "Koordinatensystemachse");
-                            ui.selectable_value(&mut d.kind, AxisKind::Normal, "Senkrecht zur Ebene");
-                        });
+                    dlgkit::list("dak").width(200.0).selected_text(d.kind.label()).show_ui(ui, |ui| {
+                        for (k, label) in AxisKind::USER {
+                            ui.selectable_value(&mut d.kind, k, label);
+                        }
+                    });
                     ui.label("Referenzen");
                     match d.kind {
                         AxisKind::TwoPlanes => {
@@ -2910,21 +3384,102 @@ impl App {
                                 });
                             });
                         }
+                        AxisKind::TwoPoints => {
+                            ui.horizontal(|ui| {
+                                let names: Vec<String> = d.points.iter().map(|id| self.data.feature(*id).map(|f| f.name.clone()).unwrap_or_else(|| "?".into())).collect();
+                                let text = if names.is_empty() { "Zwei Bezugspunkte wählen".to_string() } else { names.join(", ") };
+                                if collector(ui, &text, pick == Some(PickTarget::Points), 200.0).clicked() {
+                                    act = Act::Pick(PickTarget::Points);
+                                }
+                                ui.label("Durch");
+                            });
+                        }
+                        AxisKind::Edge => {
+                            ui.horizontal(|ui| {
+                                let text = if d.edge.is_some() { "1 Kante" } else { "Eine Kante wählen" };
+                                if collector(ui, text, pick == Some(PickTarget::Edges), 200.0).clicked() {
+                                    act = Act::Pick(PickTarget::Edges);
+                                }
+                                ui.label("Durch");
+                            });
+                            ui.label(RichText::new("Gerade Kante: Achse entlang der Kante. Kreisförmige Kante: Achse durch den Mittelpunkt.").size(11.0).color(LABEL));
+                        }
+                        AxisKind::Surface => {
+                            ui.horizontal(|ui| {
+                                let text = if d.face.is_some() { "1 Fläche" } else { "Zylinder- oder Kegelfläche wählen" };
+                                if collector(ui, text, pick == Some(PickTarget::Faces), 200.0).clicked() {
+                                    act = Act::Pick(PickTarget::Faces);
+                                }
+                                ui.label("Durch");
+                            });
+                        }
                     }
                 }
                 ("Platzierung", FeatureKind::DatumPoint(d)) => {
-                    ui.label("Versatz von BASIS (kartesisch)");
-                    egui::Grid::new("dpt").show(ui, |ui| {
-                        ui.label("X");
-                        dim_field(ui, &mut d.x, &vars, 80.0);
-                        ui.end_row();
-                        ui.label("Y");
-                        dim_field(ui, &mut d.y, &vars, 80.0);
-                        ui.end_row();
-                        ui.label("Z");
-                        dim_field(ui, &mut d.z, &vars, 80.0);
-                        ui.end_row();
+                    dlgkit::list("dpt_kind").width(200.0).selected_text(d.kind.label()).show_ui(ui, |ui| {
+                        for (k, label) in PointKind::ALL {
+                            ui.selectable_value(&mut d.kind, k, label);
+                        }
                     });
+                    match d.kind {
+                        PointKind::Offset => {
+                            let csys: Vec<(u64, String)> = self.data.features.iter().filter(|x| matches!(x.kind, FeatureKind::DatumCsys(_))).map(|x| (x.id, x.name.clone())).collect();
+                            let cur = d.csys.and_then(|id| csys.iter().find(|c| c.0 == id).map(|c| c.1.clone())).unwrap_or_else(|| "BASIS".into());
+                            labeled(ui, "Koordinatensystem", |ui| {
+                                dlgkit::list("dpt_csys").width(120.0).selected_text(cur).show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut d.csys, None, "BASIS");
+                                    for (id, n) in &csys {
+                                        ui.selectable_value(&mut d.csys, Some(*id), n);
+                                    }
+                                });
+                            });
+                            labeled(ui, "Versatztyp", |ui| {
+                                dlgkit::list("dpt_coord").width(120.0).selected_text(CoordType::ALL.iter().find(|c| c.0 == d.coord).map(|c| c.1).unwrap_or("")).show_ui(ui, |ui| {
+                                    for (c, l) in CoordType::ALL {
+                                        ui.selectable_value(&mut d.coord, c, l);
+                                    }
+                                });
+                            });
+                            let names = d.coord.names();
+                            egui::Grid::new("dpt").show(ui, |ui| {
+                                for (k, dim) in [&mut d.x, &mut d.y, &mut d.z].into_iter().enumerate() {
+                                    ui.label(names[k]);
+                                    dim_field(ui, dim, &vars, 80.0);
+                                    ui.end_row();
+                                }
+                            });
+                        }
+                        PointKind::OnEdge => {
+                            ui.horizontal(|ui| {
+                                let text = if d.edge.is_some() { "1 Kante" } else { "Eine Kante wählen" };
+                                if collector(ui, text, pick == Some(PickTarget::Edges), 200.0).clicked() {
+                                    act = Act::Pick(PickTarget::Edges);
+                                }
+                                ui.label("Auf");
+                            });
+                            ui.horizontal(|ui| {
+                                ui.selectable_value(&mut d.by_length, false, "Verhältnis");
+                                ui.selectable_value(&mut d.by_length, true, "Reell (Länge)");
+                                dim_field(ui, &mut d.ratio, &vars, 80.0);
+                            });
+                            dlgkit::check(ui, &mut d.from_end, "Vom anderen Ende messen");
+                        }
+                        PointKind::AxisPlane => {
+                            ui.horizontal(|ui| {
+                                let an = d.axis.map(|a| self.axis_name(&a)).unwrap_or("Eine Achse wählen".into());
+                                if collector(ui, &an, pick == Some(PickTarget::Axis), 200.0).clicked() {
+                                    act = Act::Pick(PickTarget::Axis);
+                                }
+                                ui.label("Achse");
+                            });
+                            ui.horizontal(|ui| {
+                                if collector(ui, &pn(self, &d.plane), pick == Some(PickTarget::Plane), 200.0).clicked() {
+                                    act = Act::Pick(PickTarget::Plane);
+                                }
+                                ui.label("Ebene");
+                            });
+                        }
+                    }
                 }
                 ("Platzierung", FeatureKind::Sketch(d)) => {
                     ui.label(RichText::new("Skizzierebene").strong());
@@ -3004,19 +3559,13 @@ impl App {
             if let Some(e) = &err {
                 ui.label(RichText::new(format!("⚠ {}", e)).color(Color32::from_rgb(190, 40, 30)));
             }
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add_sized([72.0, 24.0], egui::Button::new("Abbrechen")).clicked() {
-                        act = Act::Cancel;
-                    }
-                    let is_sketch = matches!(f.kind, FeatureKind::Sketch(_));
-                    let ok_label = if is_sketch { "Skizze" } else { "OK" };
-                    if ui.add_enabled(err.is_none() || is_sketch, egui::Button::new(ok_label).min_size(vec2(72.0, 24.0))).clicked() {
-                        act = if is_sketch { Act::Sketch(Slot::Main) } else { Act::Ok };
-                    }
-                });
-            });
+            let is_sketch = matches!(f.kind, FeatureKind::Sketch(_));
+            let (go, no) = super::dlgkit::ok_cancel(ui, if is_sketch { "Skizze" } else { "OK" }, err.is_none() || is_sketch);
+            if go {
+                act = if is_sketch { Act::Sketch(Slot::Main) } else { Act::Ok };
+            } else if no {
+                act = Act::Cancel;
+            }
         });
         if f != ed.feature {
             let nf = f;
@@ -3154,4 +3703,37 @@ mod tests {
             }
         }
     }
+}
+
+/// Dotted paths of the fields of a definition that hold a dimension (text that evaluates to a
+/// number) or a number, for the dimension pattern; sketches and references are left out.
+fn numeric_fields(kind: &FeatureKind, vars: &Vars) -> Vec<String> {
+    fn walk(v: &serde_json::Value, path: String, vars: &Vars, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::Object(o) => {
+                for (k, x) in o {
+                    if matches!(k.as_str(), "sketch" | "plane" | "face" | "faces" | "edges" | "point" | "normal" | "owner" | "key" | "features") {
+                        continue;
+                    }
+                    walk(x, if path.is_empty() { k.clone() } else { format!("{path}.{k}") }, vars, out);
+                }
+            }
+            serde_json::Value::Array(a) => {
+                for (i, x) in a.iter().enumerate().take(8) {
+                    walk(x, format!("{path}.{i}"), vars, out);
+                }
+            }
+            serde_json::Value::String(s) if crate::model::expr::eval(s, vars).is_ok() => out.push(path),
+            serde_json::Value::Number(_) => out.push(path),
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    if let Ok(serde_json::Value::Object(o)) = serde_json::to_value(kind) {
+        if let Some(inner) = o.values().next() {
+            walk(inner, String::new(), vars, &mut out);
+        }
+    }
+    out.truncate(60);
+    out
 }

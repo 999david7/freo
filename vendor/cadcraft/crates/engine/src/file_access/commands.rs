@@ -15,6 +15,9 @@ pub const FILES: &[&str] = &[
     "aliasedit",
     "appload",
     "attach",
+    "attin",
+    "stlout",
+    "attout",
     "blocklibimport",
     "blocklibrary",
     "audit",
@@ -24,6 +27,7 @@ pub const FILES: &[&str] = &[
     "datalink",
     "datalinkupdate",
     "eattext",
+    "etransmit",
     "export",
     "exportpdf",
     "hatch",
@@ -75,6 +79,60 @@ pub const REFUSED: &[(&str, &str)] = &[
 
 /// Commands that touch no file.
 pub const NO_FILES: &[&str] = &[
+    "arctext",
+    "3darray",
+    "3dmove",
+    "3drotate",
+    "3dscale",
+    "box",
+    "chamferedge",
+    "cone",
+    "convtosolid",
+    "cylinder",
+    "extrude",
+    "filletedge",
+    "flatshot",
+    "interfere",
+    "loft",
+    "mirror3d",
+    "presspull",
+    "pyramid",
+    "revolve",
+    "rotate3d",
+    "section",
+    "slice",
+    "sphere",
+    "sweep",
+    "torus",
+    "wedge",
+    "xedges",
+    "bcount",
+    "bscale",
+    "copytolayer",
+    "dimcenter",
+    "dimupdate",
+    "field",
+    "filter",
+    "gatte",
+    "gcen",
+    "hyperlink",
+    "justifytext",
+    "laytrans",
+    "laywalk",
+    "plan",
+    "scaletext",
+    "setbylayer",
+    "showurls",
+    "superhatch",
+    "tcase",
+    "tcircle",
+    "tcount",
+    "textalign",
+    "textmask",
+    "textunmask",
+    "torient",
+    "txtexp",
+    "updatefield",
     "ucs",
     "ucs.3point",
     "ucs.origin",
@@ -527,8 +585,9 @@ mod tests {
 
     /// Words in a command's parameter doc that usually name a file. In these commands they don't:
     /// `array` and `arraypath` follow a path of objects, `refedit.levels` reports paths of nested
-    /// references, and `blocks.reference.grips` reports a direction.
-    const NOT_FILES: &[&str] = &["array", "arraypath", "refedit.levels", "blocks.reference.grips"];
+    /// references, `blocks.reference.grips` reports a direction, and `extrude` and `sweep` take a
+    /// path curve (a handle).
+    const NOT_FILES: &[&str] = &["array", "arraypath", "refedit.levels", "blocks.reference.grips", "extrude", "sweep"];
 
     /// The words of a command's documentation, lower case.
     fn words(doc: &str) -> BTreeSet<String> {

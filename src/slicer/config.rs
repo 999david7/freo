@@ -102,6 +102,8 @@ pub struct Printer {
     pub pause_gcode: String,
     /// G-code for a filament change (empty = the firmware's usual command)
     pub change_gcode: String,
+    /// what the machine can do beyond planar three-axis printing (advanced features)
+    pub caps: super::advanced::machine::MachineCaps,
 }
 
 impl Default for Printer {
@@ -462,18 +464,88 @@ impl Brim {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum SupportStyle {
-    /// straight grid columns under the whole overhang
+    /// straight grid columns under the whole overhang, merged into sturdy blocks
     Grid,
+    /// grid columns that follow the overhang's outline closely (least material of the grids)
+    Snug,
     /// organic tree: thin tips under the overhang, branches that merge and avoid the part
     Tree,
+    /// slim tree: thinner, steeper branches that merge less (small parts, easy to remove)
+    TreeSlim,
+    /// square pillars standing straight under the overhang, a dense roof on top
+    Pillars,
 }
 
 impl SupportStyle {
-    pub const ALL: [SupportStyle; 2] = [SupportStyle::Tree, SupportStyle::Grid];
+    pub const ALL: [SupportStyle; 5] = [SupportStyle::Tree, SupportStyle::TreeSlim, SupportStyle::Grid, SupportStyle::Snug, SupportStyle::Pillars];
     pub fn name(&self) -> &'static str {
         match self {
             SupportStyle::Grid => "Normal (Gitter)",
+            SupportStyle::Snug => "Eng anliegend",
             SupportStyle::Tree => "Baum (organisch)",
+            SupportStyle::TreeSlim => "Baum (schlank)",
+            SupportStyle::Pillars => "Säulen",
+        }
+    }
+    pub fn hint(&self) -> &'static str {
+        match self {
+            SupportStyle::Grid => "Gerade Stützen unter dem ganzen Überhang, zu stabilen Blöcken verbunden – sicher, aber viel Material.",
+            SupportStyle::Snug => "Gerade Stützen, die dem Umriss des Überhangs eng folgen – weniger Material als „Normal“.",
+            SupportStyle::Tree => "Dünne Äste unter dem Überhang, die zusammenwachsen und um das Teil herum zum Druckbett laufen.",
+            SupportStyle::TreeSlim => "Schlanke, steile Äste, die sich kaum vereinen – für kleine, feine Teile, leicht zu entfernen.",
+            SupportStyle::Pillars => "Senkrechte Säulen im Raster mit dichtem Dach – schnell und leicht abzubrechen.",
+        }
+    }
+    /// trees grow branches that lean and merge
+    pub fn is_tree(&self) -> bool {
+        matches!(self, SupportStyle::Tree | SupportStyle::TreeSlim)
+    }
+    /// printed as walls around branches or pillars, not as a pattern of lines
+    pub fn branched(&self) -> bool {
+        matches!(self, SupportStyle::Tree | SupportStyle::TreeSlim | SupportStyle::Pillars)
+    }
+    /// OrcaSlicer's names (support_type, support_style), for the config block
+    pub fn orca(&self) -> (&'static str, &'static str) {
+        match self {
+            SupportStyle::Grid => ("normal(auto)", "grid"),
+            SupportStyle::Snug => ("normal(auto)", "snug"),
+            SupportStyle::Tree => ("tree(auto)", "organic"),
+            SupportStyle::TreeSlim => ("tree(auto)", "tree_slim"),
+            SupportStyle::Pillars => ("normal(auto)", "default"),
+        }
+    }
+}
+
+/// Line pattern of normal (grid and snug) support.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
+pub enum SupportPattern {
+    /// parallel lines, the same on every layer: stacks into thin walls, breaks off easily
+    #[default]
+    Lines,
+    /// lines in both directions: stiffer, for tall support
+    Cross,
+    /// hexagons: stiff with little material
+    Honeycomb,
+    /// only the outline: least material, for low support under small overhangs
+    Hollow,
+}
+
+impl SupportPattern {
+    pub const ALL: [SupportPattern; 4] = [SupportPattern::Lines, SupportPattern::Cross, SupportPattern::Honeycomb, SupportPattern::Hollow];
+    pub fn name(&self) -> &'static str {
+        match self {
+            SupportPattern::Lines => "Linien",
+            SupportPattern::Cross => "Gitter (Kreuz)",
+            SupportPattern::Honeycomb => "Waben",
+            SupportPattern::Hollow => "Hohl (nur Rand)",
+        }
+    }
+    pub fn orca(&self) -> &'static str {
+        match self {
+            SupportPattern::Lines => "rectilinear",
+            SupportPattern::Cross => "rectilinear-grid",
+            SupportPattern::Honeycomb => "honeycomb",
+            SupportPattern::Hollow => "hollow",
         }
     }
 }
@@ -593,6 +665,10 @@ pub struct Process {
     pub interface_spacing: f64,
     pub support_remove_small: bool,
     pub support_style: SupportStyle,
+    /// line pattern of normal (grid, snug) support
+    pub support_pattern: SupportPattern,
+    /// pillar support: side of the square pillars (mm)
+    pub support_pillar_size: f64,
     /// overhangs held on two or more sides and no wider than `bridge_max` are bridged
     pub support_smart_bridges: bool,
     pub bridge_max: f64,
@@ -614,6 +690,8 @@ pub struct Process {
     pub gcode_comments: bool,
     /// marks painted on the part: force or block support, place the seam
     pub paint: Vec<PaintMark>,
+    /// advanced and experimental features (versioned, every feature off by default)
+    pub adv: super::advanced::settings::Advanced,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -814,7 +892,10 @@ impl Settings {
         if !pos(q.support_spacing) || !pos(q.interface_spacing) {
             e.push("Stützenabstand muss größer als 0 sein.".into());
         }
-        if q.support && q.support_style == SupportStyle::Tree && (!pos(q.tree_tip_diameter) || q.tree_trunk_diameter < q.tree_tip_diameter) {
+        if q.support && q.support_style == SupportStyle::Pillars && !(q.support_pillar_size >= q.support_width) {
+            e.push("Säulenstützen: die Säule muss mindestens so breit wie eine Stützenlinie sein.".into());
+        }
+        if q.support && q.support_style.is_tree() && (!pos(q.tree_tip_diameter) || q.tree_trunk_diameter < q.tree_tip_diameter) {
             e.push("Baumstützen: der Stamm muss mindestens so dick wie die Spitze sein.".into());
         }
         if !q.bridge_max.is_finite() || q.bridge_max < 0.0 {
@@ -823,6 +904,7 @@ impl Settings {
         if f.nozzle_temp > 500.0 || f.bed_temp > 200.0 {
             e.push("Temperatur unrealistisch hoch.".into());
         }
+        e.extend(q.adv.validate(p.nozzle));
         e
     }
 }

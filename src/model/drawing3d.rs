@@ -716,7 +716,7 @@ pub fn components(g: &Graph) -> Vec<Component> {
     let n = g.pts.len();
     // union-find over vertices
     let mut parent: Vec<usize> = (0..n).collect();
-    fn find(p: &mut Vec<usize>, x: usize) -> usize {
+    fn find(p: &mut [usize], x: usize) -> usize {
         let mut r = x;
         while p[r] != r {
             r = p[r];
@@ -736,8 +736,8 @@ pub fn components(g: &Graph) -> Vec<Component> {
         }
     }
     // half-edges: 2k = a→b, 2k+1 = b→a; around each vertex sorted by angle
-    let he_from = |h: usize| if h % 2 == 0 { g.edges[h / 2].a } else { g.edges[h / 2].b };
-    let he_to = |h: usize| if h % 2 == 0 { g.edges[h / 2].b } else { g.edges[h / 2].a };
+    let he_from = |h: usize| if h.is_multiple_of(2) { g.edges[h / 2].a } else { g.edges[h / 2].b };
+    let he_to = |h: usize| if h.is_multiple_of(2) { g.edges[h / 2].b } else { g.edges[h / 2].a };
     let mut out_of: Vec<Vec<usize>> = vec![vec![]; n];
     for h in 0..g.edges.len() * 2 {
         out_of[he_from(h)].push(h);
@@ -1036,6 +1036,7 @@ pub struct Analysis {
 }
 
 #[derive(Clone, Debug)]
+#[derive(Default)]
 pub struct Options {
     /// None: from the drawing (top view below the front view = European)
     pub projection: Option<Projection>,
@@ -1045,11 +1046,6 @@ pub struct Options {
     pub thickness: Option<f64>,
 }
 
-impl Default for Options {
-    fn default() -> Self {
-        Options { projection: None, scale: None, thickness: None }
-    }
-}
 
 fn seg_len(s: &Shape2) -> f64 {
     match s {
@@ -1318,11 +1314,10 @@ fn find_scale(d: &Drawing2, views: &[View2], roles: &[(usize, Role)], diag: f64)
         let s = s.trim_start_matches("M").trim_start_matches("Maßstab").trim_start_matches("MASSSTAB");
         if let Some((a, b)) = s.split_once(':') {
             if let (Ok(a), Ok(b)) = (a.replace(',', ".").parse::<f64>(), b.replace(',', ".").parse::<f64>()) {
-                if a > 0.0 && b > 0.0 && a.fract() == 0.0 || b.fract() == 0.0 {
-                    if a > 0.0 && b > 0.0 {
+                if (a > 0.0 && b > 0.0 && a.fract() == 0.0 || b.fract() == 0.0)
+                    && a > 0.0 && b > 0.0 {
                         return (b / a, format!("Maßstab {}:{} im Schriftfeld", a, b));
                     }
-                }
             }
         }
     }
@@ -1433,7 +1428,7 @@ fn add_loops(sk: &mut Sketch, loops: &[&Loop2], m: &Map2) {
                         j += 1;
                     }
                     let b = l.pts[(start + j + 1) % n];
-                    let mid = l.pts[(start + (i + j + 1) / 2) % n];
+                    let mid = l.pts[(start + (i + j).div_ceil(2)) % n];
                     let (sa, sb, sm, sc) = (m.ap(a), m.ap(b), m.ap(mid), m.ap(arc.c));
                     // counter-clockwise from start to end in the sketch
                     let ccw = (sm - sc).perp_dot(sb - sc) > 0.0 || (sa - sc).perp_dot(sm - sc) > 0.0;
@@ -1708,8 +1703,8 @@ pub fn read_drawing_text(path: &std::path::Path) -> Result<String, String> {
         return dwg_to_dxf(path);
     }
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {}", path.display(), e))?;
-    if bytes.starts_with(b"AutoCAD Binary DXF") {
-        return Err("Binäre DXF-Dateien werden nicht unterstützt: bitte als ASCII-DXF speichern.".into());
+    if crate::sketch::dxfbin::is_binary(&bytes) {
+        return crate::sketch::dxfbin::to_ascii(&bytes);
     }
     if bytes.starts_with(b"AC10") {
         return Err("Das ist eine DWG-Datei: bitte mit der Endung .dwg öffnen.".into());

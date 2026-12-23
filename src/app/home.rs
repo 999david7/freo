@@ -231,9 +231,7 @@ fn file_name(p: &Path) -> String {
 /// Collapsible section title of the navigator ("▾  Gemeinsame Ordner").
 pub fn section_title(ui: &mut egui::Ui, title: &str, open: bool) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
-    if resp.hovered() {
-        ui.painter().rect_filled(r, 0.0, Color32::from_rgb(232, 241, 250));
-    }
+    super::anim::hover_fill(ui.painter(), r, 0.0, &resp, true, Color32::from_rgb(232, 241, 250));
     let t = format!("  {}  {}", if open { "▾" } else { "▸" }, title);
     ui.painter().text(pos2(r.left(), r.center().y), egui::Align2::LEFT_CENTER, &t, egui::FontId::proportional(13.5), TEXT);
     ui.painter().text(pos2(r.left() + 0.4, r.center().y), egui::Align2::LEFT_CENTER, &t, egui::FontId::proportional(13.5), TEXT);
@@ -266,7 +264,7 @@ impl App {
 
     /// The model shown now, as it would be listed in the session.
     fn displayed_item(&self) -> Option<SessionItem> {
-        if self.creo.home || self.idea.is_some() {
+        if self.creo.home || self.page_open() {
             return None;
         }
         if let Some(d) = self.drw.as_ref().filter(|d| d.active) {
@@ -306,13 +304,7 @@ impl App {
             self.creo.hm.session.retain(|s| s.path != p);
             return;
         }
-        if self.busy() {
-            self.say("Zuerst das aktive KE abschließen.", MsgKind::Warning);
-            return;
-        }
-        if self.creo.home || self.confirm_discard() {
-            self.load(p);
-        }
+        self.open_file(p);
     }
 
     pub fn open_session_dialog(&mut self, erase: bool) {
@@ -496,7 +488,7 @@ impl App {
             }
             tp.wait_until = None;
         }
-        if self.creo.open.is_some() || self.creo.browser.is_some() || self.new_dialog.is_some() || self.creo.creo_file.is_some() || self.busy() {
+        if self.creo.open.is_some() || self.creo.browser.is_some() || self.new_dialog.is_some() || self.creo.creo_file.is_some() || !self.questions.is_empty() || self.busy() {
             return;
         }
         let tp = self.creo.hm.trail_play.as_mut().unwrap();
@@ -513,27 +505,23 @@ impl App {
                 let p = PathBuf::from(&arg);
                 if !p.exists() {
                     false
-                } else if self.creo.home || self.confirm_discard() {
-                    self.load(p);
-                    true
                 } else {
-                    self.creo.hm.trail_play = None;
-                    self.say("Traildatei abgebrochen.", MsgKind::Warning);
-                    return;
+                    return self.trail_leave(|app| {
+                        app.load(p);
+                        true
+                    });
                 }
             }
             "new" => {
                 let (what, name) = arg.split_once(char::is_whitespace).map(|(a, b)| (a.to_lowercase(), b.trim().to_string())).unwrap_or((arg.to_lowercase(), String::new()));
-                if !self.creo.home && !self.confirm_discard() {
-                    false
-                } else {
+                return self.trail_leave(move |app| {
                     match what.as_str() {
-                        "part" => self.new_part_named(if name.is_empty() { "PRT0001" } else { &name }),
-                        "assembly" => self.new_assembly(if name.is_empty() { "ASM0001" } else { &name }),
+                        "part" => app.new_part_named(if name.is_empty() { "PRT0001" } else { &name }),
+                        "assembly" => app.new_assembly(if name.is_empty() { "ASM0001" } else { &name }),
                         _ => {}
                     }
                     what == "part" || what == "assembly"
-                }
+                });
             }
             "workdir" => {
                 let p = PathBuf::from(&arg);
@@ -594,16 +582,35 @@ impl App {
             }
             _ => false,
         };
-        if let Some(tp) = &mut self.creo.hm.trail_play {
-            if ok {
-                tp.done += 1;
-            } else {
-                tp.failed += 1;
-            }
+        self.trail_done(ok);
+    }
+
+    /// Runs a trail command that replaces the open model. With unsaved work the playback stops
+    /// until the question is answered, and for good when the user keeps the work.
+    fn trail_leave(&mut self, run: impl FnOnce(&mut App) -> bool + 'static) {
+        if self.creo.home || !self.has_unsaved() {
+            let ok = run(self);
+            return self.trail_done(ok);
         }
-        if !ok {
-            self.say(format!("Trail: „{}“ konnte nicht ausgeführt werden.", line), MsgKind::Warning);
+        let play = self.creo.hm.trail_play.take();
+        self.say("Traildatei angehalten: nicht gespeicherte Änderungen.", MsgKind::Warning);
+        self.discard_then(move |app| {
+            app.creo.hm.trail_play = play;
+            let ok = run(app);
+            app.trail_done(ok);
+        });
+    }
+
+    /// Counts the command that just ran.
+    fn trail_done(&mut self, ok: bool) {
+        let Some(tp) = &mut self.creo.hm.trail_play else { return };
+        if ok {
+            tp.done += 1;
+            return;
         }
+        tp.failed += 1;
+        let line = tp.lines.get(tp.pos.wrapping_sub(1)).cloned().unwrap_or_default();
+        self.say(format!("Trail: „{}“ konnte nicht ausgeführt werden.", line), MsgKind::Warning);
     }
 
     // ---------------- menus ----------------
@@ -634,6 +641,9 @@ impl App {
                 }
             }
             menu_sep(ui);
+            if menu_row(ui, Some(Icon::Windows), "Neues Fenster", &navinput::hint(ui.ctx(), keymap::Act::NewWindow), true, false).clicked() {
+                self.open_window(None, None);
+            }
             if menu_row(ui, Some(Icon::Windows), "Objekte in Sitzung …", "", true, false).clicked() {
                 self.open_session_dialog(false);
             }
@@ -710,7 +720,7 @@ impl App {
             }
             Some(1) => self.open_session_dialog(false),
             Some(2) | Some(3) => self.open_settings(Some(super::settings::SetPage::Display)),
-            Some(4) => self.open_settings(Some(super::settings::SetPage::Input)),
+            Some(4) => self.open_settings(Some(super::settings::SetPage::Keys)),
             Some(7) => self.open_settings(None),
             Some(5) => self.windows.messages = true,
             Some(6) => self.windows.about = true,
@@ -834,7 +844,6 @@ impl App {
         self.server_window(ctx);
         self.display_window(ctx);
         self.colors_window(ctx);
-        self.settings_window(ctx);
     }
 
     fn session_window(&mut self, ctx: &egui::Context) {
@@ -844,7 +853,7 @@ impl App {
         let cur = self.displayed_item();
         let (mut close, mut erase, mut open, mut remove) = (false, false, None, None);
         let title = if d.erase { "Nicht angezeigte löschen" } else { "Objekte in Sitzung" };
-        let alive = cwin(ctx, "home_session", title, false, pos2(420.0, 160.0), 520.0, |ui| {
+        let alive = cwin(ctx, "home_session", title, pos2(420.0, 160.0), 520.0, |ui| {
             pad(ui, 12.0, |ui| {
                 if d.erase {
                     lbl(ui, "Diese Objekte sind in der Sitzung, aber in keinem Fenster angezeigt:");
@@ -878,36 +887,27 @@ impl App {
                         }
                     });
                 });
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    if d.erase {
-                        if btn(ui, "Alle auswählen", 110.0, 0) {
-                            d.checked.iter_mut().for_each(|c| *c = true);
-                        }
-                        if btn(ui, "Keine", 70.0, 0) {
-                            d.checked.iter_mut().for_each(|c| *c = false);
-                        }
-                    } else {
-                        if btn(ui, "Öffnen", 90.0, if d.sel.is_some() { 0 } else { 2 }) {
-                            open = d.sel.and_then(|i| items.get(i)).map(|it| it.path.clone());
-                        }
-                        if btn(ui, "Aus Sitzung löschen", 140.0, if d.sel.is_some() { 0 } else { 2 }) {
-                            remove = d.sel;
-                        }
-                        if btn(ui, "Alle löschen …", 110.0, if items.is_empty() { 2 } else { 0 }) {
+                if d.erase {
+                    match super::dlgkit::footer(ui, &[("Alle auswählen", true), ("Keine", true)], &[("Löschen", true), ("Abbrechen", true)]) {
+                        Some("Alle auswählen") => d.checked.iter_mut().for_each(|c| *c = true),
+                        Some("Keine") => d.checked.iter_mut().for_each(|c| *c = false),
+                        Some("Löschen") => erase = true,
+                        Some(_) => close = true,
+                        None => {}
+                    }
+                } else {
+                    let sel = d.sel.is_some();
+                    match super::dlgkit::footer(ui, &[("Aus Sitzung löschen", sel), ("Alle löschen …", !items.is_empty())], &[("Öffnen", sel), ("Schließen", true)]) {
+                        Some("Öffnen") => open = d.sel.and_then(|i| items.get(i)).map(|it| it.path.clone()),
+                        Some("Aus Sitzung löschen") => remove = d.sel,
+                        Some("Alle löschen …") => {
                             d.erase = true;
                             d.checked = vec![true; items.len()];
                         }
+                        Some(_) => close = true,
+                        None => {}
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if btn(ui, if d.erase { "Abbrechen" } else { "Schließen" }, 90.0, 0) {
-                            close = true;
-                        }
-                        if d.erase && btn(ui, "Löschen", 90.0, 1) {
-                            erase = true;
-                        }
-                    });
-                });
+                }
             });
         });
         if let Some(i) = remove {
@@ -935,7 +935,7 @@ impl App {
         let Some(mut d) = self.creo.hm.server_dlg.take() else { return };
         let servers = self.creo.hm.servers.clone();
         let (mut close, mut add, mut remove, mut open, mut connect, mut workdir, mut pick) = (false, false, None, None, None, None, false);
-        let alive = cwin(ctx, "home_servers", "Serververwaltung", false, pos2(400.0, 150.0), 620.0, |ui| {
+        let alive = cwin(ctx, "home_servers", "Serververwaltung", pos2(400.0, 150.0), 620.0, |ui| {
             pad(ui, 12.0, |ui| {
                 lbl(ui, "Dateiserver und gemeinsame Ordner. Verbundene Server erscheinen im Navigator unter Netzwerk.");
                 egui::Frame::NONE.fill(Color32::WHITE).stroke(Stroke::new(1.0_f32, BORDER)).show(ui, |ui| {
@@ -999,11 +999,11 @@ impl App {
                     super::creo::fieldset(ui, "Server hinzufügen", |ui| {
                         ui.horizontal(|ui| {
                             ui.add_sized([50.0, 24.0], egui::Label::new("Name:"));
-                            ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(200.0).hint_text("z. B. Schulserver"));
+                            ui.add(dlgkit::edit(&mut d.name).desired_width(200.0).hint_text("z. B. Schulserver"));
                         });
                         ui.horizontal(|ui| {
                             ui.add_sized([50.0, 24.0], egui::Label::new("Ort:"));
-                            ui.add(egui::TextEdit::singleline(&mut d.addr).desired_width(360.0).hint_text("smb://server/freigabe oder /Pfad/zum/Ordner"));
+                            ui.add(dlgkit::edit(&mut d.addr).desired_width(360.0).hint_text("smb://server/freigabe oder /Pfad/zum/Ordner"));
                             if btn(ui, "Ordner …", 80.0, 0) {
                                 pick = true;
                             }
@@ -1021,12 +1021,9 @@ impl App {
                         });
                     });
                 }
-                ui.add_space(4.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                    if btn(ui, "Schließen", 90.0, 0) {
-                        close = true;
-                    }
-                });
+                if dlgkit::footer(ui, &[], &[("Schließen", true)]).is_some() {
+                    close = true;
+                }
             });
         });
         if add {
@@ -1089,11 +1086,11 @@ impl App {
     fn display_window(&mut self, ctx: &egui::Context) {
         let Some(mut o) = self.creo.hm.display_dlg.take() else { return };
         let (mut ok, mut cancel, mut reset) = (false, false, false);
-        let alive = cwin(ctx, "home_display", "Modelldarstellung", false, pos2(460.0, 150.0), 420.0, |ui| {
+        let alive = cwin(ctx, "home_display", "Modelldarstellung", pos2(460.0, 150.0), 420.0, |ui| {
             pad(ui, 12.0, |ui| {
                 super::creo::fieldset(ui, "Standard-Darstellungsstil", |ui| {
                     for (i, s) in Style::ALL.iter().enumerate() {
-                        if radio(ui, o.style == i, &format!("{}   ({})", s.name(), s.shortcut()), true) {
+                        if radio(ui, o.style == i, &navinput::tip(ui.ctx(), s.name(), s.act()), true) {
                             o.style = i;
                         }
                     }
@@ -1120,20 +1117,12 @@ impl App {
                     chk(ui, &mut o.transparent, "Modell transparent darstellen", true);
                     chk(ui, &mut o.suppressed, "Unterdrückte KEs im Modellbaum anzeigen", true);
                 });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if btn(ui, "Standard", 90.0, 0) {
-                        reset = true;
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if btn(ui, "Abbrechen", 90.0, 0) {
-                            cancel = true;
-                        }
-                        if btn(ui, "OK", 80.0, 1) {
-                            ok = true;
-                        }
-                    });
-                });
+                match dlgkit::footer(ui, &[("Standard", true)], &[("OK", true), ("Abbrechen", true)]) {
+                    Some("Standard") => reset = true,
+                    Some("OK") => ok = true,
+                    Some("Abbrechen") => cancel = true,
+                    _ => {}
+                }
             });
         });
         if reset {
@@ -1152,7 +1141,7 @@ impl App {
     fn colors_window(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.creo.hm.colors_dlg.take() else { return };
         let (mut ok, mut cancel) = (false, false);
-        let alive = cwin(ctx, "home_colors", "Systemfarbeffekt", false, pos2(480.0, 160.0), 400.0, |ui| {
+        let alive = cwin(ctx, "home_colors", "Systemfarbeffekt", pos2(480.0, 160.0), 400.0, |ui| {
             pad(ui, 12.0, |ui| {
                 lbl_bold(ui, "Hintergrund des Grafikfensters");
                 for (i, n) in ["Standard (Creo-Verlauf)", "Weiss", "Dunkel", "Benutzerdefiniert"].iter().enumerate() {
@@ -1179,17 +1168,11 @@ impl App {
                 let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 70.0), Sense::hover());
                 super::dlgkit::gradient(ui.painter(), r, Color32::from_rgb(d.top[0], d.top[1], d.top[2]), Color32::from_rgb(d.bot[0], d.bot[1], d.bot[2]));
                 ui.painter().rect_stroke(r, 0.0, Stroke::new(1.0_f32, BORDER), egui::StrokeKind::Inside);
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if btn(ui, "Abbrechen", 90.0, 0) {
-                            cancel = true;
-                        }
-                        if btn(ui, "OK", 80.0, 1) {
-                            ok = true;
-                        }
-                    });
-                });
+                match dlgkit::footer(ui, &[], &[("OK", true), ("Abbrechen", true)]) {
+                    Some("OK") => ok = true,
+                    Some("Abbrechen") => cancel = true,
+                    _ => {}
+                }
             });
         });
         let chosen = match d.choice {

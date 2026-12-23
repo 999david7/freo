@@ -575,6 +575,8 @@ pub enum Icon {
     PcbFlip,
     PcbRules,
     PcbLayers,
+    /// Steckbrett (breadboard simulator)
+    Breadboard,
     // Mechanismus application
     Mechanism,
     MechJoint,
@@ -638,6 +640,8 @@ struct Ic<'a> {
     o: Pos2,
     s: f32,
     en: bool,
+    /// the theme its colours are drawn in
+    theme: super::themes::Theme,
 }
 
 impl Ic<'_> {
@@ -645,6 +649,7 @@ impl Ic<'_> {
         pos2(self.o.x + x * self.s, self.o.y + y * self.s)
     }
     fn c(&self, c: Color32) -> Color32 {
+        let c = self.theme.tint(c);
         if self.en {
             return c;
         }
@@ -715,7 +720,7 @@ impl Ic<'_> {
         (0..=24)
             .map(|i| {
                 let t = i as f32 / 24.0;
-                (x0 + (x1 - x0) * t, y - amp * (t * 9.42).sin())
+                (x0 + (x1 - x0) * t, y - amp * (t * 3.0 * std::f32::consts::PI).sin())
             })
             .collect()
     }
@@ -908,7 +913,8 @@ impl Ic<'_> {
 pub fn paint(p: &Painter, rect: Rect, icon: Icon, enabled: bool) {
     let side = rect.width().min(rect.height());
     let o = rect.center() - egui::vec2(side / 2.0, side / 2.0);
-    let k = Ic { p, o, s: side / 16.0, en: enabled };
+    let theme = if super::themes::keeps_green(icon) { Default::default() } else { super::themes::shown() };
+    let k = Ic { p, o, s: side / 16.0, en: enabled, theme };
     use Icon::*;
     match icon {
         New => {
@@ -1009,7 +1015,7 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, enabled: bool) {
             let c: Vec<P> = (0..=16)
                 .map(|i| {
                     let t = i as f32 / 16.0;
-                    (3.5 + 9.0 * t, 11.2 - 2.6 * (t * 6.28).sin() * 0.6 - t * 1.2)
+                    (3.5 + 9.0 * t, 11.2 - 2.6 * (t * std::f32::consts::TAU).sin() * 0.6 - t * 1.2)
                 })
                 .collect();
             k.path(&c, 1.5, SK);
@@ -1040,7 +1046,7 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, enabled: bool) {
             let c: Vec<P> = (0..=20)
                 .map(|i| {
                     let t = i as f32 / 20.0;
-                    (2.0 + 11.0 * t, 13.0 - 9.0 * t + 3.0 * (t * 3.14).sin())
+                    (2.0 + 11.0 * t, 13.0 - 9.0 * t + 3.0 * (t * std::f32::consts::PI).sin())
                 })
                 .collect();
             k.path(&c, 4.6, YO);
@@ -1108,7 +1114,7 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, enabled: bool) {
             let c: Vec<P> = (0..=20)
                 .map(|i| {
                     let t = i as f32 / 20.0;
-                    (1.5 + 13.0 * t, 13.0 - 9.0 * t + 3.5 * (t * 3.14).sin())
+                    (1.5 + 13.0 * t, 13.0 - 9.0 * t + 3.5 * (t * std::f32::consts::PI).sin())
                 })
                 .collect();
             k.path(&c, 1.2, SK);
@@ -1571,6 +1577,19 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, enabled: bool) {
             if icon == PcbGroup {
                 k.poly(&[(7.5, 9.5), (11.5, 9.5), (11.5, 12.0), (7.5, 12.0)], rgb(40, 40, 44), None);
             }
+        }
+        Breadboard => {
+            k.poly(&[(1.0, 2.5), (15.0, 2.5), (15.0, 13.5), (1.0, 13.5)], rgb(240, 240, 234), Some(rgb(150, 150, 146)));
+            k.path(&[(2.0, 4.0), (14.0, 4.0)], 0.6, rgb(210, 40, 36));
+            k.path(&[(2.0, 12.0), (14.0, 12.0)], 0.6, rgb(40, 80, 210));
+            k.path(&[(1.5, 8.0), (14.5, 8.0)], 0.8, rgb(200, 200, 194));
+            for x in [3.0, 5.0, 7.0, 9.0, 11.0, 13.0] {
+                for y in [5.6, 6.8, 9.2, 10.4] {
+                    k.circle((x, y), 0.45, rgb(50, 50, 54), None);
+                }
+            }
+            k.path(&[(5.0, 6.8), (6.0, 4.6), (10.0, 4.6), (11.0, 9.2)], 0.9, rgb(230, 120, 20));
+            k.circle((9.0, 9.0), 1.4, rgb(255, 70, 50), Some((0.5, rgb(150, 30, 20))));
         }
         PcbSchematic => {
             k.poly(&[(1.5, 1.5), (14.5, 1.5), (14.5, 14.5), (1.5, 14.5)], WHITE, Some(MID));
@@ -2769,7 +2788,7 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, enabled: bool) {
             let c: Vec<P> = (0..=24)
                 .map(|i| {
                     let t = i as f32 / 24.0;
-                    (2.0 + 12.0 * t, 9.0 - 5.0 * (t * 6.28).sin())
+                    (2.0 + 12.0 * t, 9.0 - 5.0 * (t * std::f32::consts::TAU).sin())
                 })
                 .collect();
             k.path(&c, 1.5, SK);
@@ -2953,7 +2972,7 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, enabled: bool) {
             let c: Vec<P> = (0..=16)
                 .map(|i| {
                     let t = i as f32 / 16.0;
-                    (2.0 + 12.0 * t, 10.0 - 4.0 * (t * 3.14).sin())
+                    (2.0 + 12.0 * t, 10.0 - 4.0 * (t * std::f32::consts::PI).sin())
                 })
                 .collect();
             k.path(&c, 3.6, YL);
@@ -3943,7 +3962,7 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, enabled: bool) {
             let c: Vec<P> = (0..=16)
                 .map(|i| {
                     let t = i as f32 / 16.0;
-                    (1.5 + 13.0 * t, 11.0 - 7.0 * (t * 3.14).sin())
+                    (1.5 + 13.0 * t, 11.0 - 7.0 * (t * std::f32::consts::PI).sin())
                 })
                 .collect();
             k.path(&c, 1.4, BROWN);
@@ -3972,7 +3991,7 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, enabled: bool) {
             let c: Vec<P> = (0..=24)
                 .map(|i| {
                     let t = i as f32 / 24.0;
-                    (1.0 + 14.0 * t, 8.0 - 5.5 * (t * 9.42).sin() * (0.45 + 0.55 * (t * 3.14).sin()))
+                    (1.0 + 14.0 * t, 8.0 - 5.5 * (t * 3.0 * std::f32::consts::PI).sin() * (0.45 + 0.55 * (t * std::f32::consts::PI).sin()))
                 })
                 .collect();
             k.path(&c, 1.4, MID);
@@ -4001,7 +4020,7 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, enabled: bool) {
                 let c: Vec<P> = (0..=12)
                     .map(|i| {
                         let t = i as f32 / 12.0;
-                        (x + 1.3 * (t * 6.28).sin(), 12.0 - 8.0 * t)
+                        (x + 1.3 * (t * std::f32::consts::TAU).sin(), 12.0 - 8.0 * t)
                     })
                     .collect();
                 k.path(&c, 1.1, rgb(230, 110, 40));
@@ -4239,6 +4258,8 @@ pub fn for_feature(k: &crate::model::features::FeatureKind) -> Icon {
                 SheetOp::Punch(_) => Icon::SmPunch,
                 SheetOp::Form(_) => Icon::SmForm,
                 SheetOp::FlatPattern => Icon::SmFlat,
+                SheetOp::Hem(_) => Icon::SmFlange,
+                SheetOp::Jog(_) => Icon::SmBend,
             }
         }
         F::Flex(d) => {

@@ -11,6 +11,8 @@ use glam::DMat3;
 use std::collections::HashMap;
 use std::f64::consts::{PI, TAU};
 
+mod exact;
+
 // ---------------------------------------------------------------- parser
 
 #[derive(Clone, Debug)]
@@ -564,6 +566,10 @@ pub struct ImportResult {
     pub solids: usize,
     pub skipped: usize,
     pub unit: String,
+    /// the exact solid (`import_exact`); its face tags are indices into `faces`
+    pub body: Option<crate::kernel::brep::Body>,
+    /// what became of the exact solid, for the user
+    pub note: String,
 }
 
 #[cfg(test)]
@@ -1007,7 +1013,33 @@ fn mesh_face(surf: &Surf, sense: bool, loops: &[(Vec<V3>, bool)], poles: &[V3], 
         let (ia, ib) = (wrapping[0], wrapping[1]);
         used[ia] = true;
         used[ib] = true;
-        let seam = uv_loops[ia].0[0].0;
+        // the band is cut open at one u: never through a hole (it would land half outside the
+        // band and be filled), so the seam goes where the holes leave the widest gap
+        let holes_u: Vec<(f64, f64)> = (0..uv_loops.len())
+            .filter(|&i| i != ia && i != ib)
+            .map(|i| uv_loops[i].0.iter().fold((f64::MAX, f64::MIN), |a, x| (a.0.min(x.0), a.1.max(x.0))))
+            .filter(|(a, b)| b - a < TAU - 1e-6)
+            .collect();
+        let gap_at = |u: f64| -> f64 {
+            holes_u
+                .iter()
+                .map(|&(a, b)| {
+                    // angular distance from u to the interval [a, b]
+                    let x = (u - a).rem_euclid(TAU);
+                    if x <= b - a {
+                        -1.0
+                    } else {
+                        (x - (b - a)).min(TAU - x)
+                    }
+                })
+                .fold(f64::MAX, f64::min)
+        };
+        let u_first = uv_loops[ia].0[0].0;
+        let seam = if holes_u.is_empty() || gap_at(u_first) > 1e-3 {
+            u_first
+        } else {
+            (0..256).map(|k| u_first + TAU * k as f64 / 256.0).max_by(|a, b| gap_at(*a).partial_cmp(&gap_at(*b)).unwrap()).unwrap_or(u_first)
+        };
         let band = |l: &(Vec<(f64, f64)>, Vec<V3>, bool, f64)| -> Vec<((f64, f64), V3)> {
             // start at the point nearest the seam, run with increasing u over one period
             let n = l.0.len();
@@ -1196,7 +1228,7 @@ fn flips(verts: &[(f64, f64, V3, bool)], tris: &mut [[usize; 3]], su: f64, sv: f
         }
         let mut done = vec![false; tris.len()];
         let mut changed = 0;
-        for (_, v) in edge.iter() {
+        for v in edge.values() {
             if v.len() != 2 {
                 continue;
             }
@@ -1444,6 +1476,16 @@ fn instance_xforms(r: &Reader, rep: u64) -> Vec<Xform> {
 
 /// Reads a STEP file into triangle faces (millimetres).
 pub fn import(text: &str) -> Result<ImportResult, String> {
+    read(text, false)
+}
+
+/// Like `import`, and also sews the faces into an exact solid where the file allows it; `note`
+/// says where it does not.
+pub fn import_exact(text: &str) -> Result<ImportResult, String> {
+    read(text, true)
+}
+
+fn read(text: &str, exact: bool) -> Result<ImportResult, String> {
     let e = parse(text)?;
     let (scale, unit) = length_unit(&e);
     let mut bb = BBox::default();
@@ -1499,22 +1541,22 @@ pub fn import(text: &str) -> Result<ImportResult, String> {
     let mut faces = vec![];
     let mut skipped = 0;
     let mut cache: HashMap<u64, Vec<FaceMesh>> = HashMap::new();
+    let mut exact = exact.then(exact::Solids::default);
     for (body, shells) in &bodies {
         if !cache.contains_key(body) {
             let mut fm = vec![];
             for s in shells {
-                let Some(sh) = e.get(s) else { continue };
-                let list = sh
-                    .part("CLOSED_SHELL")
-                    .or_else(|| sh.part("OPEN_SHELL"))
-                    .and_then(|a| a.get(1))
-                    .map(|l| l.list().iter().filter_map(P::rf).collect::<Vec<_>>())
-                    .unwrap_or_default();
-                for f in list {
+                for (f, same) in r.shell_faces(*s) {
                     let res = r.face(f);
                     r.face_no += 1;
                     match res {
-                        Ok(m) => fm.push(m),
+                        Ok(mut m) => {
+                            if !same {
+                                m.tris.iter_mut().for_each(|t| t.swap(1, 2));
+                                m.verts.iter_mut().for_each(|v| v.1 = -v.1);
+                            }
+                            fm.push(m)
+                        }
                         Err(_) => skipped += 1,
                     }
                 }
@@ -1525,6 +1567,10 @@ pub fn import(text: &str) -> Result<ImportResult, String> {
             Some(rep) => instance_xforms(&r, *rep),
             None => vec![Xform { m: DMat3::IDENTITY, t: V3::ZERO }],
         };
+        if let Some(solids) = &mut exact {
+            let list: Vec<(u64, bool)> = shells.iter().flat_map(|s| r.shell_faces(*s)).collect();
+            solids.add(&r, &list, &xs, diag);
+        }
         for x in xs {
             let mirror = x.is_mirror();
             for f in &cache[body] {
@@ -1534,10 +1580,11 @@ pub fn import(text: &str) -> Result<ImportResult, String> {
             }
         }
     }
+    let (body, note) = exact.map(|s| s.finish(&mut faces, &mut skipped)).unwrap_or_default();
     if faces.is_empty() {
         return Err("Keine Fläche der STEP-Datei konnte trianguliert werden.".into());
     }
-    Ok(ImportResult { name: product_name(&e), faces, solids: bodies.len(), skipped, unit })
+    Ok(ImportResult { name: product_name(&e), faces, solids: bodies.len(), skipped, unit, body, note })
 }
 
 // ---------------------------------------------------------------- STL / OBJ
@@ -1579,7 +1626,7 @@ pub fn import_stl(bytes: &[u8]) -> Result<ImportResult, String> {
     if tris.is_empty() {
         return Err("Die STL-Datei enthält keine Dreiecke.".into());
     }
-    Ok(ImportResult { name: "IMPORT".into(), faces: mesh_faces(&tris), solids: 1, skipped: 0, unit: "mm".into() })
+    Ok(ImportResult { name: "IMPORT".into(), faces: mesh_faces(&tris), solids: 1, skipped: 0, unit: "mm".into(), body: None, note: String::new() })
 }
 
 pub fn import_obj(text: &str) -> Result<ImportResult, String> {
@@ -1615,7 +1662,7 @@ pub fn import_obj(text: &str) -> Result<ImportResult, String> {
     if tris.is_empty() {
         return Err("Die OBJ-Datei enthält keine Flächen.".into());
     }
-    Ok(ImportResult { name, faces: mesh_faces(&tris), solids: 1, skipped: 0, unit: "mm".into() })
+    Ok(ImportResult { name, faces: mesh_faces(&tris), solids: 1, skipped: 0, unit: "mm".into(), body: None, note: String::new() })
 }
 
 /// Groups mesh triangles into faces: flat regions become one face each (so planes are
@@ -1675,6 +1722,66 @@ fn mesh_faces(tris: &[[V3; 3]]) -> Vec<FaceMesh> {
         }
         g += 1;
     }
+    // Curved regions: a group that mostly runs on softly into neighbours of its own size is a
+    // facet of a round surface and joins them; large flat faces stay on their own.
+    let soft = 20f64.to_radians().cos();
+    let crumpled = 50f64.to_radians().cos();
+    let area: Vec<f64> = it.iter().map(|t| (pts[t[1] as usize] - pts[t[0] as usize]).cross(pts[t[2] as usize] - pts[t[0] as usize]).length() * 0.5).collect();
+    let mut size = vec![0.0; g];
+    (0..it.len()).for_each(|i| size[group[i]] += area[i]);
+    let (mut rim, mut gentle, mut beside) = (vec![0.0; g], vec![0.0; g], vec![0.0; g]);
+    let mut seams = vec![];
+    // (specks that run on softly anywhere belong to what lies around them)
+    let speck = 1e-4 * size.iter().sum::<f64>();
+    for ((a, b), ts) in &edge {
+        let [s, t] = ts[..] else { continue };
+        let (x, y) = (group[s], group[t]);
+        if x == y {
+            continue;
+        }
+        let l = (pts[*a as usize] - pts[*b as usize]).length();
+        let turn = normals[s].dot(normals[t]);
+        let bend = turn > soft || turn > crumpled && size[x].min(size[y]) < speck;
+        for (i, o) in [(x, y), (y, x)] {
+            rim[i] += l;
+            if bend {
+                gentle[i] += l;
+                beside[i] += l * size[o];
+            }
+        }
+        if bend {
+            seams.push((x, y));
+        }
+    }
+    let round: Vec<bool> = (0..g).map(|i| gentle[i] > if size[i] < speck { 0.0 } else { 0.4 * rim[i] } && size[i] < 12.0 * beside[i] / gentle[i].max(1e-30)).collect();
+    fn root(up: &mut [usize], mut i: usize) -> usize {
+        while up[i] != i {
+            up[i] = up[up[i]];
+            i = up[i];
+        }
+        i
+    }
+    let mut up: Vec<usize> = (0..g).collect();
+    for (x, y) in seams {
+        if round[x] && round[y] {
+            let (x, y) = (root(&mut up, x), root(&mut up, y));
+            up[x.max(y)] = x.min(y);
+        }
+    }
+    let mut number: HashMap<usize, usize> = HashMap::new();
+    for i in 0..it.len() {
+        let r = root(&mut up, group[i]);
+        let next = number.len();
+        group[i] = *number.entry(r).or_insert(next);
+    }
+    let g = number.len();
+    // round surfaces get the mean normal at each corner, so they are shaded smoothly
+    let mut around: Vec<Vec<usize>> = vec![vec![]; pts.len()];
+    it.iter().enumerate().for_each(|(i, t)| t.iter().for_each(|&v| around[v as usize].push(i)));
+    let normal = |i: usize, v: u32| {
+        let near = around[v as usize].iter().filter(|&&o| group[o] == group[i] && normals[o].dot(normals[i]) > crumpled);
+        safe_norm(near.fold(V3::ZERO, |s, &o| s + normals[o] * area[o]), normals[i])
+    };
     let mut faces: Vec<FaceMesh> = (0..g).map(|_| FaceMesh { verts: vec![], tris: vec![], kind: "mesh", proj_err: 0.0 }).collect();
     let mut local: Vec<HashMap<u32, u32>> = vec![HashMap::new(); g];
     for (i, t) in it.iter().enumerate() {
@@ -1683,7 +1790,7 @@ fn mesh_faces(tris: &[[V3; 3]]) -> Vec<FaceMesh> {
         for k in 0..3 {
             let f = &mut faces[gi];
             tri[k] = *local[gi].entry(t[k]).or_insert_with(|| {
-                f.verts.push((pts[t[k] as usize], normals[i]));
+                f.verts.push((pts[t[k] as usize], normal(i, t[k])));
                 (f.verts.len() - 1) as u32
             });
         }
@@ -1701,5 +1808,22 @@ mod tests {
         assert_eq!(e[&1].ty(), "CARTESIAN_POINT");
         assert_eq!(e[&1].args()[0].text(), "it's");
         assert!(e[&2].part("B").unwrap()[0].boolean());
+    }
+
+    #[test]
+    fn mesh_files_get_one_face_per_smooth_patch() {
+        let count = |m: crate::kernel::mesh::TriMesh| mesh_faces(&(0..m.tris.len()).map(|f| m.tri(f)).collect::<Vec<_>>()).len();
+        assert_eq!(count(crate::kernel::mesh::box_mesh(V3::ZERO, V3::new(9.0, 4.0, 2.0))), 6);
+        assert_eq!(count(crate::kernel::mesh::sphere_mesh(V3::ZERO, 5.0, 48, 24)), 1);
+        // a rod: its round and its two ends
+        let n = 48u32;
+        let ring = |z: f64| (0..n).map(move |i| (i as f64 / n as f64 * std::f64::consts::TAU).sin_cos()).map(move |(s, c)| V3::new(5.0 * c, 5.0 * s, z));
+        let mut pos: Vec<V3> = ring(0.0).chain(ring(20.0)).collect();
+        pos.extend([V3::ZERO, V3::new(0.0, 0.0, 20.0)]);
+        let tris = (0..n).flat_map(|i| {
+            let j = (i + 1) % n;
+            [[i, j, n + j], [i, n + j, n + i], [2 * n, j, i], [2 * n + 1, n + i, n + j]]
+        });
+        assert_eq!(count(crate::kernel::mesh::TriMesh::new(pos, tris.collect())), 3);
     }
 }

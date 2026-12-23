@@ -35,7 +35,7 @@ fn trail_records_and_replays_session() {
     std::env::set_var("SOLIDWORK_TRAIL_DIR", &trails);
 
     // a saved part to open
-    let part = dir.join("block.pfprt");
+    let part = dir.join("block.swprt");
     let mut app = App::new(None);
     app.new_part_named("BLOCK");
     app.save_part_to(part.clone());
@@ -77,7 +77,7 @@ fn trail_records_and_replays_session() {
 
     // a broken command is reported but does not stop the rest
     let bad = dir.join("bad.txt");
-    std::fs::write(&bad, "!kommentar\nfliegen\nbackground white\nopen /gibt/es/nicht.pfprt\n").unwrap();
+    std::fs::write(&bad, "!kommentar\nfliegen\nbackground white\nopen /gibt/es/nicht.swprt\n").unwrap();
     app2.start_trail(bad);
     play(&mut app2);
     assert_eq!(app2.creo.bg, Background::White);

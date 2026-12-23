@@ -1163,8 +1163,7 @@ fn rank(cols: &[Vec<f64>], rel: f64) -> usize {
     let rows = a.first().map(|c| c.len()).unwrap_or(0);
     let scale = a.iter().flatten().fold(0.0f64, |m, v| m.max(v.abs())).max(1e-300);
     let mut rank = 0;
-    let mut row = 0;
-    for c in 0..a.len() {
+    for (row, c) in (0..a.len()).enumerate() {
         if row >= rows {
             break;
         }
@@ -1187,7 +1186,6 @@ fn rank(cols: &[Vec<f64>], rel: f64) -> usize {
             }
         }
         rank += 1;
-        row += 1;
     }
     rank
 }

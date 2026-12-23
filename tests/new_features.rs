@@ -99,7 +99,7 @@ fn helical_sweep_spring_volume() {
     m.features.push(feat(
         10,
         "Spiralzug 1",
-        FeatureKind::Helix(HelixDef { plane: Some(PlaneRef::Datum(FRONT_ID)), profile: prof, section: sec, pitch: Dim::v(8.0), left_handed: false, remove: false }),
+        FeatureKind::Helix(HelixDef { plane: Some(PlaneRef::Datum(FRONT_ID)), profile: prof, section: sec, pitch: Dim::v(8.0), left_handed: false, remove: false, pitch_points: vec![], volume: false }),
     ));
     let r = regen::run(&m);
     ok(&r);
@@ -132,7 +132,7 @@ fn helical_cut_threads_a_shaft() {
     m.features.push(feat(
         11,
         "Spiralzug 1",
-        FeatureKind::Helix(HelixDef { plane: Some(PlaneRef::Datum(FRONT_ID)), profile: prof, section: sec, pitch: Dim::v(2.5), left_handed: false, remove: true }),
+        FeatureKind::Helix(HelixDef { plane: Some(PlaneRef::Datum(FRONT_ID)), profile: prof, section: sec, pitch: Dim::v(2.5), left_handed: false, remove: true, pitch_points: vec![], volume: false }),
     ));
     let r = regen::run(&m);
     ok(&r);
@@ -174,7 +174,7 @@ fn coordinate_system_and_curve_through_points() {
     }
     m.features.push(feat(10, "CS0", k));
     for (i, p) in [(0.0, 0.0), (20.0, 10.0), (40.0, 0.0)].iter().enumerate() {
-        m.features.push(feat(11 + i as u64, &format!("PNT{i}"), FeatureKind::DatumPoint(DatumPointDef { x: Dim::v(p.0), y: Dim::v(p.1), z: Dim::v(0.0) })));
+        m.features.push(feat(11 + i as u64, &format!("PNT{i}"), FeatureKind::DatumPoint(DatumPointDef::xyz(p.0, p.1, 0.0))));
     }
     m.features.push(feat(20, "Kurve 1", FeatureKind::Curve(CurveDef { points: vec![11, 12, 13], spline: true })));
     let r = regen::run(&m);
@@ -213,7 +213,7 @@ fn cosmetic_thread_on_a_shaft() {
 #[test]
 fn family_table_instances() {
     let mut m = bracket();
-    m.parameters.push(Parameter { name: "T".into(), expr: "40".into(), note: String::new() });
+    m.parameters.push(Parameter { name: "T".into(), expr: "40".into(), note: String::new(), kind: Default::default(), unit: String::new() });
     if let FeatureKind::Extrude(d) = &mut m.features[4].kind {
         d.depth = Dim("T".into());
     }
@@ -246,4 +246,74 @@ fn family_table_instances() {
     v.as_object_mut().unwrap().remove("family");
     let old: ModelData = serde_json::from_value(v).unwrap();
     assert!(old.family.is_empty());
+}
+
+#[test]
+fn helix_angle_exact() {
+    use std::f64::consts::TAU;
+    // constant pitch
+    assert!((helix_angle(&[(0.0, 8.0)], 50.0) - TAU * 50.0 / 8.0).abs() < 1e-12);
+    // linear 10 → 20 over 50: turns = ∫ da / (10 + a/5) = 5 ln 2
+    let p = [(0.0, 10.0), (50.0, 20.0)];
+    assert!((helix_angle(&p, 50.0) / TAU - 5.0 * 2f64.ln()).abs() < 1e-12);
+    // halfway: 5 ln(15/10)
+    assert!((helix_angle(&p, 25.0) / TAU - 5.0 * 1.5f64.ln()).abs() < 1e-12);
+    // constant after the last point
+    assert!((helix_angle(&p, 70.0) / TAU - (5.0 * 2f64.ln() + 1.0)).abs() < 1e-12);
+    // a step: 10 up to 20, then 5
+    let q = [(0.0, 10.0), (20.0, 10.0), (20.0 + 1e-6, 5.0)];
+    assert!((helix_angle(&q, 30.0) / TAU - (2.0 + 2.0)).abs() < 1e-5);
+}
+
+#[test]
+fn helical_sweep_variable_pitch() {
+    let mut m = ModelData::new_part("SPRING");
+    let mut prof = Sketch::default();
+    centerline(&mut prof, (0.0, 0.0), (0.0, 10.0));
+    polyline(&mut prof, &[(20.0, 0.0), (20.0, 50.0)], false);
+    let sec = Sketch::circle(2.0, 20.0, 0.0);
+    let def = HelixDef {
+        plane: Some(PlaneRef::Datum(FRONT_ID)),
+        profile: prof,
+        section: sec,
+        pitch: Dim::v(10.0),
+        left_handed: false,
+        remove: false,
+        pitch_points: vec![PitchPoint { at: Dim::v(50.0), pitch: Dim::v(20.0) }],
+        volume: false,
+    };
+    m.features.push(feat(10, "Spiralzug 1", FeatureKind::Helix(def.clone())));
+    let r = regen::run(&m);
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    // Pappus with 5 ln 2 = 3.466 turns (constant pitch 10 would give 5)
+    let expect = std::f64::consts::PI * 4.0 * 20.0 * std::f64::consts::TAU * (5.0 * 2f64.ln());
+    let v = signed_volume(&r.polys);
+    assert!(close(v, expect, 0.01), "variable-pitch spring {v} vs {expect}");
+    let b = freo::kernel::csg::bbox(&r.polys);
+    assert!(b.max.y > 49.0 && b.max.y < 53.0);
+
+    // pitch from a parameter, and the section check uses the smallest pitch
+    m.parameters.push(Parameter::new("P2", "3"));
+    if let FeatureKind::Helix(d) = &mut m.features[4].kind {
+        d.pitch_points[0].pitch = Dim("P2".into());
+    }
+    assert!(regen::run(&m).errors.get(&10).is_some_and(|e| e.contains("Querschnitt")));
+    // a point off the profile, and two pitches at one place
+    if let FeatureKind::Helix(d) = &mut m.features[4].kind {
+        d.pitch_points = vec![PitchPoint { at: Dim::v(60.0), pitch: Dim::v(12.0) }];
+    }
+    assert!(regen::run(&m).errors.get(&10).is_some_and(|e| e.contains("nicht auf dem Profil")));
+    if let FeatureKind::Helix(d) = &mut m.features[4].kind {
+        d.pitch_points = vec![PitchPoint { at: Dim::v(0.0), pitch: Dim::v(12.0) }];
+    }
+    assert!(regen::run(&m).errors.get(&10).is_some_and(|e| e.contains("derselben Stelle")));
+
+    // saved and loaded; older files without points still load
+    let k = FeatureKind::Helix(def);
+    let back: FeatureKind = serde_json::from_str(&serde_json::to_string(&k).unwrap()).unwrap();
+    assert_eq!(back, k);
+    let mut old = serde_json::to_value(&k).unwrap();
+    old["Helix"].as_object_mut().unwrap().remove("pitch_points");
+    let FeatureKind::Helix(o) = serde_json::from_value::<FeatureKind>(old).unwrap() else { panic!() };
+    assert!(o.pitch_points.is_empty());
 }

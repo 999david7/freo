@@ -8,16 +8,20 @@ use serde::{Deserialize, Serialize};
 pub enum StudyKind {
     Structural,
     Thermal,
+    TransientThermal,
+    LayeredThermal,
     Modal,
     Fluid,
     RealWorld,
 }
 
 impl StudyKind {
-    pub const ALL: [StudyKind; 5] = [StudyKind::Structural, StudyKind::Thermal, StudyKind::Modal, StudyKind::Fluid, StudyKind::RealWorld];
+    pub const ALL: [StudyKind; 7] = [StudyKind::Structural, StudyKind::Thermal, StudyKind::TransientThermal, StudyKind::LayeredThermal, StudyKind::Modal, StudyKind::Fluid, StudyKind::RealWorld];
     pub fn title(self) -> &'static str {
         match self {
             StudyKind::Structural => "Struktur-Simulationsstudie",
+            StudyKind::TransientThermal => "Instationäre Wärmeleitung",
+            StudyKind::LayeredThermal => "Wärmeleitung in Schichten",
             StudyKind::Thermal => "Thermische Simulationsstudie",
             StudyKind::Modal => "Modal-Simulationsstudie",
             StudyKind::Fluid => "Fluidsimulationsstudie",
@@ -27,6 +31,8 @@ impl StudyKind {
     pub fn text(self) -> &'static str {
         match self {
             StudyKind::Structural => "Spannung und Deformation in einem Volumenmodell auswerten",
+            StudyKind::TransientThermal => "Temperaturverlauf mit Wärmespeicherung und innerer Wärmequelle berechnen",
+            StudyKind::LayeredThermal => "Stationäre Wärmeleitung durch vollflächig verbundene Quader mit eigenen Werkstoffen",
             StudyKind::Thermal => "Wärmeleitfähigkeit des Volumenmodells auswerten",
             StudyKind::Modal => "Dynamische Reaktion eines Volumenmodells auswerten",
             StudyKind::Fluid => "Leistung eines internen oder externen Fluidströmungssystems auswerten",
@@ -36,7 +42,9 @@ impl StudyKind {
     pub fn short(self) -> &'static str {
         match self {
             StudyKind::Structural => "Struktur",
+            StudyKind::LayeredThermal => "Schichtwärme",
             StudyKind::Thermal => "Thermisch",
+            StudyKind::TransientThermal => "Wärmeverlauf",
             StudyKind::Modal => "Modal",
             StudyKind::Fluid => "Fluid",
             StudyKind::RealWorld => "Real World",
@@ -108,7 +116,7 @@ impl ItemKind {
         match kind {
             StudyKind::Structural => (!self.is_thermal() && !self.is_fluid()) || (thermal && self.is_thermal()),
             StudyKind::Modal => matches!(self, ItemKind::Fixed | ItemKind::Frictionless | ItemKind::Symmetry),
-            StudyKind::Thermal => self.is_thermal(),
+            StudyKind::Thermal | StudyKind::TransientThermal | StudyKind::LayeredThermal => self.is_thermal(),
             StudyKind::Fluid => self.is_fluid(),
             StudyKind::RealWorld => !self.is_fluid() && self != ItemKind::Gravity,
         }
@@ -128,11 +136,11 @@ impl SimFace {
     }
     pub fn resolve(&self, topo: &Topology) -> Option<usize> {
         if self.planar {
-            let f = topo.match_face(self.face.point, self.face.normal)?;
+            let f = topo.match_ref(&self.face)?;
             // the stored centre may lie in a hole of the face: only its plane has to agree
             ((self.face.point - topo.faces[f].center).dot(topo.faces[f].normal).abs() <= (topo.bbox.diagonal() * 2e-3).max(1e-3)).then_some(f)
         } else {
-            topo.match_surface(self.face.point, self.face.normal)
+            topo.match_surface_ref(&self.face)
         }
     }
 }
@@ -202,8 +210,78 @@ pub const MATERIALS: [Material; 9] = [
     Material { name: "Nylon (PA6)", e: 2700.0, nu: 0.39, rho: 1140.0, alpha: 8.0e-5, k: 0.25, yield_mpa: 70.0 },
 ];
 
+/// Further materials to choose. (Kept apart: a part's material is recognised by its density
+/// among `MATERIALS`.) For brittle ones `yield_mpa` is the strength in tension.
+pub const MORE_MATERIALS: [Material; 13] = [
+    Material { name: "Vergütungsstahl 42CrMo4", e: 210000.0, nu: 0.30, rho: 7850.0, alpha: 1.2e-5, k: 42.0, yield_mpa: 650.0 },
+    Material { name: "Gusseisen (GJL-250)", e: 110000.0, nu: 0.26, rho: 7200.0, alpha: 1.0e-5, k: 48.0, yield_mpa: 165.0 },
+    Material { name: "Aluminium 7075-T6", e: 71700.0, nu: 0.33, rho: 2810.0, alpha: 2.36e-5, k: 130.0, yield_mpa: 480.0 },
+    Material { name: "Magnesium AZ31", e: 45000.0, nu: 0.35, rho: 1770.0, alpha: 2.6e-5, k: 96.0, yield_mpa: 150.0 },
+    Material { name: "PETG", e: 2100.0, nu: 0.38, rho: 1270.0, alpha: 6.0e-5, k: 0.2, yield_mpa: 48.0 },
+    Material { name: "Polycarbonat (PC)", e: 2350.0, nu: 0.37, rho: 1200.0, alpha: 6.8e-5, k: 0.2, yield_mpa: 60.0 },
+    Material { name: "POM", e: 2900.0, nu: 0.37, rho: 1410.0, alpha: 1.1e-4, k: 0.31, yield_mpa: 65.0 },
+    Material { name: "Polypropylen (PP)", e: 1400.0, nu: 0.42, rho: 905.0, alpha: 1.5e-4, k: 0.22, yield_mpa: 30.0 },
+    Material { name: "TPU 95A", e: 60.0, nu: 0.45, rho: 1210.0, alpha: 1.5e-4, k: 0.2, yield_mpa: 9.0 },
+    Material { name: "CFK (quasi-isotrop)", e: 50000.0, nu: 0.30, rho: 1550.0, alpha: 3.0e-6, k: 5.0, yield_mpa: 400.0 },
+    Material { name: "Holz (Fichte, längs)", e: 11000.0, nu: 0.35, rho: 450.0, alpha: 5.0e-6, k: 0.13, yield_mpa: 35.0 },
+    Material { name: "Glas", e: 70000.0, nu: 0.22, rho: 2500.0, alpha: 9.0e-6, k: 1.0, yield_mpa: 30.0 },
+    Material { name: "Beton (C25/30)", e: 31000.0, nu: 0.20, rho: 2400.0, alpha: 1.0e-5, k: 2.0, yield_mpa: 2.6 },
+];
+
+pub fn all_materials() -> impl Iterator<Item = &'static Material> {
+    MATERIALS.iter().chain(&MORE_MATERIALS)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Group {
+    Metal,
+    Plastic,
+    Other,
+}
+
+impl Group {
+    pub const ALL: [Group; 3] = [Group::Metal, Group::Plastic, Group::Other];
+    pub fn label(self) -> &'static str {
+        match self {
+            Group::Metal => "Metall",
+            Group::Plastic => "Kunststoff",
+            Group::Other => "Andere",
+        }
+    }
+    /// Usual safety factor: plastics creep and vary with printing, the others break suddenly.
+    pub fn safety(self) -> f64 {
+        match self {
+            Group::Metal => 1.5,
+            Group::Plastic => 2.0,
+            Group::Other => 3.0,
+        }
+    }
+}
+
+impl Material {
+    pub fn group(&self) -> Group {
+        match self.name.split(' ').next().unwrap_or_default() {
+            "ABS" | "PLA" | "Nylon" | "PETG" | "Polycarbonat" | "POM" | "Polypropylen" | "TPU" => Group::Plastic,
+            "CFK" | "Holz" | "Glas" | "Beton" => Group::Other,
+            _ => Group::Metal,
+        }
+    }
+
+    /// What the calculation leaves out for this material.
+    pub fn note(&self) -> Option<&'static str> {
+        Some(match self.name.split(' ').next().unwrap_or_default() {
+            "Holz" => "Gilt längs zur Faser. Quer dazu hält Holz nur einen Bruchteil.",
+            "CFK" => "Gilt für Lagen in allen Richtungen, nicht für einzelne Faserrichtungen.",
+            "Glas" | "Beton" | "Gusseisen" => "Sprödes Material: bricht ohne Vorwarnung. Das Ergebnis ist ein Richtwert auf Zug.",
+            "TPU" => "Weiches Material: bei großer Verformung ist das Ergebnis nur ein Richtwert.",
+            _ if self.group() == Group::Plastic => "Werte für volles Material. Gedruckte Teile halten quer zu den Schichten weniger.",
+            _ => return None,
+        })
+    }
+}
+
 pub fn material(name: &str) -> Material {
-    MATERIALS.iter().copied().find(|m| m.name == name).unwrap_or(MATERIALS[0])
+    all_materials().copied().find(|m| m.name == name).unwrap_or(MATERIALS[0])
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -288,11 +366,69 @@ fn default_ref_temp() -> f64 {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransientHeat {
+    pub version: u32,
+    pub initial_c: f64,
+    pub dt_s: f64,
+    pub steps: usize,
+    /// Uniform power per occupied volume. Positive adds heat.
+    pub source_w_m3: f64,
+    /// Only the thermal properties used by the solve are frozen in the document.
+    pub properties: ThermalProperties,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThermalProperties {
+    pub name: String,
+    pub grade: String,
+    pub source: String,
+    pub density_kg_m3: f64,
+    pub conductivity_w_mk: f64,
+    pub specific_heat_j_kgk: f64,
+}
+
+impl ThermalProperties {
+    pub fn from_record(m: &crate::eng::materials::Material) -> Result<Self, String> {
+        crate::eng::materials::validate(m)?;
+        Ok(Self {
+            name: m.name.clone(),
+            grade: m.grade.clone(),
+            source: m.source.clone(),
+            density_kg_m3: m.density,
+            conductivity_w_mk: m.thermal_conductivity.ok_or("Wärmeleitfähigkeit fehlt.")?,
+            specific_heat_j_kgk: m.specific_heat.ok_or("Spezifische Wärmekapazität fehlt.")?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayeredHeat {
+    pub version: u32,
+    pub perfect_contact: bool,
+    pub regions: Vec<HeatRegion>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeatRegion {
+    pub body_id: u64,
+    pub properties: ThermalProperties,
+    pub source_w_m3: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Study {
     pub id: u64,
     pub name: String,
     pub kind: StudyKind,
     pub material: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transient: Option<TransientHeat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layers: Option<LayeredHeat>,
     #[serde(default, skip_serializing_if = "Environment::is_default")]
     pub environment: Environment,
     pub items: Vec<SimItem>,
@@ -312,12 +448,18 @@ pub struct Study {
 
 impl Study {
     pub fn new(id: u64, name: String, kind: StudyKind) -> Study {
+        let transient = (kind == StudyKind::TransientThermal).then(|| {
+            let properties = crate::eng::materials::builtin().iter().find_map(|m| ThermalProperties::from_record(m).ok()).expect("thermal reference material");
+            TransientHeat { version: 1, initial_c: 20.0, dt_s: 1.0, steps: 10, source_w_m3: 0.0, properties }
+        });
         Study {
             id,
             name,
             kind,
             environment: Environment::default(),
-            material: MATERIALS[0].name.into(),
+            material: transient.as_ref().map_or_else(|| MATERIALS[0].name.into(), |t| t.properties.name.clone()),
+            transient,
+            layers: (kind == StudyKind::LayeredThermal).then(|| LayeredHeat { version: 1, perfect_contact: false, regions: vec![] }),
             items: vec![],
             include_thermal: false,
             fluid: FLUIDS[0].name.into(),

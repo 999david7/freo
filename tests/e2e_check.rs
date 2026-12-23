@@ -62,7 +62,7 @@ fn startseite_to_part_to_every_format_and_back() {
     // an imported part saves and reopens with its geometry
     let mut b = App::new(None);
     b.load(d.join("halter.stp"));
-    let p = d.join("halter_import.pfprt");
+    let p = d.join("halter_import.swprt");
     b.path = Some(p.clone());
     b.save(false);
     let mut c = App::new(None);
@@ -103,7 +103,7 @@ fn imported_part_can_be_assembled() {
     write(&a.result, &a.data, Format::Step, &d.join("teil.stp")).unwrap();
     let mut b = App::new(None);
     b.load(d.join("teil.stp"));
-    let part = d.join("teil.pfprt");
+    let part = d.join("teil.swprt");
     b.path = Some(part.clone());
     b.save(false);
     let mut app = App::new(None);
@@ -145,6 +145,7 @@ fn export_dialog_and_drawings() {
     assert_eq!(e.name, "x");
     app.creo.export = None;
     app.new_drawing(&freo::app::drawui::NewDrawing {
+        format: None,
         name: "X".into(),
         size: freo::model::drawing::SheetSize::A3,
         orient: freo::model::drawing::Orientation::Landscape,
@@ -166,10 +167,11 @@ fn new_models_are_saved_into_the_working_directory() {
     app.new_part_named("HALTER");
     add_block(&mut app);
     app.save(false);
-    assert_eq!(app.path.as_deref(), Some(work.join("halter.pfprt").as_path()));
-    assert!(work.join("halter.pfprt").is_file() && !app.dirty);
+    assert_eq!(app.path.as_deref(), Some(work.join("halter.swprt").as_path()));
+    assert!(work.join("halter.swprt").is_file() && !app.dirty);
     // drawing of it
     app.new_drawing(&freo::app::drawui::NewDrawing {
+        format: None,
         name: "HALTER".into(),
         size: freo::model::drawing::SheetSize::A3,
         orient: freo::model::drawing::Orientation::Landscape,
@@ -177,12 +179,12 @@ fn new_models_are_saved_into_the_working_directory() {
         projection: freo::model::drawing::Projection::Third,
     });
     app.save(false);
-    assert!(work.join("halter.pfdrw").is_file());
+    assert!(work.join("halter.swdrw").is_file());
     // assembly
     app.close_drawing();
     app.new_assembly("ASM0001");
     app.save(false);
-    assert!(work.join("asm0001.pfasm").is_file());
+    assert!(work.join("asm0001.swasm").is_file());
     // the export dialog starts there too
     let mut b = App::new(None);
     b.work_dir = work.clone();
@@ -213,11 +215,11 @@ fn folders_can_be_created_and_renamed() {
     // renaming a folder keeps the open model's path pointing at its file
     app.new_part_named("HALTER");
     add_block(&mut app);
-    app.path = Some(sub.join("halter.pfprt"));
+    app.path = Some(sub.join("halter.swprt"));
     app.save(false);
     let renamed = app.apply_name_dialog(&NameDialog { parent: work.clone(), name: "Projekt B".into(), rename: Some(p.clone()), error: None, focus: false }).unwrap();
     assert!(renamed.is_dir() && !p.exists());
-    assert_eq!(app.path.as_deref(), Some(work.join("Projekt B/Teile/halter.pfprt").as_path()));
+    assert_eq!(app.path.as_deref(), Some(work.join("Projekt B/Teile/halter.swprt").as_path()));
     assert!(app.path.as_ref().unwrap().is_file());
 }
 
@@ -231,17 +233,17 @@ fn copy_cut_paste_duplicate_trash_and_put_back() {
     let b = work.join("Projekt B");
     std::fs::create_dir_all(a.join("Teile")).unwrap();
     std::fs::create_dir_all(&b).unwrap();
-    std::fs::write(a.join("Teile/halter.pfprt"), "{}").unwrap();
+    std::fs::write(a.join("Teile/halter.swprt"), "{}").unwrap();
     // duplicate a file and a folder: "… Kopie"
-    app.fs_do(FsAction::Duplicate(a.join("Teile/halter.pfprt")), None);
-    assert!(a.join("Teile/halter Kopie.pfprt").is_file());
+    app.fs_do(FsAction::Duplicate(a.join("Teile/halter.swprt")), None);
+    assert!(a.join("Teile/halter Kopie.swprt").is_file());
     app.fs_do(FsAction::Duplicate(a.join("Teile")), None);
-    assert!(a.join("Teile Kopie/halter.pfprt").is_file());
-    assert_eq!(copy_name(&a.join("Teile"), &a.join("Teile/halter.pfprt")).file_name().unwrap(), "halter Kopie 2.pfprt");
+    assert!(a.join("Teile Kopie/halter.swprt").is_file());
+    assert_eq!(copy_name(&a.join("Teile"), &a.join("Teile/halter.swprt")).file_name().unwrap(), "halter Kopie 2.swprt");
     // copy a folder into another one
     app.fs_do(FsAction::Copy(a.join("Teile")), None);
     app.fs_do(FsAction::Paste(b.clone()), None);
-    assert!(b.join("Teile/halter.pfprt").is_file() && a.join("Teile").is_dir());
+    assert!(b.join("Teile/halter.swprt").is_file() && a.join("Teile").is_dir());
     // a folder cannot be pasted into itself
     app.fs_do(FsAction::Copy(a.clone()), None);
     app.fs_do(FsAction::Paste(a.join("Teile")), None);
@@ -249,12 +251,12 @@ fn copy_cut_paste_duplicate_trash_and_put_back() {
     // cut + paste moves, and the open model follows its file
     app.new_part_named("HALTER");
     add_block(&mut app);
-    app.path = Some(a.join("Teile Kopie/halter.pfprt"));
+    app.path = Some(a.join("Teile Kopie/halter.swprt"));
     app.save(false);
     app.fs_do(FsAction::Cut(a.join("Teile Kopie")), None);
     app.fs_do(FsAction::Paste(b.clone()), None);
     assert!(!a.join("Teile Kopie").exists() && b.join("Teile Kopie").is_dir());
-    assert_eq!(app.path.as_deref(), Some(b.join("Teile Kopie/halter.pfprt").as_path()));
+    assert_eq!(app.path.as_deref(), Some(b.join("Teile Kopie/halter.swprt").as_path()));
     assert!(app.creo.fs.clip.is_none(), "a cut is used up by pasting");
     // Papierkorb and Zurücklegen (macOS only)
     if cfg!(target_os = "macos") {
@@ -263,7 +265,7 @@ fn copy_cut_paste_duplicate_trash_and_put_back() {
         assert!(!b.join("Teile").exists());
         assert_eq!(app.browser_dir, b, "a browser showing the deleted folder moves up");
         app.fs_do(FsAction::PutBack, None);
-        assert!(b.join("Teile/halter.pfprt").is_file());
+        assert!(b.join("Teile/halter.swprt").is_file());
         assert!(app.creo.fs.trashed.is_none());
     }
 }
@@ -299,7 +301,7 @@ fn own_explorer_for_working_directory_and_save_as() {
     assert_eq!(b.dir, projekte.join("Halter"), "starts in the Arbeitsverzeichnis");
     b.name = "halter_v2".into();
     let t = b.target().unwrap();
-    assert!(t.ends_with("halter_v2.pfprt"), "extension added: {}", t.display());
+    assert!(t.ends_with("halter_v2.swprt"), "extension added: {}", t.display());
     let purpose = b.purpose.clone();
     app.creo.browser = None;
     app.finish_browse(purpose, t.clone(), false);

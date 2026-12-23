@@ -637,6 +637,12 @@ mod tests {
     #[test]
     fn thai_marks_stack_in_an_installed_font() {
         let Some(face) = thai_face() else { return };
+        // Mark-to-mark positioning lives in the OpenType GPOS table. macOS's own Thai faces
+        // position marks through Apple's AAT tables instead, which the shaper does not read.
+        let has_gpos = face.font().is_some_and(|f| f.table_data(skrifa::raw::types::Tag::new(b"GPOS")).is_some());
+        if !has_gpos {
+            return;
+        }
         let shape = |s: &str| ttf::shape(&face, s, 1.0, 1.0, 0.0).expect("the face parses");
         // Thanthakhat over sara i (ดิ์) sits above the vowel, higher than over the bare consonant
         // (ด์): the font's mark-to-mark positioning. One glyph per character drew both marks at

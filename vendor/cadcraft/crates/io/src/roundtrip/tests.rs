@@ -398,7 +398,6 @@ fn read_census_reports_entities_the_reader_left_out() {
 #[test]
 fn dxf_round_trip_of_plain_geometry_is_lossless() {
     use corpus::{Format, round_trip};
-    crate::dwg_worker::allow_in_process();
     let mut d = drawing();
     // What the comparator should see in a round trip: the drawing as read from its own DXF.
     d = crate::read(crate::write(&d, "a.dxf").unwrap().as_slice(), "a.dxf").unwrap();
@@ -408,21 +407,12 @@ fn dxf_round_trip_of_plain_geometry_is_lossless() {
     for cat in core {
         assert_eq!(r.comparison.tally(cat), Tally::default(), "{cat:?}: {:#?}", r.comparison.differences);
     }
-    let dwg = round_trip(&d, Format::Dxf, Format::Dwg, &Options::default(), None);
-    assert!(dwg.save_error.is_none() && dwg.reopen_error.is_none(), "{dwg:#?}");
-    assert!(dwg.saved_bytes > 0);
-    // Through DWG, only the custom-class entity is lost (gap FF1: acadrust drops other programs'
-    // entities without DWG data of their own) — and the comparator says so.
-    let lost: Vec<&str> = dwg.comparison.differences.iter().filter(|d| d.category == Category::Count).map(|d| d.place.as_str()).collect();
-    assert_eq!(lost, ["Model ACME_WIDGET"], "{:#?}", dwg.comparison.differences);
-    assert_eq!(dwg.comparison.tally(Category::Geometry), Tally::default(), "{:#?}", dwg.comparison.differences);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn hostile_files_are_reported_not_crashed() {
     use corpus::{CorpusOptions, check_bytes};
-    crate::dwg_worker::allow_in_process();
     let opts = CorpusOptions::default();
     for (bytes, name) in [
         (&b""[..], "empty.dxf"),
@@ -444,7 +434,6 @@ fn hostile_files_are_reported_not_crashed() {
 #[test]
 fn report_renders_as_markdown_and_json() {
     use corpus::{CorpusOptions, CorpusReport, check_bytes};
-    crate::dwg_worker::allow_in_process();
     let d = drawing();
     let dxf = crate::write(&d, "a.dxf").unwrap();
     let opts = CorpusOptions::default();
@@ -505,7 +494,6 @@ fn corpus_round_trip_report() {
         eprintln!("CADCRAFT_CORPUS_DIR is not set: corpus round trip skipped");
         return;
     };
-    crate::dwg_worker::allow_in_process();
     let out = std::env::var_os("CADCRAFT_CORPUS_REPORT").map_or_else(|| dir.join("report"), std::path::PathBuf::from);
     let files = corpus::corpus_files(&dir, std::slice::from_ref(&out));
     let report = corpus::run(&dir, &files, &corpus::CorpusOptions::default(), &mut |i, n, rel| eprintln!("[{}/{n}] {rel}", i + 1));
@@ -515,61 +503,4 @@ fn corpus_round_trip_report() {
         let failed = report.strict_failures();
         assert!(failed.is_empty(), "corpus failures:\n{}", failed.join("\n"));
     }
-}
-
-/// A type the DWG writer can't write is reported as lost on save, per type: in the route's
-/// `not_written`, on the lost entity rows, in the Markdown and as a strict failure. A type it
-/// writes (OLE2FRAME, kept by CADCraft without modelling it) is none of these.
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn types_the_dwg_writer_cannot_write_are_reported_lost() {
-    use corpus::{CorpusReport, FileReport, Format, round_trip};
-    crate::dwg_worker::allow_in_process();
-    let unknown = |t: &str, tags: Vec<RawTag>| EntityKind::Unknown(Unknown { dxf_type: t.into(), tags, graphics: Vec::new() });
-    let mut d = Drawing::new_metric();
-    let widget = vec![tag(100, "AcDbEntity"), tag(100, "AcmeWidget"), tag(10, "1.0"), tag(20, "2.0"), tag(30, "0.0")];
-    d.add(&Space::Model, Common::default(), unknown("ACME_WIDGET", widget.clone())).unwrap();
-    d.add(&Space::Model, Common::default(), unknown("ACME_WIDGET", widget)).unwrap();
-    // Its data has no DWG wrapper, which is where a DWG keeps the corners: the reader's defaults.
-    let ole = ["100", "AcDbEntity", "8", "0", "100", "AcDbOle2Frame", "70", "2", "10", "1.0", "20", "1.0", "30", "0.0", "11", "0.0", "21", "0.0"]
-        .chunks(2)
-        .map(|g| tag(g[0].parse().unwrap(), g[1]))
-        .chain(
-            ["31", "0.0", "71", "2", "72", "0", "73", "0", "90", "4", "310", "C0FFEE00", "1", "OLE"]
-                .chunks(2)
-                .map(|g| tag(g[0].parse().unwrap(), g[1])),
-        )
-        .collect();
-    d.add(&Space::Model, Common::default(), unknown("OLE2FRAME", ole)).unwrap();
-    let d = crate::read(&crate::write(&d, "a.dxf").unwrap(), "a.dxf").unwrap();
-
-    let r = round_trip(&d, Format::Dxf, Format::Dwg, &Options::default(), None);
-    assert!(r.ok(), "{r:#?}");
-    assert_eq!(r.not_written, [("ACME_WIDGET".to_string(), 2)].into_iter().collect());
-    let lost: Vec<&Difference> = r.comparison.differences.iter().filter(|x| x.category == Category::Count && x.change == Change::Lost).collect();
-    assert_eq!(lost.len(), 1, "{lost:#?}");
-    assert!(lost[0].place.ends_with("ACME_WIDGET") && lost[0].detail.contains("not written: the DWG writer can't write ACME_WIDGET"), "{lost:#?}");
-    // The OLE2FRAME is written (only the CLASS record AutoCAD's files have is added).
-    assert!(
-        !r.comparison.differences.iter().any(|x| x.category != Category::Class && x.place.contains("OLE2FRAME")),
-        "{:#?}",
-        r.comparison.differences
-    );
-    assert!(!r.lossless());
-
-    let report =
-        CorpusReport { files: vec![FileReport { path: "a.dxf".into(), routes: vec![r], ..FileReport::default() }], ..CorpusReport::default() };
-    assert_eq!(report.strict_failures(), ["a.dxf (dxf → dwg): lost on save, not written: 2 ACME_WIDGET"]);
-    let md = report.to_markdown();
-    assert!(md.contains("- **Lost on save** (records a writer can't write): 2 ACME_WIDGET (dxf → dwg)"), "{md}");
-    assert!(md.contains("| dxf → dwg | ok | ok | **2** |"), "{md}");
-    assert!(md.contains("- **Lost on save**, not written (the writer can't write these types): 2 ACME_WIDGET"), "{md}");
-
-    // DXF keeps everything: nothing lost on save, nothing to fail on.
-    let r = round_trip(&d, Format::Dxf, Format::Dxf, &Options::default(), None);
-    assert!(r.not_written.is_empty());
-    let report =
-        CorpusReport { files: vec![FileReport { path: "a.dxf".into(), routes: vec![r], ..FileReport::default() }], ..CorpusReport::default() };
-    assert!(report.strict_failures().is_empty());
-    assert!(report.to_markdown().contains("- Lost on save (records a writer can't write): none"));
 }

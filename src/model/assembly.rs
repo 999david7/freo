@@ -337,11 +337,11 @@ pub fn local_geo(r: &AsmRef, part: &RegenResult) -> Option<Geo> {
     match *r {
         AsmRef::AsmPlane(_) => None,
         AsmRef::Surface { face, planar: true, .. } => {
-            let f = t.match_face(face.point, face.normal)?;
+            let f = t.match_ref(&face)?;
             Some(Geo::Plane { p: t.faces[f].center, n: t.faces[f].normal })
         }
         AsmRef::Surface { face, planar: false, .. } => {
-            let f = t.match_surface(face.point, face.normal)?;
+            let f = t.match_surface_ref(&face)?;
             let (p, d, _) = t.surface_axis(f)?;
             Some(Geo::Line { p, d })
         }
@@ -349,7 +349,7 @@ pub fn local_geo(r: &AsmRef, part: &RegenResult) -> Option<Geo> {
         AsmRef::Axis { id, .. } => part.axis(id).map(|a| Geo::Line { p: a.point, d: a.dir }),
         AsmRef::Point { id, .. } => part.points.iter().find(|q| q.id == id).map(|q| Geo::Point(q.p)),
         AsmRef::Contact { face, point, .. } => {
-            let plane = &t.faces[t.match_face(face.point, face.normal)?];
+            let plane = &t.faces[t.match_ref(&face)?];
             Some(Geo::Point(point + plane.normal * (plane.center - point).dot(plane.normal)))
         }
         AsmRef::Edge { a, b, .. } => Some(Geo::Line { p: a, d: safe_norm(b - a, V3::X) }),
@@ -1189,6 +1189,80 @@ pub fn interference(asm: &AssemblyData, res: &AsmResult) -> Vec<(u64, u64, f64)>
     out
 }
 
+/// A curve where the surfaces of two interfering components cross: the boundary of their
+/// common volume, traced on the exact surfaces (`kernel::ssi`).
+#[derive(Clone, Debug)]
+pub struct InterferenceCurve {
+    pub a: u64,
+    pub b: u64,
+    /// points in assembly coordinates (solved, unexploded); closed curves repeat the first
+    pub pts: Vec<V3>,
+    pub closed: bool,
+    /// line, circle, ellipse or spline (the exact geometry found), or polyline
+    pub kind: &'static str,
+    pub length: f64,
+}
+
+/// The exact curves where the surfaces of components `a` and `b` cross (empty when they only
+/// touch or are apart, or have no exact faces where they meet).
+pub fn interference_curves(asm: &AssemblyData, res: &AsmResult, a: u64, b: u64) -> Vec<InterferenceCurve> {
+    let placed = |id: u64| {
+        let c = asm.components.iter().find(|c| c.id == id)?;
+        let part = res.parts.get(&c.part)?;
+        let x = res.placements.get(&id)?.xform();
+        Some((super::exact_faces::PlacedPart::new(part, &x), part.topo.bbox.diagonal()))
+    };
+    let (Some((pa, sa)), Some((pb, sb))) = (placed(a), placed(b)) else { return vec![] };
+    let tol = 1e-6 * (1.0 + sa.max(sb));
+    super::exact_faces::crossing_curves(&pa, &pb, tol)
+        .into_iter()
+        .map(|c| InterferenceCurve { a, b, length: c.length(), kind: c.geom.as_ref().map_or("polyline", |g| g.kind()), closed: c.closed, pts: c.pts })
+        .collect()
+}
+
+/// Clearance between two components: the smallest distance between their surfaces and the
+/// closest points (assembly coordinates).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Clearance {
+    pub a: u64,
+    pub b: u64,
+    pub gap: f64,
+    pub pa: V3,
+    pub pb: V3,
+}
+
+/// Pairs of components closer than `limit` (mm) but not interfering, closest first. Exact
+/// triangle distances on the tessellated solids (chord error of curved faces applies).
+pub fn clearance(asm: &AssemblyData, res: &AsmResult, limit: f64) -> Vec<Clearance> {
+    let comps: Vec<&Component> = asm.components.iter().filter(|c| !c.suppressed && res.placements.contains_key(&c.id)).collect();
+    let geo: Vec<(crate::kernel::bvh::TriangleTree, BBox)> = comps
+        .iter()
+        .map(|c| {
+            let p = world_polys(c, res);
+            let b = csg::bbox(&p);
+            (crate::kernel::bvh::TriangleTree::from_polygons(&p), b)
+        })
+        .collect();
+    let mut out = vec![];
+    for i in 0..comps.len() {
+        for j in i + 1..comps.len() {
+            if geo[i].0.tris.is_empty() || geo[j].0.tris.is_empty() {
+                continue;
+            }
+            if crate::kernel::bvh::box_box_distance(&geo[i].1, &geo[j].1) >= limit {
+                continue;
+            }
+            if let Some((d, pa, pb)) = geo[i].0.min_distance(&geo[j].0) {
+                if d > 0.0 && d < limit {
+                    out.push(Clearance { a: comps[i].id, b: comps[j].id, gap: d, pa, pb });
+                }
+            }
+        }
+    }
+    out.sort_by(|x, y| x.gap.total_cmp(&y.gap));
+    out
+}
+
 #[derive(Clone, Debug)]
 pub struct BomRow {
     pub part: String,
@@ -1237,7 +1311,7 @@ pub fn ref_name(r: &AsmRef, asm: &AssemblyData, editing: Option<&Component>, res
     match *r {
         AsmRef::AsmPlane(id) => asm.skeleton.feature(id).map(|f| f.name.clone()).unwrap_or("BG-Bezug".into()),
         AsmRef::Surface { face, planar, .. } => {
-            let f = pres.and_then(|r| if planar { r.topo.match_face(face.point, face.normal) } else { r.topo.match_surface(face.point, face.normal) });
+            let f = pres.and_then(|r| if planar { r.topo.match_ref(&face) } else { r.topo.match_surface_ref(&face) });
             let feat = f.and_then(|f| pres.map(|r| r.topo.face_tag(f))).and_then(feat_of).unwrap_or_default();
             format!("Fläche:{}:{}", feat, part_name)
         }
@@ -1248,3 +1322,25 @@ pub fn ref_name(r: &AsmRef, asm: &AssemblyData, editing: Option<&Component>, res
         AsmRef::Edge { .. } => format!("Kante:{}", part_name),
     }
 }
+
+/// The components of an assembly result fused into one solid (bonded contact): every body is
+/// united with the others, and each (component, face tag) pair gets a tag of its own so faces
+/// of different components stay apart while the solid welds into one mesh. Used where an
+/// assembly is treated as one part (Formenbau, Live-Simulation).
+pub fn bonded_solid(polys: &[CPolygon]) -> Vec<CPolygon> {
+    let mut bodies: std::collections::BTreeMap<u32, Vec<CPolygon>> = Default::default();
+    for p in polys {
+        bodies.entry(p.tag >> BODY_SHIFT).or_default().push(p.clone());
+    }
+    let mut remap: HashMap<u32, u32> = HashMap::new();
+    let mut fused: Vec<CPolygon> = vec![];
+    for (_, mut b) in bodies {
+        for p in &mut b {
+            let n = remap.len() as u32 + 1;
+            p.tag = *remap.entry(p.tag).or_insert(n);
+        }
+        fused = if fused.is_empty() { b } else { csg::union(&fused, &b) };
+    }
+    fused
+}
+

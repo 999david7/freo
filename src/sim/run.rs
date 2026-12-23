@@ -18,6 +18,7 @@ pub struct SimInput {
 }
 
 /// A result quantity sampled at every vertex of the display surface.
+#[derive(Clone)]
 pub struct Field {
     pub name: String,
     pub unit: String,
@@ -48,6 +49,7 @@ impl Field {
 }
 
 /// Displacement of the display surface and its edges (mm; mode shapes are scaled to 1).
+#[derive(Clone)]
 pub struct DispSet {
     pub d: Vec<[f32; 3]>,
     pub edge_d: Vec<[f32; 3]>,
@@ -64,7 +66,10 @@ pub struct Surface {
     pub edges: Vec<[f32; 3]>,
 }
 
+#[derive(Clone)]
 pub struct SimOutput {
+    pub layer_report: Option<super::layers::Report>,
+    pub thermal_history: Option<super::transient::History>,
     pub kind: StudyKind,
     pub surface: Arc<Surface>,
     pub fields: Vec<Field>,
@@ -101,12 +106,16 @@ impl Shared {
 
 /// Starts the study on its own thread.
 pub fn spawn(input: SimInput) -> Arc<Shared> {
+    spawn_with_bodies(input, None)
+}
+
+pub fn spawn_with_bodies(input: SimInput, bodies: Option<super::layers::Bodies>) -> Arc<Shared> {
     let sh =
         Arc::new(Shared { progress: AtomicU32::new(0), cancel: AtomicBool::new(false), stage: Mutex::new("Vernetzen".into()), partial: Mutex::new(None), done: Mutex::new(None) });
     let s2 = sh.clone();
     std::thread::spawn(move || {
         let t0 = std::time::Instant::now();
-        let r = run(&input, &s2).map(|mut o| {
+        let r = run(&input, &s2, bodies.as_ref()).map(|mut o| {
             o.seconds = t0.elapsed().as_secs_f64();
             o
         });
@@ -117,9 +126,13 @@ pub fn spawn(input: SimInput) -> Arc<Shared> {
 
 /// Runs the study on the calling thread (tests, MCP).
 pub fn run_blocking(input: &SimInput) -> Result<SimOutput, String> {
+    run_with_bodies(input, None)
+}
+
+pub fn run_with_bodies(input: &SimInput, bodies: Option<&super::layers::Bodies>) -> Result<SimOutput, String> {
     let sh = Shared { progress: AtomicU32::new(0), cancel: AtomicBool::new(false), stage: Mutex::new(String::new()), partial: Mutex::new(None), done: Mutex::new(None) };
     let start = std::time::Instant::now();
-    let mut out = run(input, &sh)?;
+    let mut out = run(input, &sh, bodies)?;
     out.seconds = start.elapsed().as_secs_f64();
     Ok(out)
 }
@@ -135,6 +148,7 @@ pub fn budget(kind: StudyKind, fidelity: f32) -> usize {
     // the original finest geometric resolution for thin and curved features.
     let (quick, mid, finest): (f64, f64, f64) = match kind {
         StudyKind::Structural | StudyKind::RealWorld => (500.0, 3162.0, 140_000.0),
+        StudyKind::TransientThermal | StudyKind::LayeredThermal => (500.0, 2500.0, 50_000.0),
         StudyKind::Thermal => (1100.0, 6957.0, 320_000.0),
         StudyKind::Modal => (360.0, 1764.0, 60_000.0),
         StudyKind::Fluid => unreachable!(),
@@ -163,7 +177,11 @@ fn f3(v: V3) -> [f32; 3] {
 }
 
 /// Fine triangles and edge pieces of the part (no edge longer than `max_edge`).
-pub fn build_surface(topo: &Topology, mut max_edge: f64) -> (Surface, Vec<V3>, Vec<V3>, Vec<V3>) {
+pub fn build_surface(topo: &Topology, max_edge: f64) -> (Surface, Vec<V3>, Vec<V3>, Vec<V3>) {
+    build_surface_where(topo, max_edge, |_| true)
+}
+
+fn build_surface_where(topo: &Topology, mut max_edge: f64, include: impl Fn(usize) -> bool) -> (Surface, Vec<V3>, Vec<V3>, Vec<V3>) {
     fn split(p: [V3; 3], n: [V3; 3], max2: f64, depth: u32, out: &mut Surface, exact: &mut Vec<V3>) {
         let l = [(p[1] - p[0]).length_squared(), (p[2] - p[1]).length_squared(), (p[0] - p[2]).length_squared()];
         let k = if l[0] >= l[1] && l[0] >= l[2] {
@@ -194,6 +212,9 @@ pub fn build_surface(topo: &Topology, mut max_edge: f64) -> (Surface, Vec<V3>, V
     let mut exact = vec![];
     let mut exact_edges = vec![];
     for (pi, p) in topo.polys.iter().enumerate() {
+        if !include(pi) {
+            continue;
+        }
         for k in 1..p.len() - 1 {
             let before = s.pos.len();
             split(
@@ -287,8 +308,8 @@ pub(crate) fn item_faces(topo: &Topology, it: &SimItem) -> Result<Vec<usize>, St
     Ok(ids)
 }
 
-fn thermal_input(mesh: &Mesh, topo: &Topology, study: &Study, mat: &Material) -> Result<ThermalIn, String> {
-    let mut inp = ThermalIn { k: mat.k * 1e-3, ..Default::default() };
+pub(super) fn thermal_input(mesh: &Mesh, topo: &Topology, study: &Study, conductivity_w_mk: f64) -> Result<ThermalIn, String> {
+    let mut inp = ThermalIn { k: conductivity_w_mk * 1e-3, ..Default::default() };
     for it in study.items.iter().filter(|i| i.kind.is_thermal()) {
         let map = mesh.map_faces(topo, &item_faces(topo, it)?, it.kind == ItemKind::Convection)?;
         let wsum: f64 = map.nodes.iter().map(|n| n.1).sum::<f64>().max(1e-300);
@@ -472,7 +493,7 @@ fn thermal_results(sampler: &Sampler, r: fea::ThermalOut, disp: Option<usize>, o
     vec![("temperatur_C", r.t), ("waermefluss_kW_m2", q)]
 }
 
-fn run(input: &SimInput, sh: &Shared) -> Result<SimOutput, String> {
+pub(crate) fn run(input: &SimInput, sh: &Shared, bodies: Option<&super::layers::Bodies>) -> Result<SimOutput, String> {
     let (topo, study) = (&*input.topo, &input.study);
     let ctl = Ctl { cancel: &sh.cancel, progress: &sh.progress };
     if !input.fidelity.is_finite()
@@ -481,23 +502,58 @@ fn run(input: &SimInput, sh: &Shared) -> Result<SimOutput, String> {
     {
         return Err("Ungültiger Zahlenwert in der Studie.".into());
     }
-    if study.kind != StudyKind::Fluid && !MATERIALS.iter().any(|m| m.name == study.material) {
+    if study.layers.is_some() != (study.kind == StudyKind::LayeredThermal) {
+        return Err("Studientyp und Schichtdaten stimmen nicht überein.".into());
+    }
+    if study.transient.is_some() != (study.kind == StudyKind::TransientThermal) {
+        return Err("Studientyp und Zeitdaten stimmen nicht überein.".into());
+    }
+    let transient = if let Some(t) = &study.transient {
+        super::transient::check_solid(topo)?;
+        if study.items.iter().any(|i| !i.kind.is_thermal()) || !(0.0..=1.0).contains(&input.fidelity) {
+            return Err("Unzulässige Last oder Netzauflösung für die instationäre Wärmeleitung.".into());
+        }
+        Some((t, super::transient::TimeInput::from_study(t, &study.material)?))
+    } else {
+        None
+    };
+    if transient.is_none() && study.layers.is_none() && study.kind != StudyKind::Fluid && !all_materials().any(|m| m.name == study.material) {
         return Err(format!("Unbekanntes Material: {}", study.material));
     }
-    let mat = material(&study.material);
+
     let mut warnings = vec![];
     let mut summary: Vec<(String, String)> = vec![];
     if study.kind == StudyKind::Fluid {
         return run_fluid(input, sh, &ctl);
     }
     sh.stage("Vernetzen");
-    let mesh = Mesh::build(topo, budget(study.kind, input.fidelity))?;
+    ctl.check()?;
+    let target = budget(study.kind, input.fidelity);
+    let fitted = if study.kind == StudyKind::LayeredThermal {
+        Some(super::layers::fit(input, bodies.ok_or("Schichtwärme benötigt ein natives Mehrkörperteil.")?, target, &ctl)?)
+    } else {
+        None
+    };
+    let ordinary;
+    let mesh = match &fitted {
+        Some(stack) => &stack.mesh,
+        None => {
+            ordinary = Mesh::build(topo, target)?;
+            &ordinary
+        }
+    };
+    ctl.check()?;
     ctl.set(0.03);
-    let (surface, face_n, exact, edges) = build_surface(topo, mesh.grid.h.min_element());
-    let sampler = Sampler::new(&mesh, &exact, &edges, &face_n);
-    summary.push(("Material".into(), mat.name.into()));
-    mesh_info(&mesh, topo, &mut summary, &mut warnings);
+    // A native part still has two CAD faces at every contact. Neither is an exterior mesh face.
+    let (surface, face_n, exact, edges) = build_surface_where(topo, mesh.grid.h.min_element(), |pi| fitted.as_ref().is_none_or(|stack| stack.exterior(topo, pi)));
+    let sampler = Sampler::new(mesh, &exact, &edges, &face_n);
+    if fitted.is_none() {
+        summary.push(("Material".into(), study.material.clone()));
+    }
+    mesh_info(mesh, topo, &mut summary, &mut warnings);
     let mut out = SimOutput {
+        layer_report: None,
+        thermal_history: None,
         kind: study.kind,
         surface: Arc::new(surface),
         fields: vec![],
@@ -513,11 +569,12 @@ fn run(input: &SimInput, sh: &Shared) -> Result<SimOutput, String> {
 
     match study.kind {
         StudyKind::RealWorld => {
+            let mat = material(&study.material);
             if let Some(it) = study.items.iter().find(|i| !i.kind.fits(study.kind, true)) {
                 return Err(format!("{}: Diese Randbedingung wird in Real World über die Umgebung vorgegeben.", it.name));
             }
             let mut mechanics = struct_input(&mesh, topo, study, &mat)?;
-            let thermal = thermal_input(&mesh, topo, study, &mat)?;
+            let thermal = thermal_input(&mesh, topo, study, mat.k)?;
             let world = super::world::solve(
                 &mesh,
                 topo,
@@ -560,11 +617,12 @@ fn run(input: &SimInput, sh: &Shared) -> Result<SimOutput, String> {
             out.table = node_table(&mesh, &cols);
         }
         StudyKind::Structural => {
+            let mat = material(&study.material);
             let mut inp = struct_input(&mesh, topo, study, &mat)?;
             let mut temp = None;
             if study.include_thermal && study.items.iter().any(|i| i.kind.is_thermal()) {
                 sh.stage("Temperaturfeld lösen");
-                let t = fea::solve_thermal(&mesh, &thermal_input(&mesh, topo, study, &mat)?, &ctl, (0.03, 0.2))?;
+                let t = fea::solve_thermal(&mesh, &thermal_input(&mesh, topo, study, mat.k)?, &ctl, (0.03, 0.2))?;
                 inp.dtemp = Some(t.t.iter().map(|v| v - study.ref_temp).collect());
                 temp = Some(t.t);
             }
@@ -586,14 +644,77 @@ fn run(input: &SimInput, sh: &Shared) -> Result<SimOutput, String> {
             }
             out.table = node_table(&mesh, &cols);
         }
+        StudyKind::TransientThermal => {
+            let (t, time) = transient.ok_or("Zeitdaten fehlen.")?;
+            let props = &t.properties;
+            let load = thermal_input(&mesh, topo, study, props.conductivity_w_mk)?;
+            sh.stage("Wärmekapazität und Wärmeleitung assemblieren");
+            let initial = vec![t.initial_c; mesh.nodes.len()];
+            let (r, history) = super::transient::solve(&mesh, &load, time, &initial, &ctl, |step| {
+                sh.stage(&format!("t = {} s, Restfehler {:.2e}", fmt(step.time_s), step.relative_residual));
+            })?;
+            let last = history.steps.last().ok_or("Kein Zeitschritt berechnet.")?;
+            summary.extend([
+                ("Verfahren".into(), "Q2, impliziter Euler, CPU f64".into()),
+                ("Status".into(), "Gleichungssysteme konvergiert, keine experimentelle Validierung".into()),
+                ("Kennwerte".into(), format!("ρ = {} kg/m³, c = {} J/(kg·K), λ = {} W/(m·K)", props.density_kg_m3, props.specific_heat_j_kgk, props.conductivity_w_mk)),
+                ("Werkstoffquelle".into(), props.source.clone()),
+                ("Anfangstemperatur".into(), format!("{} °C", t.initial_c)),
+                ("Endzeit".into(), format!("{} s ({} × {} s)", last.time_s, time.steps, time.dt_s)),
+                ("Volumenquelle".into(), format!("{} W/m³, gesamt {} W", t.source_w_m3, fmt(history.source_w))),
+                ("Speicherleistung am Ende".into(), format!("{} W", fmt(last.storage_w))),
+                ("Volumenmittel am Ende".into(), format!("{} °C", fmt(last.mean_c))),
+                ("Größter Bilanzfehler".into(), format!("{:.3e} W", history.steps.iter().map(|s| s.imbalance_w.abs()).fold(0.0, f64::max))),
+            ]);
+            warnings.push(
+                "Konstante Kennwerte und Lasten. Gültigkeitsbereich, Netz und Zeitschritt prüfen. Oberflächenwerte sind interpoliert, Wärmefluss ist knotengemittelt.".into(),
+            );
+            let flux_components =
+                ["qx_kW_m2", "qy_kW_m2", "qz_kW_m2"].into_iter().enumerate().map(|(a, key)| (key, r.flux.iter().map(|q| 1e3 * q[a]).collect::<Vec<_>>())).collect::<Vec<_>>();
+            let mut cols = thermal_results(&sampler, r, None, &mut out, &mut summary);
+            cols.push(("zeit_s", vec![last.time_s; mesh.nodes.len()]));
+            cols.extend(flux_components);
+            out.table = node_table(&mesh, &cols);
+            if out.fields.iter().any(|f| f.vals.iter().any(|v| !v.is_finite())) {
+                return Err("Ergebnis außerhalb des Darstellungsbereichs.".into());
+            }
+            out.thermal_history = Some(history);
+        }
+        StudyKind::LayeredThermal => {
+            sh.stage("Wärmeleitung in Schichten lösen");
+            let (r, report) = fitted.as_ref().ok_or("Schichtnetz fehlt.")?.solve(input, &ctl)?;
+            summary.push(("Kontakt".into(), format!("Ideal, Richtung +{}", report.axis)));
+            summary.push(("Wärmeströme je Grenze".into(), "Austritt / Eintritt in Achsrichtung".into()));
+            for region in &report.regions {
+                let p = &study.layers.as_ref().unwrap().regions.iter().find(|r| r.body_id == region.body_id).unwrap().properties;
+                summary.push((format!("Körper-ID {}", region.body_id), format!("{} · {} W/(m·K) · {} W", p.name, fmt(p.conductivity_w_mk), fmt(region.source_w))));
+            }
+            for face in &report.interfaces {
+                let [a, b] = face.bodies;
+                summary.push((format!("Grenze {a} → {b}"), format!("Ø {} °C · {} / {} W", fmt(face.mean_c), fmt(face.power_from_low_w), fmt(face.power_into_high_w))));
+                if (face.power_from_low_w - face.power_into_high_w).abs() > 1e-6 * (1.0 + face.power_from_low_w.abs() + face.power_into_high_w.abs()) {
+                    warnings.push(format!("Abweichende einseitige Wärmeströme an Grenze {a} → {b}. Netz verfeinern."));
+                }
+            }
+            summary.push(("Bilanzfehler".into(), format!("{:.3e} W", report.imbalance_w)));
+            let cols = thermal_results(&sampler, r, None, &mut out, &mut summary);
+            if out.fields.iter().any(|f| f.vals.is_empty() || f.vals.iter().any(|v| !v.is_finite())) {
+                return Err("Die Außenfläche konnte nicht vollständig ausgewertet werden.".into());
+            }
+            out.fields[1].name = "Wärmefluss (Knotenmittel)".into();
+            out.table = node_table(mesh, &cols);
+            out.layer_report = Some(report);
+        }
         StudyKind::Thermal => {
+            let mat = material(&study.material);
             sh.stage("Temperaturfeld lösen");
-            let r = fea::solve_thermal(&mesh, &thermal_input(&mesh, topo, study, &mat)?, &ctl, (0.05, 0.9))?;
+            let r = fea::solve_thermal(&mesh, &thermal_input(&mesh, topo, study, mat.k)?, &ctl, (0.05, 0.9))?;
             sh.stage("Ergebnisse aufbereiten");
             let cols = thermal_results(&sampler, r, None, &mut out, &mut summary);
             out.table = node_table(&mesh, &cols);
         }
         StudyKind::Modal => {
+            let mat = material(&study.material);
             sh.stage("Eigenfrequenzen lösen");
             let inp = struct_input(&mesh, topo, study, &mat)?;
             let modes = fea::solve_modal(&mesh, &inp, study.modes.clamp(1, 10), &ctl)?;
@@ -615,6 +736,7 @@ fn run(input: &SimInput, sh: &Shared) -> Result<SimOutput, String> {
         }
         StudyKind::Fluid => unreachable!(),
     }
+    ctl.check()?;
     ctl.set(1.0);
     out.summary = summary;
     out.warnings = warnings;
@@ -744,6 +866,8 @@ fn run_fluid(input: &SimInput, sh: &Shared, ctl: &Ctl) -> Result<SimOutput, Stri
             }
         }
         SimOutput {
+            layer_report: None,
+            thermal_history: None,
             kind: StudyKind::Fluid,
             surface: surface.clone(),
             fields,

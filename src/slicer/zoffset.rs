@@ -236,7 +236,7 @@ pub fn test_print(s: &Settings, offsets: &[f64]) -> (Plan, String) {
         for (role, reg) in [(Role::OuterWall, &outer), (Role::InnerWall, &inner)] {
             for sh in reg {
                 for c in sh {
-                    paths.push(Path { role, pts: c.clone(), closed: true, width: w, height: h, flow: 1.0, speed: q.first_layer_speed, accel, spiral: false });
+                    paths.push(Path { role, pts: c.clone(), closed: true, width: w, height: h, flow: 1.0, speed: q.first_layer_speed, accel, spiral: false, ext: Default::default() });
                 }
             }
         }
@@ -244,14 +244,14 @@ pub fn test_print(s: &Settings, offsets: &[f64]) -> (Plan, String) {
         let lines: Vec<Line> = infill::monotonic_order(infill::parallel_centred(&fill, 45.0, sp), 45.0).into_iter().map(Line::open).collect();
         for l in lines {
             if l.pts.len() >= 2 {
-                paths.push(Path { role: Role::BottomSurface, pts: l.pts, closed: false, width: w, height: h, flow: 1.0, speed: q.first_layer_infill_speed, accel, spiral: false });
+                paths.push(Path { role: Role::BottomSurface, pts: l.pts, closed: false, width: w, height: h, flow: 1.0, speed: q.first_layer_infill_speed, accel, spiral: false, ext: Default::default() });
             }
         }
         layers.push(Layer { z: (h + d).max(0.02), h, paths, ..Default::default() });
     }
     let first_min: Pt = [x0, y0 - 5.0];
     let first_max: Pt = [x0 + total, y0 + size];
-    let plan = Plan { layers, warnings: vec![], first_min, first_max, max_z: h + offs.last().copied().unwrap_or(0.0), support: Default::default() };
+    let plan = Plan { layers, warnings: vec![], first_min, first_max, max_z: h + offs.last().copied().unwrap_or(0.0), support: Default::default(), adv: Default::default() };
     let mut out = gcode::write(&plan, &s, None, &super::now_text());
     let mut head = String::from("; SolidWork Z-Offset-Test\n");
     for (k, d) in offs.iter().enumerate() {

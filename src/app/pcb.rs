@@ -18,6 +18,8 @@ use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense,
 pub enum PcbView {
     Schematic,
     Board,
+    /// Steckbrett-Simulator (3D)
+    Breadboard,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -159,6 +161,8 @@ pub struct PcbUi {
     pub outline_dlg: Option<(String, String)>,
     undo: Vec<Project>,
     redo: Vec<Project>,
+    /// fingerprint of the project as last saved, opened or created
+    clean: Option<u64>,
     pub hl_net: Option<String>,
     rats: Option<Vec<(P, P, String)>>,
     zone_mesh: Option<Vec<(u8, Vec<[P; 3]>)>>,
@@ -179,6 +183,8 @@ pub struct PcbUi {
     pub tune_dlg: Option<(String, String)>,
     /// (view + 1, pass) of the ribbon's first appearance; 0 = closed
     pub ribbon_guard: (u8, Option<std::time::Instant>),
+    /// the breadboard view (camera, tools, live simulation)
+    pub bb: super::breadboard::BbUi,
 }
 
 impl Default for PcbUi {
@@ -212,6 +218,7 @@ impl Default for PcbUi {
             label_dlg: None,
             rules_dlg: None,
             outline_dlg: None,
+            clean: None,
             undo: vec![],
             redo: vec![],
             hl_net: None,
@@ -231,6 +238,7 @@ impl Default for PcbUi {
             router_mode: crate::pcb::route::Mode::Walkaround,
             tune_dlg: None,
             ribbon_guard: (0, None),
+            bb: Default::default(),
         }
     }
 }
@@ -263,9 +271,42 @@ pub fn load_library(path: &std::path::Path) -> Result<(usize, usize), String> {
     }
 }
 
+/// The board outline a new project starts with.
+fn start_outline(p: &mut Project) {
+    p.board.rect_outline(100.0, 100.0, 50.0, 35.0);
+}
+
 impl PcbUi {
     pub fn to_json(&self) -> String {
         serde_json::to_string(&Saved { project: self.project.clone(), view: self.view, dir: self.dir.clone(), libs: self.libs.clone() }).unwrap_or_default()
+    }
+    fn hash(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        serde_json::to_string(&self.project).unwrap_or_default().hash(&mut h);
+        h.finish()
+    }
+    /// The project is as in its file now (or freshly made).
+    pub fn mark_clean(&mut self) {
+        self.clean = Some(self.hash());
+    }
+    /// Whether there is work in the project that is in no file.
+    pub fn unsaved(&self) -> bool {
+        match self.clean {
+            Some(h) => h != self.hash(),
+            None => {
+                let mut empty = Project::new(&self.project.name);
+                empty.footprints = self.project.footprints.clone();
+                let json = |p: &Project| serde_json::to_string(p).unwrap_or_default();
+                let now = json(&self.project);
+                if now == json(&empty) {
+                    return false;
+                }
+                // the outline every new board starts with is no work either
+                start_outline(&mut empty);
+                now != json(&empty)
+            }
+        }
     }
     pub fn load_json(&mut self, s: &str) {
         if let Ok(v) = serde_json::from_str::<Saved>(s) {
@@ -399,8 +440,8 @@ fn row(ui: &mut egui::Ui, text: &str, right: &str, selected: bool, chip: Option<
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
     if selected {
         ui.painter().rect_filled(r, 0.0, dlgkit::ROW_SEL);
-    } else if resp.hovered() {
-        ui.painter().rect_filled(r, 0.0, HOVER_BG);
+    } else {
+        super::anim::hover_fill(ui.painter(), r, 0.0, &resp, true, HOVER_BG);
     }
     let mut x = r.left() + 6.0;
     if let Some(c) = chip {
@@ -544,12 +585,44 @@ pub fn pcb_tool_hint(tool: &PTool, routing: bool) -> Option<&'static str> {
 
 impl App {
     pub fn pcb_open(&mut self) {
-        self.pcb.open = true;
-        self.tab = Tab::Pcb;
-        if self.pcb.project.schematic.symbols.is_empty() && self.pcb.project.board.footprints.is_empty() && self.pcb.project.board.outline.is_empty() {
-            self.pcb.project.board.rect_outline(100.0, 100.0, 50.0, 35.0);
+        if !self.enter_tool(Tab::Pcb) {
+            return;
         }
-        self.pcb.fit = true;
+        self.pcb.open = true;
+        if self.pcb.project.schematic.symbols.is_empty() && self.pcb.project.board.footprints.is_empty() && self.pcb.project.board.outline.is_empty() {
+            start_outline(&mut self.pcb.project);
+            self.pcb.mark_clean();
+        }
+    }
+
+    /// Neu ▸ Platine: an empty schematic and board.
+    pub fn pcb_new(&mut self, name: &str) {
+        let name = name.to_string();
+        self.pcb_discard_then(move |app| {
+            app.new_dialog = None;
+            app.trail(format!("new pcb {}", name));
+            app.leave_home();
+            app.pcb.dir = None;
+            app.pcb.set_project(Project::new(&name));
+            app.pcb.clean = None;
+            app.pcb_set_view(PcbView::Schematic);
+            app.pcb_open();
+            app.say(format!("Neue Platine {} erzeugt.", name), MsgKind::Info);
+        });
+    }
+
+    /// `then` when the board may be replaced: it has no unsaved changes, or they may go.
+    pub(super) fn pcb_discard_then(&mut self, then: impl FnOnce(&mut App) + 'static) {
+        use super::windows::SaveAnswer;
+        if !self.pcb.unsaved() {
+            return then(self);
+        }
+        self.ask_save(&format!("der Platine {}", self.pcb.project.name), |app, a| match a {
+            // the project file holds everything, the breadboard too; it asks for a name first
+            SaveAnswer::Save => app.save_tool_file(crate::filetypes::SCHEMATIC),
+            SaveAnswer::Discard => then(app),
+            SaveAnswer::Cancel => {}
+        });
     }
 
     pub fn pcb_close(&mut self) {
@@ -557,20 +630,28 @@ impl App {
         self.pcb.open = false;
         self.pcb.tool = PTool::Select;
         self.pcb.route = None;
-        self.tab = Tab::Tools;
+        self.tab = self.tool_back_tab(Tab::Tools);
+        self.leave_tools();
     }
 
     pub fn pcb_tick(&mut self) {
-        if self.pcb.open && self.tab != Tab::Pcb {
-            self.pcb.ribbon_guard = (0, None);
-            self.pcb.open = false;
-            self.pcb.route = None;
-            self.pcb.tool = PTool::Select;
+        if self.tab != Tab::Pcb {
+            self.leave_tools();
         }
     }
 
     pub fn pcb_push(&mut self) {
         let snap = self.pcb.project.clone();
+        self.pcb.undo.push(snap);
+        if self.pcb.undo.len() > 100 {
+            self.pcb.undo.remove(0);
+        }
+        self.pcb.redo.clear();
+        self.pcb.changed();
+    }
+
+    /// Pushes a snapshot taken before an edit made in place (one undo step).
+    pub(super) fn pcb_push_snapshot(&mut self, snap: Project) {
         self.pcb.undo.push(snap);
         if self.pcb.undo.len() > 100 {
             self.pcb.undo.remove(0);
@@ -599,6 +680,7 @@ impl App {
 
     fn pcb_set_view(&mut self, v: PcbView) {
         self.pcb.view = v;
+        self.pcb.bb.pending.clear();
         self.pcb.tool = PTool::Select;
         self.pcb.sel = None;
         self.pcb.route = None;
@@ -799,6 +881,9 @@ impl App {
         if cmd {
             return;
         }
+        if self.pcb.view == PcbView::Breadboard {
+            return self.bb_shortcuts(ctx);
+        }
         if pressed(egui::Key::Escape) {
             self.pcb_escape();
         }
@@ -868,6 +953,7 @@ impl App {
                     self.pcb.layer = B_CU;
                 }
             }
+            PcbView::Breadboard => {}
         }
     }
 
@@ -935,17 +1021,25 @@ impl App {
 
     pub fn pcb_save_kicad(&mut self, ask: bool) {
         let name = self.pcb_base_name();
-        let target = match (&self.pcb.dir, ask) {
-            (Some(d), false) => Some(d.join(format!("{}.kicad_pcb", name))),
-            _ => rfd::FileDialog::new().set_title("KiCad-Projekt speichern").set_directory(self.pcb.dir.clone().unwrap_or_else(|| self.work_dir())).set_file_name(format!("{}.kicad_pcb", name)).add_filter("KiCad-Platine", &["kicad_pcb"]).save_file(),
-        };
-        let Some(path) = target else { return };
+        if let (Some(d), false) = (self.pcb.dir.clone(), ask) {
+            return self.pcb_save_kicad_to(d.join(format!("{}.kicad_pcb", name)));
+        }
+        let dir = self.pcb.dir.clone().unwrap_or_else(|| self.work_dir());
+        self.pick(super::creo::PickMode::Save, "KiCad-Projekt speichern", "KiCad-Platine (.kicad_pcb)", &["kicad_pcb"], Some(dir), &format!("{}.kicad_pcb", name), |app, p| app.pcb_save_kicad_to(p));
+    }
+
+    fn pcb_save_kicad_to(&mut self, path: std::path::PathBuf) {
+        let name = self.pcb_base_name();
         let dir = path.parent().map(|x| x.to_path_buf()).unwrap_or_default();
         let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or(name);
         match self.pcb_write_kicad(&dir, &stem) {
             Ok(files) => {
                 self.pcb.dir = Some(dir.clone());
                 self.pcb.project.name = stem;
+                // KiCad files have no breadboard: with one, only the .swsch file is complete
+                if self.pcb.project.breadboard == Default::default() {
+                    self.pcb.mark_clean();
+                }
                 self.say(format!("KiCad-Projekt gespeichert in {}: {}", dir.display(), files.join(", ")), MsgKind::Success);
             }
             Err(e) => self.say(format!("Speichern fehlgeschlagen: {}", e), MsgKind::Error),
@@ -975,8 +1069,10 @@ impl App {
     }
 
     pub fn pcb_import_kicad(&mut self) {
-        let Some(path) = rfd::FileDialog::new().set_title("KiCad-Datei öffnen").set_directory(self.pcb.dir.clone().unwrap_or_else(|| self.work_dir())).add_filter("KiCad", &["kicad_sch", "kicad_pcb", "kicad_pro"]).pick_file() else { return };
-        self.pcb_load_kicad(&path);
+        let dir = self.pcb.dir.clone().unwrap_or_else(|| self.work_dir());
+        self.pick(super::creo::PickMode::Open, "KiCad-Datei öffnen", "KiCad (.kicad_sch, .kicad_pcb, .kicad_pro)", &["kicad_sch", "kicad_pcb", "kicad_pro"], Some(dir), "", |app, p| {
+            app.pcb_discard_then(move |app| app.pcb_load_kicad(&p));
+        });
     }
 
     /// Opens a KiCad project: the schematic and the board next to it (same name).
@@ -986,6 +1082,7 @@ impl App {
                 let stem = pr.name.clone();
                 let view = if got.contains(&"Schaltplan") { PcbView::Schematic } else { PcbView::Board };
                 self.pcb.set_project(pr);
+                self.pcb.mark_clean();
                 self.pcb.dir = path.parent().map(|x| x.to_path_buf());
                 crate::pcb::models::set_project_dir(self.pcb.dir.clone());
                 self.pcb_set_view(view);
@@ -996,7 +1093,11 @@ impl App {
     }
 
     pub fn pcb_export_fab(&mut self) {
-        let Some(dir) = rfd::FileDialog::new().set_title("Ordner für Gerber- und Bohrdaten").set_directory(self.pcb.dir.clone().unwrap_or_else(|| self.work_dir())).pick_folder() else { return };
+        let start = self.pcb.dir.clone().unwrap_or_else(|| self.work_dir());
+        self.pick(super::creo::PickMode::Folder, "Ordner für Gerber- und Bohrdaten", "Ordner", &[], Some(start), "", |app, d| app.pcb_export_fab_to(d));
+    }
+
+    fn pcb_export_fab_to(&mut self, dir: std::path::PathBuf) {
         let name = self.pcb_base_name();
         let v = drc::run(&self.pcb.project.board, None);
         let files = gerber::fab_files(&self.pcb.project.board, &name);
@@ -1016,7 +1117,12 @@ impl App {
     /// One ZIP with everything for ordering: Gerber, drill, job file, BOM, pick-and-place.
     pub fn pcb_export_order(&mut self) {
         let name = self.pcb_base_name();
-        let Some(path) = rfd::FileDialog::new().set_title("Bestellpaket speichern").set_directory(self.pcb.dir.clone().unwrap_or_else(|| self.work_dir())).set_file_name(format!("{}-Bestellpaket.zip", name)).add_filter("ZIP", &["zip"]).save_file() else { return };
+        let dir = self.pcb.dir.clone().unwrap_or_else(|| self.work_dir());
+        self.pick(super::creo::PickMode::Save, "Bestellpaket speichern", "ZIP (.zip)", &["zip"], Some(dir), &format!("{}-Bestellpaket.zip", name), |app, p| app.pcb_export_order_to(p));
+    }
+
+    fn pcb_export_order_to(&mut self, path: std::path::PathBuf) {
+        let name = self.pcb_base_name();
         let (files, warn) = crate::pcb::fab::order_package(&self.pcb.project, &name);
         let entries: Vec<(&str, Vec<u8>)> = files.iter().map(|(n, t)| (n.as_str(), t.as_bytes().to_vec())).collect();
         match std::fs::write(&path, super::export::zip_stored(&entries)) {
@@ -1028,7 +1134,11 @@ impl App {
 
     /// Pick-and-place data (.pos per side and CSV) into a folder.
     pub fn pcb_export_pnp(&mut self) {
-        let Some(dir) = rfd::FileDialog::new().set_title("Ordner für die Bestückungsdaten").set_directory(self.pcb.dir.clone().unwrap_or_else(|| self.work_dir())).pick_folder() else { return };
+        let start = self.pcb.dir.clone().unwrap_or_else(|| self.work_dir());
+        self.pick(super::creo::PickMode::Folder, "Ordner für die Bestückungsdaten", "Ordner", &[], Some(start), "", |app, d| app.pcb_export_pnp_to(d));
+    }
+
+    fn pcb_export_pnp_to(&mut self, dir: std::path::PathBuf) {
         let name = self.pcb_base_name();
         let b = &self.pcb.project.board;
         let files = [
@@ -1046,7 +1156,12 @@ impl App {
 
     pub fn pcb_export_ipc(&mut self) {
         let name = self.pcb_base_name();
-        let Some(path) = rfd::FileDialog::new().set_title("IPC-2581 speichern").set_directory(self.pcb.dir.clone().unwrap_or_else(|| self.work_dir())).set_file_name(format!("{}.xml", name)).add_filter("IPC-2581", &["xml", "cvg"]).save_file() else { return };
+        let dir = self.pcb.dir.clone().unwrap_or_else(|| self.work_dir());
+        self.pick(super::creo::PickMode::Save, "IPC-2581 speichern", "IPC-2581 (.xml, .cvg)", &["xml", "cvg"], Some(dir), &format!("{}.xml", name), |app, p| app.pcb_export_ipc_to(p));
+    }
+
+    fn pcb_export_ipc_to(&mut self, path: std::path::PathBuf) {
+        let name = self.pcb_base_name();
         match std::fs::write(&path, crate::pcb::fab::ipc2581(&self.pcb.project.board, &name)) {
             Ok(()) => self.say(format!("IPC-2581 gespeichert: {}", path.display()), MsgKind::Success),
             Err(e) => self.say(format!("IPC-2581 konnte nicht gespeichert werden: {}", e), MsgKind::Error),
@@ -1055,7 +1170,11 @@ impl App {
 
     pub fn pcb_export_bom(&mut self) {
         let name = self.pcb_base_name();
-        let Some(path) = rfd::FileDialog::new().set_title("Stückliste speichern").set_directory(self.pcb.dir.clone().unwrap_or_else(|| self.work_dir())).set_file_name(format!("{}-Stueckliste.csv", name)).add_filter("CSV", &["csv"]).save_file() else { return };
+        let dir = self.pcb.dir.clone().unwrap_or_else(|| self.work_dir());
+        self.pick(super::creo::PickMode::Save, "Stückliste speichern", "CSV (.csv)", &["csv"], Some(dir), &format!("{}-Stueckliste.csv", name), |app, p| app.pcb_export_bom_to(p));
+    }
+
+    fn pcb_export_bom_to(&mut self, path: std::path::PathBuf) {
         match std::fs::write(&path, bom::csv(&self.pcb.project.schematic)) {
             Ok(()) => self.say(format!("Stückliste gespeichert: {}", path.display()), MsgKind::Success),
             Err(e) => self.say(format!("Stückliste konnte nicht gespeichert werden: {}", e), MsgKind::Error),
@@ -1082,8 +1201,8 @@ impl App {
             }
         }
         let dir = self.pcb.dir.clone().unwrap_or_else(|| self.work_dir());
-        let base_p = dir.join(format!("{}-Gehaeuse.pfprt", name));
-        let lid_p = dir.join(format!("{}-Deckel.pfprt", name));
+        let base_p = dir.join(format!("{}-Gehaeuse.swprt", name));
+        let lid_p = dir.join(format!("{}-Deckel.swprt", name));
         for (m, path) in [(&base, &base_p), (&lid, &lid_p)] {
             if let Err(e) = serde_json::to_string_pretty(m).map_err(|e| e.to_string()).and_then(|s| std::fs::write(path, s).map_err(|e| e.to_string())) {
                 self.say(format!("Gehäuse konnte nicht gespeichert werden: {}", e), MsgKind::Error);
@@ -1188,12 +1307,16 @@ impl App {
     pub fn pcb_ribbon(&mut self, ui: &mut egui::Ui) {
         // own id scope per view: ribbon buttons get positional ids, and a click that switches
         // ribbons must not land on the button that takes the same place in the new one
-        let view = self.pcb.view == PcbView::Schematic;
+        let view = match self.pcb.view {
+            PcbView::Schematic => 1u8,
+            PcbView::Board => 0,
+            PcbView::Breadboard => 2,
+        };
         // the click that opened this ribbon (or switched its view) is still in the input of
         // the next passes: ignore clicks there so it cannot hit the button now in its place
         let now = std::time::Instant::now();
-        if self.pcb.ribbon_guard.0 != view as u8 + 1 {
-            self.pcb.ribbon_guard = (view as u8 + 1, Some(now));
+        if self.pcb.ribbon_guard.0 != view + 1 {
+            self.pcb.ribbon_guard = (view + 1, Some(now));
         }
         let fresh = self.pcb.ribbon_guard.1.is_some_and(|t| now.duration_since(t).as_secs_f32() < 0.4);
         if fresh {
@@ -1201,28 +1324,32 @@ impl App {
         }
         ui.push_id(("pcb_ribbon", view), |ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
+            self.pcb_ribbon_body(ui);
             if fresh {
-                // same look, no interaction
-                ui.add_enabled_ui(false, |ui| {
-                    self.pcb_ribbon_body(ui)
-                });
-            } else {
-                self.pcb_ribbon_body(ui)
+                super::ribbon::shield(ui);
             }
         });
     }
 
     fn pcb_ribbon_body(&mut self, ui: &mut egui::Ui) {
         let sch = self.pcb.view == PcbView::Schematic;
+        let breadboard = self.pcb.view == PcbView::Breadboard;
         group(ui, "Editor", |ui| {
             if large(ui, Icon::PcbSchematic, "Schaltplan", true, sch).on_hover_text("Schaltplan-Editor: Symbole, Drähte, Netzlabel, ERC").clicked() {
                 self.pcb_set_view(PcbView::Schematic);
             }
-            if large(ui, Icon::PcbBoard, "Platine", true, !sch).on_hover_text("Leiterplatten-Editor: Platzieren, Routen, Zonen, DRC").clicked() {
+            if large(ui, Icon::PcbBoard, "Platine", true, self.pcb.view == PcbView::Board).on_hover_text("Leiterplatten-Editor: Platzieren, Routen, Zonen, DRC").clicked() {
                 self.pcb_set_view(PcbView::Board);
                 self.pcb.fit = !self.pcb.brd_cam.init;
             }
+            if large(ui, Icon::Breadboard, "Breadboard", true, breadboard).on_hover_text("Breadboard-Simulator: Steckbrett in 3D bestücken, verkabeln und die Schaltung live testen").clicked() {
+                self.pcb_set_view(PcbView::Breadboard);
+            }
         });
+        if breadboard {
+            self.bb_ribbon(ui);
+            return;
+        }
         if sch {
             self.pcb_sch_ribbon(ui);
         } else {
@@ -1281,6 +1408,7 @@ impl App {
                 }
             });
         });
+        self.tool_file_group(ui, crate::filetypes::SCHEMATIC, true);
         group(ui, "Schließen", |ui| {
             if large(ui, Icon::Close, "Leiterplatte\nschließen", true, false).on_hover_text("Zurück zu Werkzeuge").clicked() {
                 self.pcb_close();
@@ -1380,10 +1508,10 @@ impl App {
                 }
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    if tiny(ui, Icon::Undo, "Rückgängig (⌘Z)", !self.pcb.undo.is_empty(), false, false).clicked() {
+                    if tiny(ui, Icon::Undo, &navinput::tip(ui.ctx(), "Rückgängig", keymap::Act::Undo), !self.pcb.undo.is_empty(), false, false).clicked() {
                         self.pcb_undo();
                     }
-                    if tiny(ui, Icon::Redo, "Wiederholen (⇧⌘Z)", !self.pcb.redo.is_empty(), false, false).clicked() {
+                    if tiny(ui, Icon::Redo, &navinput::tip(ui.ctx(), "Wiederholen", keymap::Act::Redo), !self.pcb.redo.is_empty(), false, false).clicked() {
                         self.pcb_redo();
                     }
                 });
@@ -1488,10 +1616,10 @@ impl App {
             }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                if tiny(ui, Icon::Undo, "Rückgängig (⌘Z)", !self.pcb.undo.is_empty(), false, false).clicked() {
+                if tiny(ui, Icon::Undo, &navinput::tip(ui.ctx(), "Rückgängig", keymap::Act::Undo), !self.pcb.undo.is_empty(), false, false).clicked() {
                     self.pcb_undo();
                 }
-                if tiny(ui, Icon::Redo, "Wiederholen (⇧⌘Z)", !self.pcb.redo.is_empty(), false, false).clicked() {
+                if tiny(ui, Icon::Redo, &navinput::tip(ui.ctx(), "Wiederholen", keymap::Act::Redo), !self.pcb.redo.is_empty(), false, false).clicked() {
                     self.pcb_redo();
                 }
             });
@@ -1557,11 +1685,20 @@ impl App {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
         ui.painter().rect_filled(r.expand2(vec2(4.0, 0.0)), 0.0, TITLE_BG);
         let sch = self.pcb.view == PcbView::Schematic;
-        icons::paint(ui.painter(), Rect::from_center_size(pos2(r.left() + 16.0, r.center().y), vec2(20.0, 20.0)), if sch { Icon::PcbSchematic } else { Icon::PcbBoard }, true);
-        ui.painter().text(pos2(r.left() + 34.0, r.center().y), Align2::LEFT_CENTER, format!("{} – {}", self.pcb.project.name, if sch { "Schaltplan" } else { "Platine" }), FontId::proportional(14.0), TEXT);
+        let breadboard = self.pcb.view == PcbView::Breadboard;
+        let (icon, title) = match self.pcb.view {
+            PcbView::Schematic => (Icon::PcbSchematic, "Schaltplan"),
+            PcbView::Board => (Icon::PcbBoard, "Platine"),
+            PcbView::Breadboard => (Icon::Breadboard, "Breadboard"),
+        };
+        icons::paint(ui.painter(), Rect::from_center_size(pos2(r.left() + 16.0, r.center().y), vec2(20.0, 20.0)), icon, true);
+        ui.painter().text(pos2(r.left() + 34.0, r.center().y), Align2::LEFT_CENTER, format!("{} – {}", self.pcb.project.name, title), FontId::proportional(14.0), TEXT);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 1.0);
-            if sch {
+            if breadboard {
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                self.bb_panel(ui);
+            } else if sch {
                 self.pcb_lib_panel(ui);
             } else {
                 self.pcb_board_panel(ui);
@@ -1616,28 +1753,20 @@ impl App {
                 ui.label(egui::RichText::new(format!("Footprint: {}", d.footprint.rsplit(':').next().unwrap_or(""))).size(12.0).color(Color32::from_rgb(110, 116, 124)));
             }
             if let Some(port) = footprints::find(&d.footprint).and_then(|f| f.port.clone()) {
-                ui.label(egui::RichText::new(format!("Gehäuseöffnung: Skizzenpalette ▸ Ports ▸ {}", port)).size(12.0).color(ACCENT));
+                ui.label(egui::RichText::new(format!("Gehäuseöffnung: Skizzenpalette ▸ Ports ▸ {}", port)).size(12.0).color(super::themes::accent()));
             }
         }
         // KiCad libraries
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             if dlgkit::btn(ui, "Symbolbibliothek laden …", 150.0, 0) {
-                if let Some(files) = rfd::FileDialog::new().set_title("KiCad-Symbolbibliothek (.kicad_sym)").add_filter("KiCad-Symbole", &["kicad_sym"]).pick_files() {
-                    for p in files {
-                        self.pcb_add_library(p);
-                    }
-                }
+                self.pick(super::creo::PickMode::Open, "KiCad-Symbolbibliothek laden", "KiCad-Symbole (.kicad_sym)", &["kicad_sym"], None, "", |app, p| app.pcb_add_library(p));
             }
             if dlgkit::btn(ui, "Footprints laden …", 130.0, 0) {
-                if let Some(dir) = rfd::FileDialog::new().set_title("KiCad-Footprintbibliothek (.pretty-Ordner)").pick_folder() {
-                    self.pcb_add_library(dir);
-                }
+                self.pick(super::creo::PickMode::Folder, "KiCad-Footprintbibliothek (.pretty-Ordner)", "Ordner", &[], None, "", |app, d| app.pcb_add_library(d));
             }
             if dlgkit::btn(ui, "3D-Modelle …", 100.0, 0) {
-                if let Some(dir) = rfd::FileDialog::new().set_title("Ordner mit 3D-Modellen (STEP)").pick_folder() {
-                    self.pcb_add_library(dir);
-                }
+                self.pick(super::creo::PickMode::Folder, "Ordner mit 3D-Modellen (STEP)", "Ordner", &[], None, "", |app, d| app.pcb_add_library(d));
             }
         });
         let mut drop_lib = None;
@@ -1654,7 +1783,7 @@ impl App {
         section(ui, "Bauteile");
         let s = self.pcb.cur();
         let mut list: Vec<(usize, String, String, String)> = s.symbols.iter().enumerate().filter(|(i, _)| !s.is_power(*i)).map(|(i, x)| (i, s.shown_ref(i), x.value.clone(), x.footprint.rsplit(':').next().unwrap_or("").to_string())).collect();
-        list.sort_by(|a, b| crate::pcb::schematic::natural(&a.1).cmp(&crate::pcb::schematic::natural(&b.1)));
+        list.sort_by_key(|a| crate::pcb::schematic::natural(&a.1));
         let mut go = None;
         for (i, r, v, fp) in list {
             if row(ui, &format!("{:<5} {}", r, v), &fp, self.pcb.sel == Some(PSel::Sym(i)), None).clicked() {
@@ -1782,6 +1911,9 @@ impl App {
     // ------------------------------------------------------------------ viewport
 
     pub fn pcb_viewport(&mut self, ui: &mut egui::Ui) {
+        if self.pcb.view == PcbView::Breadboard {
+            return self.bb_viewport(ui);
+        }
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         super::ui::graphics_background(ui.painter(), rect);
         let painter = ui.painter().with_clip_rect(rect);
@@ -1811,27 +1943,15 @@ impl App {
             self.fit_pending = false;
         }
         // navigation: wheel zooms at the cursor, middle or right drag pans
-        let (scroll, zoom, mods, pointer) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers, i.pointer.clone()));
+        let (shift, k, at) = navinput::read(ui, &resp, navinput::View::Flat { follows: true }, true).flat(rect);
         let cam = if sch { &mut self.pcb.sch_cam } else { &mut self.pcb.brd_cam };
-        if let Some(hp) = resp.hover_pos() {
-            let before = cam.world(rect, hp);
-            let mut k = zoom;
-            if scroll.y != 0.0 && !mods.shift {
-                k *= (scroll.y * 0.0025).exp();
-            }
-            if k != 1.0 {
-                cam.s = (cam.s * k).clamp(0.2, 400.0);
-                let after = cam.world(rect, hp);
-                cam.c += before - after;
-            }
-            if mods.shift && (scroll.x != 0.0 || scroll.y != 0.0) {
-                cam.c -= p((scroll.x / cam.s) as f64, (scroll.y / cam.s) as f64);
-            }
+        if k != 1.0 {
+            let before = cam.world(rect, at);
+            cam.s = (cam.s * k).clamp(0.2, 400.0);
+            let after = cam.world(rect, at);
+            cam.c += before - after;
         }
-        if resp.dragged() && (pointer.middle_down() || pointer.secondary_down()) {
-            let d = pointer.delta();
-            cam.c -= p((d.x / cam.s) as f64, (d.y / cam.s) as f64);
-        }
+        cam.c -= p((shift.x / cam.s) as f64, (shift.y / cam.s) as f64);
         let cam = *cam;
         let hover = resp.hover_pos();
         if let Some(h) = hover {
@@ -3027,7 +3147,7 @@ impl App {
             let mut cancel = false;
             let lib = self.pcb.cur().symbols.get(pd.i).map(|s| s.lib.clone()).unwrap_or_default();
             let alts: Vec<String> = self.pcb.cur().def(&lib).map(|d| d.alt_footprints.clone()).unwrap_or_default();
-            let open = dlgkit::cwin(ctx, "pcb_props", "Symboleigenschaften", false, anchor, 430.0, |ui| {
+            let open = dlgkit::cwin(ctx, "pcb_props", "Symboleigenschaften", anchor, 430.0, |ui| {
                 dlgkit::pad(ui, 12.0, |ui| {
                     egui::Grid::new("pcb_props_grid").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
                         dlgkit::lbl(ui, "Referenz");
@@ -3049,7 +3169,7 @@ impl App {
                         }
                         ui.end_row();
                         dlgkit::lbl(ui, "Andere");
-                        ui.add_sized(vec2(280.0, 26.0), egui::TextEdit::singleline(&mut self.pcb.fp_filter).hint_text("Footprint suchen (alle Bibliotheken)"));
+                        ui.add_sized(vec2(280.0, 28.0), dlgkit::edit(&mut self.pcb.fp_filter).hint_text("Footprint suchen (alle Bibliotheken)"));
                         ui.end_row();
                         dlgkit::lbl(ui, "Symbol");
                         dlgkit::readout(ui, &lib, 280.0);
@@ -3065,20 +3185,14 @@ impl App {
                         }
                     }
                     if let Some(port) = footprints::find(&pd.footprint).and_then(|f| f.port.clone()) {
-                        ui.label(egui::RichText::new(format!("Gehäuseöffnung: Skizzenpalette ▸ Ports ▸ {}", port)).size(13.0).color(ACCENT));
+                        ui.label(egui::RichText::new(format!("Gehäuseöffnung: Skizzenpalette ▸ Ports ▸ {}", port)).size(13.0).color(super::themes::accent()));
                     }
                 });
-                dlgkit::hline(ui);
-                dlgkit::pad(ui, 10.0, |ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if dlgkit::btn(ui, "Abbrechen", 96.0, 0) {
-                            cancel = true;
-                        }
-                        if dlgkit::btn(ui, "OK", 96.0, 1) {
-                            ok = true;
-                        }
-                    });
-                });
+                match dlgkit::footer(ui, &[], &[("OK", true), ("Abbrechen", true)]) {
+                    Some("OK") => ok = true,
+                    Some("Abbrechen") => cancel = true,
+                    _ => {}
+                }
             });
             if ok {
                 self.pcb_push();
@@ -3098,7 +3212,7 @@ impl App {
         if let Some((at, mut text, kind)) = self.pcb.label_dlg.clone() {
             let mut ok = false;
             let mut cancel = false;
-            let open = dlgkit::cwin(ctx, "pcb_label", if kind == LabelKind::Global { "Globales Label" } else { "Netzlabel" }, false, anchor, 340.0, |ui| {
+            let open = dlgkit::cwin(ctx, "pcb_label", if kind == LabelKind::Global { "Globales Label" } else { "Netzlabel" }, anchor, 340.0, |ui| {
                 dlgkit::pad(ui, 12.0, |ui| {
                     dlgkit::lbl(ui, "Netzname");
                     let r = dlgkit::field(ui, &mut text, 310.0, true);
@@ -3107,17 +3221,11 @@ impl App {
                         ok = true;
                     }
                 });
-                dlgkit::hline(ui);
-                dlgkit::pad(ui, 10.0, |ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if dlgkit::btn(ui, "Abbrechen", 96.0, 0) {
-                            cancel = true;
-                        }
-                        if dlgkit::btn(ui, "OK", 96.0, 1) {
-                            ok = true;
-                        }
-                    });
-                });
+                match dlgkit::footer(ui, &[], &[("OK", true), ("Abbrechen", true)]) {
+                    Some("OK") => ok = true,
+                    Some("Abbrechen") => cancel = true,
+                    _ => {}
+                }
             });
             if ok && !text.trim().is_empty() {
                 self.pcb_push();
@@ -3133,7 +3241,7 @@ impl App {
         if let Some(mut r) = self.pcb.rules_dlg.clone() {
             let mut ok = false;
             let mut cancel = false;
-            let open = dlgkit::cwin(ctx, "pcb_rules", "Designregeln", false, anchor, 860.0, |ui| {
+            let open = dlgkit::cwin(ctx, "pcb_rules", "Designregeln", anchor, 860.0, |ui| {
                 dlgkit::pad(ui, 12.0, |ui| {
                     egui::Grid::new("pcb_rules_grid").num_columns(3).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
                         for (label, v) in [
@@ -3164,9 +3272,9 @@ impl App {
                         }
                         ui.end_row();
                         for (k, c) in r.classes.iter_mut().enumerate() {
-                            ui.add_sized(vec2(90.0, 24.0), egui::TextEdit::singleline(&mut c.name));
+                            ui.add_sized(vec2(90.0, 28.0), dlgkit::edit(&mut c.name));
                             let mut pats = c.patterns.join(", ");
-                            if ui.add_sized(vec2(200.0, 24.0), egui::TextEdit::singleline(&mut pats)).changed() {
+                            if ui.add_sized(vec2(200.0, 28.0), dlgkit::edit(&mut pats)).changed() {
                                 c.patterns = pats.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
                             }
                             for v in [&mut c.clearance, &mut c.track, &mut c.via_dia, &mut c.via_drill, &mut c.diff_width, &mut c.diff_gap] {
@@ -3185,17 +3293,11 @@ impl App {
                         r.classes.push(crate::pcb::board::NetClass { name: format!("Klasse{}", r.classes.len() + 1), patterns: vec![], clearance: r.clearance, track: r.track, via_dia: r.via_dia, via_drill: r.via_drill, diff_width: r.track, diff_gap: r.clearance });
                     }
                 });
-                dlgkit::hline(ui);
-                dlgkit::pad(ui, 10.0, |ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if dlgkit::btn(ui, "Abbrechen", 96.0, 0) {
-                            cancel = true;
-                        }
-                        if dlgkit::btn(ui, "OK", 96.0, 1) {
-                            ok = true;
-                        }
-                    });
-                });
+                match dlgkit::footer(ui, &[], &[("OK", true), ("Abbrechen", true)]) {
+                    Some("OK") => ok = true,
+                    Some("Abbrechen") => cancel = true,
+                    _ => {}
+                }
             });
             if ok {
                 self.pcb_push();
@@ -3213,7 +3315,7 @@ impl App {
             let mut ok = false;
             let mut cancel = false;
             let mut from_model = false;
-            let open = dlgkit::cwin(ctx, "pcb_outline", "Platinenumriss", false, anchor, 360.0, |ui| {
+            let open = dlgkit::cwin(ctx, "pcb_outline", "Platinenumriss", anchor, 360.0, |ui| {
                 dlgkit::pad(ui, 12.0, |ui| {
                     egui::Grid::new("pcb_outline_grid").num_columns(3).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
                         dlgkit::lbl(ui, "Breite");
@@ -3229,17 +3331,11 @@ impl App {
                         from_model = true;
                     }
                 });
-                dlgkit::hline(ui);
-                dlgkit::pad(ui, 10.0, |ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if dlgkit::btn(ui, "Abbrechen", 96.0, 0) {
-                            cancel = true;
-                        }
-                        if dlgkit::btn(ui, "OK", 96.0, 1) {
-                            ok = true;
-                        }
-                    });
-                });
+                match dlgkit::footer(ui, &[], &[("OK", true), ("Abbrechen", true)]) {
+                    Some("OK") => ok = true,
+                    Some("Abbrechen") => cancel = true,
+                    _ => {}
+                }
             });
             let num = |s: &str| s.trim().replace(',', ".").parse::<f64>().ok().filter(|v| *v > 1.0 && *v < 2000.0);
             if from_model {
@@ -3269,7 +3365,7 @@ impl App {
             let mut cancel = false;
             let nets = self.pcb.project.board.nets();
             let layers: Vec<u8> = if self.pcb.project.board.layers >= 4 { vec![F_CU, 2, 3, B_CU] } else { vec![F_CU, B_CU] };
-            let open = dlgkit::cwin(ctx, "pcb_zone", "Kupferzone", false, anchor, 380.0, |ui| {
+            let open = dlgkit::cwin(ctx, "pcb_zone", "Kupferzone", anchor, 380.0, |ui| {
                 dlgkit::pad(ui, 12.0, |ui| {
                     egui::Grid::new("pcb_zone_grid").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
                         dlgkit::lbl(ui, "Netz");
@@ -3297,17 +3393,11 @@ impl App {
                         zd.clearance = format!("{}#all", zd.clearance);
                     }
                 });
-                dlgkit::hline(ui);
-                dlgkit::pad(ui, 10.0, |ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if dlgkit::btn(ui, "Abbrechen", 96.0, 0) {
-                            cancel = true;
-                        }
-                        if dlgkit::btn(ui, "Zeichnen", 96.0, 1) {
-                            ok = true;
-                        }
-                    });
-                });
+                match dlgkit::footer(ui, &[], &[("Zeichnen", true), ("Abbrechen", true)]) {
+                    Some("Zeichnen") => ok = true,
+                    Some("Abbrechen") => cancel = true,
+                    _ => {}
+                }
             });
             if ok && !nets.is_empty() {
                 let whole = zd.clearance.ends_with("#all");
@@ -3337,7 +3427,7 @@ impl App {
             let mut ok = false;
             let mut cancel = false;
             let now = self.pcb.project.board.track_length(&net);
-            let open = dlgkit::cwin(ctx, "pcb_tune", "Länge abstimmen", false, anchor, 360.0, |ui| {
+            let open = dlgkit::cwin(ctx, "pcb_tune", "Länge abstimmen", anchor, 360.0, |ui| {
                 dlgkit::pad(ui, 12.0, |ui| {
                     dlgkit::lbl(ui, &format!("Netz {}: jetzt {} mm", net, crate::pcb::geom::mm((now * 100.0).round() / 100.0)));
                     if let Some(p2) = crate::pcb::board::diff_partner(&net) {
@@ -3352,17 +3442,11 @@ impl App {
                         dlgkit::lbl_dim(ui, "mm");
                     });
                 });
-                dlgkit::hline(ui);
-                dlgkit::pad(ui, 10.0, |ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if dlgkit::btn(ui, "Abbrechen", 96.0, 0) {
-                            cancel = true;
-                        }
-                        if dlgkit::btn(ui, "Abstimmen", 96.0, 1) {
-                            ok = true;
-                        }
-                    });
-                });
+                match dlgkit::footer(ui, &[], &[("Abstimmen", true), ("Abbrechen", true)]) {
+                    Some("Abstimmen") => ok = true,
+                    Some("Abbrechen") => cancel = true,
+                    _ => {}
+                }
             });
             if ok {
                 match target.trim().replace(',', ".").parse::<f64>() {
@@ -3391,7 +3475,7 @@ impl App {
         if let Some((at, mut name)) = self.pcb.sheet_dlg.clone() {
             let mut ok = false;
             let mut cancel = false;
-            let open = dlgkit::cwin(ctx, "pcb_sheet", "Hierarchisches Blatt", false, anchor, 340.0, |ui| {
+            let open = dlgkit::cwin(ctx, "pcb_sheet", "Hierarchisches Blatt", anchor, 340.0, |ui| {
                 dlgkit::pad(ui, 12.0, |ui| {
                     dlgkit::lbl(ui, "Blattname");
                     let r = dlgkit::field(ui, &mut name, 310.0, true);
@@ -3400,17 +3484,11 @@ impl App {
                         ok = true;
                     }
                 });
-                dlgkit::hline(ui);
-                dlgkit::pad(ui, 10.0, |ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if dlgkit::btn(ui, "Abbrechen", 96.0, 0) {
-                            cancel = true;
-                        }
-                        if dlgkit::btn(ui, "OK", 96.0, 1) {
-                            ok = true;
-                        }
-                    });
-                });
+                match dlgkit::footer(ui, &[], &[("OK", true), ("Abbrechen", true)]) {
+                    Some("OK") => ok = true,
+                    Some("Abbrechen") => cancel = true,
+                    _ => {}
+                }
             });
             let taken = self.pcb.cur().sheets.iter().any(|s| s.name == name.trim());
             if ok && !name.trim().is_empty() && !taken {
@@ -3432,7 +3510,7 @@ impl App {
         if let Some((k, at, mut name)) = self.pcb.sheet_pin_dlg.clone() {
             let mut ok = false;
             let mut cancel = false;
-            let open = dlgkit::cwin(ctx, "pcb_sheet_pin", "Blattpin", false, anchor, 340.0, |ui| {
+            let open = dlgkit::cwin(ctx, "pcb_sheet_pin", "Blattpin", anchor, 340.0, |ui| {
                 dlgkit::pad(ui, 12.0, |ui| {
                     dlgkit::lbl(ui, "Name (= hierarchisches Label im Blatt)");
                     let r = dlgkit::field(ui, &mut name, 310.0, true);
@@ -3441,17 +3519,11 @@ impl App {
                         ok = true;
                     }
                 });
-                dlgkit::hline(ui);
-                dlgkit::pad(ui, 10.0, |ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if dlgkit::btn(ui, "Abbrechen", 96.0, 0) {
-                            cancel = true;
-                        }
-                        if dlgkit::btn(ui, "OK", 96.0, 1) {
-                            ok = true;
-                        }
-                    });
-                });
+                match dlgkit::footer(ui, &[], &[("OK", true), ("Abbrechen", true)]) {
+                    Some("OK") => ok = true,
+                    Some("Abbrechen") => cancel = true,
+                    _ => {}
+                }
             });
             if ok && !name.trim().is_empty() {
                 self.pcb_push();
@@ -3484,7 +3556,7 @@ impl App {
                 let mut rerun = false;
                 let title = if sch { "Elektrische Regelprüfung (ERC)" } else { "Design-Regelprüfung (DRC)" };
                 let pos = pos2(ctx.screen_rect().right() - 540.0, ctx.screen_rect().bottom() - 330.0);
-                let open = dlgkit::cwin(ctx, "pcb_report", title, false, pos, 520.0, |ui| {
+                let open = dlgkit::cwin(ctx, "pcb_report", title, pos, 520.0, |ui| {
                     dlgkit::pad(ui, 10.0, |ui| {
                         let e = items.iter().filter(|x| x.0).count();
                         dlgkit::lbl_bold(ui, &format!("{} Fehler, {} Warnung(en)", e, items.len() - e));
@@ -3509,17 +3581,11 @@ impl App {
                             }
                         });
                     });
-                    dlgkit::hline(ui);
-                    dlgkit::pad(ui, 10.0, |ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if dlgkit::btn(ui, "Schließen", 96.0, 0) {
-                                self.pcb.report = false;
-                            }
-                            if dlgkit::btn(ui, "Erneut prüfen", 120.0, 1) {
-                                rerun = true;
-                            }
-                        });
-                    });
+                    match dlgkit::footer(ui, &[], &[("Erneut prüfen", true), ("Schließen", true)]) {
+                        Some("Erneut prüfen") => rerun = true,
+                        Some("Schließen") => self.pcb.report = false,
+                        _ => {}
+                    }
                 });
                 if !open {
                     self.pcb.report = false;

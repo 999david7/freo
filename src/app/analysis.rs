@@ -439,12 +439,58 @@ impl App {
             }
             "Querschnitt-Masseneigenschaften" | "Schnitte" => {
                 let (pn, n, w) = self.picked_plane_nw().unwrap_or(("Mitte des Modells, senkrecht zu X".into(), V3::X, t.bbox.center().x));
-                let (a, per, c) = section(&r.polys, n, w);
+                // exact: the curves the plane cuts from the faces' exact surfaces; else the mesh
+                let exact = crate::model::exact_faces::plane_section(&r, n, w);
+                let (a, per, c) = match &exact {
+                    Some(x) => (x.area(), x.perimeter(), x.centroid()),
+                    None => section(&r.polys, n, w),
+                };
                 if a < 1e-9 {
                     self.say("Die gewählte Ebene schneidet das Modell nicht. Eine Ebene oder ebene Fläche wählen, die durch das Modell geht.", MsgKind::Warning);
                     return;
                 }
-                self.report("querschnitt.inf", "QUERSCHNITT-MASSENEIGENSCHAFTEN", format!("Schnittebene:    {}\nFlächeninhalt:   {} mm²\nUmfang:          {} mm\nFlächenschwerpunkt: ({}, {}, {}) mm\nMasse je mm Länge: {} kg/mm\n\nOhne gewählte Ebene wird durch die Mitte des Modells geschnitten.\n", pn, f(a), f(per), f(c.x), f(c.y), f(c.z), fmt_num(a * self.data.density, 6)));
+                let extra = if let Some(x) = &exact {
+                    // about the axes u and v through the centroid: Iu = ∫v² dA, Iv = ∫u² dA, Iuv = ∫uv dA
+                    let (uu, vv, iuv) = x.moments.central();
+                    let (iu, iv) = (vv, uu);
+                    // principal moments and the angle of the first principal axis from u
+                    let mid = 0.5 * (iu + iv);
+                    let rad = (0.25 * (iu - iv).powi(2) + iuv * iuv).sqrt();
+                    let ang = 0.5 * (-2.0 * iuv).atan2(iu - iv);
+                    let dir = |v: V3| format!("({}, {}, {})", fmt_num(v.x, 4), fmt_num(v.y, 4), fmt_num(v.z, 4));
+                    let mut kinds: std::collections::BTreeMap<&str, usize> = Default::default();
+                    for cv in &x.curves {
+                        let k = match &cv.geom {
+                            Some(g) => match g.kind() {
+                                "line" => "Linie",
+                                "circle" => "Kreis(bogen)",
+                                "ellipse" => "Ellipse(nbogen)",
+                                _ => "Spline",
+                            },
+                            None => "Polylinie (Netz)",
+                        };
+                        *kinds.entry(k).or_default() += 1;
+                    }
+                    let kinds: Vec<String> = kinds.iter().map(|(k, n)| format!("{n} {k}")).collect();
+                    format!(
+                        "\nAchsen in der Schnittebene: u = {}, v = {}\nFlächenträgheitsmomente um den Schwerpunkt:\n  Iu  = {} mm⁴\n  Iv  = {} mm⁴\n  Iuv = {} mm⁴\n  Ip  = {} mm⁴ (polar)\nHauptträgheitsmomente: I1 = {} mm⁴, I2 = {} mm⁴ (I1-Achse: {} von u)\n\nRand: {} Schleife(n) aus {}\nBerechnung: {}\n",
+                        dir(x.e1),
+                        dir(x.e2),
+                        f(iu),
+                        f(iv),
+                        f(iuv),
+                        f(iu + iv),
+                        f(mid + rad),
+                        f(mid - rad),
+                        if rad <= 1e-9 * mid.abs().max(1e-30) { "jede Achse".to_string() } else { format!("{}°", fmt_num(ang.to_degrees(), 3)) },
+                        x.loops,
+                        kinds.join(", "),
+                        if x.exact { "exakt, auf den Schnittkurven der Flächen" } else { "Schnittkurven der Flächen, angenähert wo eine Fläche keine exakte Geometrie hat" }
+                    )
+                } else {
+                    "\nBerechnung: angenähert aus dem Netz\n".to_string()
+                };
+                self.report("querschnitt.inf", "QUERSCHNITT-MASSENEIGENSCHAFTEN", format!("Schnittebene:    {}\nFlächeninhalt:   {} mm²\nUmfang:          {} mm\nFlächenschwerpunkt: ({}, {}, {}) mm\nMasse je mm Länge: {} kg/mm\n{}\nOhne gewählte Ebene wird durch die Mitte des Modells geschnitten.\n", pn, if exact.is_some() { fmt_num(a, 6) } else { f(a) }, if exact.is_some() { fmt_num(per, 6) } else { f(per) }, f(c.x), f(c.y), f(c.z), fmt_num(a * self.data.density, 6), extra));
             }
             // ---------------- Geometrie prüfen ----------------
             "Geometriebericht" | "Kantentyp" => {
@@ -570,7 +616,7 @@ impl App {
                     let (mut over, mut base) = (0.0, 0.0);
                     for p in &r.polys {
                         let down = p.plane.n.dot(*d);
-                        if down > -0.7071 {
+                        if down > -std::f64::consts::FRAC_1_SQRT_2 {
                             continue;
                         }
                         if p.v.iter().all(|q| q.p.dot(*d) - lo < 1e-3) {
@@ -596,7 +642,7 @@ impl App {
                     .polys
                     .iter()
                     .map(|p| {
-                        if p.plane.n.dot(bd) > -0.7071 {
+                        if p.plane.n.dot(bd) > -std::f64::consts::FRAC_1_SQRT_2 {
                             None
                         } else if p.v.iter().all(|q| q.p.dot(bd) - lo < 1e-3) {
                             Some(0)
@@ -960,11 +1006,11 @@ impl App {
     /// Modell ▸ Daten abrufen ▸ Zusammenführung/Vererbung: the geometry of another part becomes
     /// an import feature of this part (merged into the current body).
     pub fn merge_inherit(&mut self) {
-        let Some(p) =
-            rfd::FileDialog::new().set_title("Zusammenführung/Vererbung: Referenzmodell wählen").set_directory(self.work_dir()).add_filter("SolidWork-Teil", &["pfprt"]).pick_file()
-        else {
-            return;
-        };
+        let dir = self.work_dir();
+        self.pick(super::creo::PickMode::Open, "Zusammenführung/Vererbung: Referenzmodell wählen", "SolidWork-Teil (.swprt)", crate::filetypes::PART_OPEN, Some(dir), "", |app, p| app.merge_inherit_from(p));
+    }
+
+    fn merge_inherit_from(&mut self, p: PathBuf) {
         let other = match std::fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str::<ModelData>(&s).map_err(|e| e.to_string())) {
             Ok(d) => d,
             Err(e) => {
@@ -1002,7 +1048,7 @@ impl App {
                 ImportFace { v, t: tr }
             })
             .collect();
-        let kind = FeatureKind::Import(ImportDef { source: format!("{}.prt", name.to_lowercase()), format: "Zusammenführung".into(), faces });
+        let kind = FeatureKind::Import(ImportDef { source: format!("{}.prt", name.to_lowercase()), format: "Zusammenführung".into(), faces, body: None });
         let id = self.data.next_id;
         let f = Feature { id, name: self.data.next_name(&kind), suppressed: false, hidden: false, kind };
         let label = format!("Geometrie von {} wurde zusammengeführt.", name.to_uppercase());

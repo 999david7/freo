@@ -25,7 +25,7 @@ fn block(name: &str, w: f64, d: f64, h: f64) -> ModelData {
 fn base() -> ModelData {
     let mut m = block("BASE", 100.0, 60.0, 20.0);
     let FeatureKind::Hole(mut h) = FeatureKind::new_hole() else { unreachable!() };
-    h.plane = Some(PlaneRef::Face(FaceRef { point: V3::new(0.0, 20.0, 0.0), normal: V3::Y }));
+    h.plane = Some(PlaneRef::Face(FaceRef { point: V3::new(0.0, 20.0, 0.0), normal: V3::Y, owner: None, key: None }));
     h.x = Dim::v(20.0);
     h.diameter = Dim::v(10.0);
     h.through_all = true;
@@ -241,4 +241,33 @@ fn flipping_a_free_coaxial_reverses_the_component() {
     asm.components[1].constraints[0].flip();
     let down = regen(&asm, &mut cache, &RegenOpts::default()).placements[&101].vector(V3::Y);
     assert!(down.dot(V3::Y) < -0.999, "flipped: {:?}", down);
+}
+
+#[test]
+fn clearance_finds_the_smallest_gap_exactly() {
+    let mut asm = AssemblyData::new("ASM0001");
+    asm.add_part(block("PLATE", 40.0, 40.0, 10.0), None);
+    let mut a = Component::new(100, "PLATE", Placement::default());
+    a.constraints.push(AsmConstraint::new(AsmCType::Default));
+    // face to face 1.5 mm apart along X
+    let mut b = Component::new(101, "PLATE", Placement::translation(V3::new(41.5, 0.0, 0.0)));
+    b.constraints.push(AsmConstraint::new(AsmCType::Fix));
+    // edge to edge: offset (43, 0, 44) → corner gap √(3² + 4²) = 5 mm from the first plate
+    let mut c = Component::new(102, "PLATE", Placement::translation(V3::new(-43.0, 0.0, 44.0)));
+    c.constraints.push(AsmConstraint::new(AsmCType::Fix));
+    asm.components = vec![a, b, c];
+    let mut cache = PartCache::default();
+    let res = regen(&asm, &mut cache, &RegenOpts::default());
+    let rows = clearance(&asm, &res, 10.0);
+    let gap = |x: u64, y: u64| rows.iter().find(|r| (r.a, r.b) == (x, y)).map(|r| r.gap);
+    assert!((gap(100, 101).unwrap() - 1.5).abs() < 1e-9, "{rows:?}");
+    assert!((gap(100, 102).unwrap() - 5.0).abs() < 1e-9, "{rows:?}");
+    assert!(gap(101, 102).is_none(), "farther than the limit");
+    assert_eq!(rows[0].gap, 1.5, "closest first");
+    let r = &rows[0];
+    assert!(((r.pb - r.pa).length() - r.gap).abs() < 1e-9);
+    // interfering pairs are not clearances
+    asm.components[1].placement = Placement::translation(V3::new(30.0, 0.0, 0.0));
+    let res = regen(&asm, &mut cache, &RegenOpts::default());
+    assert!(clearance(&asm, &res, 10.0).iter().all(|r| (r.a, r.b) != (100, 101)));
 }

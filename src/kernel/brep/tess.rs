@@ -1,15 +1,24 @@
 //! Tessellation of a body into the polygon model the rest of the program works on.
 //!
 //! Edges are sampled once and both faces at an edge use the same points, so the result is
-//! watertight. Planar faces are triangulated from their boundary; curved faces (whose domains
-//! are rectangles in (u, v) for every body the builders make) become a grid whose border
-//! points are the edges' own samples and whose inner points lie exactly on the surface.
+//! watertight. Planar faces are triangulated from their boundary; curved faces whose domains
+//! are rectangles in (u, v) become a grid whose border points are the edges' own samples and
+//! whose inner points lie exactly on the surface. Curved faces trimmed any other way (as a
+//! boolean leaves them) get the points of such a grid that lie inside, triangulated together
+//! with the boundary samples (constrained Delaunay in (u, v) scaled to the grid steps).
 
 use super::geom::*;
 use super::topo::*;
 use crate::kernel::csg::{self, CPolygon, CVertex};
 use crate::kernel::math::*;
 use crate::kernel::triangulate::triangulate;
+
+/// The polygons of one face (as `tessellate` makes them).
+pub fn face_polygons(b: &Body, f: usize, opt: &TessOptions) -> Vec<CPolygon> {
+    let mut out = vec![];
+    face_polys(b, f, opt, &mut out);
+    out
+}
 
 /// All faces as polygons tagged with their face tag; normals point outward.
 pub fn tessellate(b: &Body, opt: &TessOptions) -> Vec<CPolygon> {
@@ -29,6 +38,12 @@ fn face_polys(b: &Body, f: usize, opt: &TessOptions, out: &mut Vec<CPolygon>) {
     }
     if !face.surface.is_planar() && loops.len() == 1 {
         if let Some(polys) = grid(face, &loops[0], opt, sg) {
+            out.extend(polys);
+            return;
+        }
+    }
+    if !face.surface.is_planar() {
+        if let Some(polys) = trimmed(face, &loops, opt, sg) {
             out.extend(polys);
             return;
         }
@@ -65,7 +80,7 @@ fn distinct(mut v: Vec<f64>, eps: f64) -> Vec<f64> {
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let mut out: Vec<f64> = vec![];
     for x in v {
-        if out.last().map_or(true, |l| x - l > eps) {
+        if out.last().is_none_or(|l| x - l > eps) {
             out.push(x);
         }
     }
@@ -173,6 +188,154 @@ fn grid(face: &Face, bnd: &[(V2, V3)], opt: &TessOptions, sg: f64) -> Option<Vec
                 push_oriented(d, outward, face.tag, &mut out);
             }
         }
+    }
+    Some(out)
+}
+
+/// The arc length between samples along each parameter direction near uv: from the normal
+/// curvature of the iso-lines (infinite along a straight one).
+fn steps_at(s: &Surface, uv: V2, opt: &TessOptions) -> (f64, f64) {
+    let h = 1e-4;
+    let n = s.normal(uv.x, uv.y);
+    let (su, sv) = s.derivs(uv.x, uv.y);
+    let p = s.eval(uv.x, uv.y);
+    let k = |d: V2, len: f64| -> f64 {
+        if len < 1e-12 {
+            return f64::INFINITY;
+        }
+        let dd = (s.eval(uv.x + d.x * h, uv.y + d.y * h) - p * 2.0 + s.eval(uv.x - d.x * h, uv.y - d.y * h)) / (h * h);
+        let kappa = dd.dot(n).abs() / (len * len);
+        if kappa < 1e-9 {
+            f64::INFINITY
+        } else {
+            opt.angle_for_radius(1.0 / kappa) / kappa
+        }
+    };
+    (k(V2::X, su.length()), k(V2::Y, sv.length()))
+}
+
+fn inside_loops(p: V2, loops: &[Vec<V2>]) -> bool {
+    let mut wn = 0i32;
+    for l in loops {
+        let n = l.len();
+        for i in 0..n {
+            let (a, b) = (l[i], l[(i + 1) % n]);
+            if a.y <= p.y {
+                if b.y > p.y && (b - a).perp_dot(p - a) > 0.0 {
+                    wn += 1;
+                }
+            } else if b.y <= p.y && (b - a).perp_dot(p - a) < 0.0 {
+                wn -= 1;
+            }
+        }
+    }
+    wn != 0
+}
+
+/// Triangles of a curved face over any boundary (see the module notes). None when the face
+/// needs no inner points or the triangulator cannot keep the boundary as it is.
+fn trimmed(face: &Face, loops: &[Vec<(V2, V3)>], opt: &TessOptions, sg: f64) -> Option<Vec<CPolygon>> {
+    use crate::kernel::cdt::Cdt;
+    let s = &face.surface;
+    let uvl: Vec<Vec<V2>> = loops.iter().map(|l| l.iter().map(|q| q.0).collect()).collect();
+    let (mut lo, mut hi) = (V2::splat(f64::INFINITY), V2::splat(f64::NEG_INFINITY));
+    for p in uvl.iter().flatten() {
+        lo = lo.min(*p);
+        hi = hi.max(*p);
+    }
+    let span = hi - lo;
+    if !(span.x > 0.0 && span.y > 0.0) {
+        return None;
+    }
+    // finest steps over the domain (centre and corners), in parameter units
+    let (mut du, mut dv) = (f64::INFINITY, f64::INFINITY);
+    for q in [lo, hi, V2::new(lo.x, hi.y), V2::new(hi.x, lo.y), (lo + hi) * 0.5] {
+        let (lu, lv) = steps_at(s, q, opt);
+        let (su, sv) = s.derivs(q.x, q.y);
+        // keep cells within 4:1 in space
+        let cap = 4.0 * lu.min(lv);
+        let (lu, lv) = (lu.min(cap), lv.min(cap));
+        if su.length() > 1e-12 && lu.is_finite() {
+            du = du.min(lu / su.length());
+        }
+        if sv.length() > 1e-12 && lv.is_finite() {
+            dv = dv.min(lv / sv.length());
+        }
+    }
+    if !du.is_finite() && !dv.is_finite() {
+        return None;
+    }
+    let nu = if du.is_finite() { (span.x / du).ceil().clamp(1.0, 400.0) as usize } else { 1 };
+    let nv = if dv.is_finite() { (span.y / dv).ceil().clamp(1.0, 400.0) as usize } else { 1 };
+    let (du, dv) = (span.x / nu as f64, span.y / nv as f64);
+    // work in grid units so the Delaunay criterion sees cells as squares
+    let to = |p: V2| V2::new((p.x - lo.x) / du, (p.y - lo.y) / dv);
+    let gl: Vec<Vec<V2>> = uvl.iter().map(|l| l.iter().map(|p| to(*p)).collect()).collect();
+    let near_boundary = |g: V2| -> bool {
+        gl.iter().any(|l| (0..l.len()).any(|i| {
+            let (a, b) = (l[i], l[(i + 1) % l.len()]);
+            let d = b - a;
+            let t = if d.length_squared() > 0.0 { ((g - a).dot(d) / d.length_squared()).clamp(0.0, 1.0) } else { 0.0 };
+            (a + d * t - g).length() < 0.45
+        }))
+    };
+    let mut inner: Vec<V2> = vec![];
+    for j in 1..nv {
+        for i in 1..nu {
+            let g = V2::new(i as f64, j as f64);
+            if inside_loops(g, &gl) && !near_boundary(g) {
+                inner.push(g);
+            }
+        }
+    }
+    let all: Vec<V2> = gl.iter().flatten().copied().chain(inner.iter().copied()).collect();
+    let (mut glo, mut ghi) = (V2::splat(f64::INFINITY), V2::splat(f64::NEG_INFINITY));
+    for p in &all {
+        glo = glo.min(*p);
+        ghi = ghi.max(*p);
+    }
+    let mut cdt = Cdt::new(glo, ghi);
+    let ids: Vec<usize> = all.iter().map(|p| cdt.insert_point(*p)).collect();
+    let mut base = 0;
+    for l in &gl {
+        for k in 0..l.len() {
+            let (a, b) = (ids[base + k], ids[base + (k + 1) % l.len()]);
+            if a != b {
+                cdt.add_constraint(a, b);
+            }
+        }
+        base += l.len();
+    }
+    cdt.classify();
+    let mut back = vec![usize::MAX; cdt.points().len()];
+    for (i, &id) in ids.iter().enumerate() {
+        if back[id] == usize::MAX {
+            back[id] = i;
+        }
+    }
+    let nb: usize = gl.iter().map(|l| l.len()).sum();
+    let flat: Vec<(V2, V3)> = loops.concat();
+    let point = |i: usize| -> (V2, V3) {
+        if i < nb {
+            flat[i]
+        } else {
+            let g = inner[i - nb];
+            let uv = V2::new(lo.x + g.x * du, lo.y + g.y * dv);
+            (uv, s.eval(uv.x, uv.y))
+        }
+    };
+    let mut out = vec![];
+    for t in cdt.inside_triangles() {
+        if t.iter().any(|&v| back[v] == usize::MAX) {
+            return None;
+        }
+        let q: Vec<(V2, V3)> = t.iter().map(|&v| point(back[v])).collect();
+        let vs: Vec<CVertex> = q.iter().map(|(uv, p)| CVertex { p: *p, n: s.normal(uv.x, uv.y) * sg }).collect();
+        let c = (q[0].0 + q[1].0 + q[2].0) / 3.0;
+        push_oriented(vs, s.normal(c.x, c.y) * sg, face.tag, &mut out);
+    }
+    if out.is_empty() {
+        return None;
     }
     Some(out)
 }

@@ -1,0 +1,72 @@
+# One row per icon <ext>.png in this folder: how each platform registers that file extension.
+# role: Editor = SolidWork's own file (opens with SolidWork by default), Viewer = opened/imported as an
+# alternative app, - = not opened by SolidWork yet (export only): icon is generated but not registered.
+# Read by scripts/bundle.sh (macOS) and scripts/package-linux.sh; packaging/windows/solidwork.iss lists
+# the same rows by hand. Regenerate icns/ ico/ png/ with scripts/file-icons.sh after changing an icon.
+#ext	role	progid	mime	name_en	name_de
+swprt	Editor	SolidWork.Part	application/x-freo-part	SolidWork Part	SolidWork-Teil
+pfprt	Editor	SolidWork.PartLegacy	application/x-freo-part-legacy	SolidWork Part (older version)	SolidWork-Teil (ältere Version)
+swasm	Editor	SolidWork.Assembly	application/x-freo-assembly	SolidWork Assembly	SolidWork-Baugruppe
+pfasm	Editor	SolidWork.AssemblyLegacy	application/x-freo-assembly-legacy	SolidWork Assembly (older version)	SolidWork-Baugruppe (ältere Version)
+swdrw	Editor	SolidWork.Drawing	application/x-freo-drawing	SolidWork Drawing	SolidWork-Zeichnung
+pfdrw	Editor	SolidWork.DrawingLegacy	application/x-freo-drawing-legacy	SolidWork Drawing (older version)	SolidWork-Zeichnung (ältere Version)
+prti	Editor	SolidWork.Idea	application/x-solidwork-idea	SolidWork Idea	SolidWork-Idee
+swslice	Editor	SolidWork.Slice	application/x-solidwork-slice	SolidWork Slicer Project	SolidWork-Slicer-Projekt
+swcam	Editor	SolidWork.Cam	application/x-solidwork-cam	SolidWork CNC Project	SolidWork-CNC-Projekt
+swsim	Editor	SolidWork.Sim	application/x-solidwork-sim	SolidWork Simulation	SolidWork-Simulation
+swsch	Editor	SolidWork.Schematic	application/x-solidwork-schematic	SolidWork Schematic	SolidWork-Schaltplan
+swanim	Editor	SolidWork.Anim	application/x-solidwork-anim	SolidWork Animation	SolidWork-Animation
+swmat	Editor	SolidWork.Material	application/x-solidwork-material	SolidWork Material	SolidWork-Material
+swlib	Editor	SolidWork.Library	application/x-solidwork-library	SolidWork Library	SolidWork-Bibliothek
+swrnd	Editor	SolidWork.Render	application/x-solidwork-render	SolidWork Render Project	SolidWork-Render-Projekt
+swwire	Editor	SolidWork.Wiring	application/x-solidwork-wiring	SolidWork Wiring	SolidWork-Verdrahtung
+swbom	Editor	SolidWork.Bom	application/x-solidwork-bom	SolidWork Bill of Materials	SolidWork-Stückliste
+swproj	Editor	SolidWork.Project	application/x-solidwork-project	SolidWork Project	SolidWork-Projekt
+swtpl	Editor	SolidWork.Template	application/x-solidwork-template	SolidWork Template	SolidWork-Vorlage
+swmacro	Editor	SolidWork.Macro	application/x-solidwork-macro	SolidWork Macro	SolidWork-Makro
+swfrm	Editor	SolidWork.Format	application/x-solidwork-format	SolidWork Drawing Format	SolidWork-Format
+swnote	Editor	SolidWork.Notebook	application/x-solidwork-notebook	SolidWork Notebook	SolidWork-Notizbuch
+stp	Viewer	SolidWork.Stp	model/step	STEP Model	STEP-Modell
+step	Viewer	SolidWork.Step	model/step	STEP Model	STEP-Modell
+p21	Viewer	SolidWork.P21	model/step	STEP Model	STEP-Modell
+stl	Viewer	SolidWork.Stl	model/stl	STL Mesh	STL-Netz
+obj	Viewer	SolidWork.Obj	model/obj	OBJ Mesh	OBJ-Netz
+prt	Viewer	SolidWork.CreoPart	application/x-creo-part	Creo Part	Creo-Teil
+asm	Viewer	SolidWork.CreoAssembly	application/x-creo-assembly	Creo Assembly	Creo-Baugruppe
+dwg	Viewer	SolidWork.Dwg	image/vnd.dwg	DWG Drawing	DWG-Zeichnung
+3mf	Viewer	SolidWork.ThreeMf	model/3mf	3MF Model	3MF-Modell
+gltf	Viewer	SolidWork.Gltf	model/gltf+json	glTF Model	glTF-Modell
+ply	Viewer	SolidWork.Ply	application/x-ply	PLY Mesh	PLY-Netz
+wrl	Viewer	SolidWork.Vrml	model/vrml	VRML Model	VRML-Modell
+drw	Viewer	SolidWork.CreoDrawing	application/x-creo-drawing	Creo Drawing	Creo-Zeichnung
+dxf	Viewer	SolidWork.Dxf	image/vnd.dxf	DXF Drawing	DXF-Zeichnung
+dwt	Viewer	SolidWork.Dwt	application/x-autocad-dwt	AutoCAD Drawing Template	AutoCAD-Zeichnungsvorlage
+dws	Viewer	SolidWork.Dws	application/x-autocad-dws	AutoCAD Drawing Standards	AutoCAD-Zeichnungsstandards
+dwf	Viewer	SolidWork.Dwf	model/vnd.dwf	Design Web Format	DWF-Datei
+dwfx	Viewer	SolidWork.Dwfx	application/x-autocad-dwfx	DWFx File	DWFx-Datei
+dxe	Viewer	SolidWork.Dxe	application/x-autocad-dxe	AutoCAD Data Extraction	AutoCAD-Datenextraktion
+dst	Viewer	SolidWork.Dst	application/x-autocad-dst	AutoCAD Sheet Set	AutoCAD-Planungssatz
+bak	Viewer	SolidWork.Bak	application/x-trash	Drawing Backup	Zeichnungssicherung
+sv$	Viewer	SolidWork.Autosave	application/x-autocad-sv	AutoCAD Autosave	AutoCAD-Autosicherung
+dwl	Viewer	SolidWork.Dwl	application/x-autocad-dwl	AutoCAD Drawing Lock	AutoCAD-Zeichnungssperre
+dwl2	Viewer	SolidWork.Dwl2	application/x-autocad-dwl2	AutoCAD Drawing Lock	AutoCAD-Zeichnungssperre
+ctb	Viewer	SolidWork.Ctb	application/x-autocad-ctb	Color Plot Style Table	Farbabhängige Plotstiltabelle
+stb	Viewer	SolidWork.Stb	application/x-autocad-stb	Named Plot Style Table	Benannte Plotstiltabelle
+pc3	Viewer	SolidWork.Pc3	application/x-autocad-pc3	Plotter Configuration	Plotterkonfiguration
+pmp	Viewer	SolidWork.Pmp	application/x-autocad-pmp	Plotter Model Parameters	Plotter-Modellparameter
+lin	Viewer	SolidWork.Lin	application/x-autocad-lin	Linetype Definition	Linientyp-Definition
+pat	Viewer	SolidWork.Pat	application/x-autocad-pat	Hatch Pattern	Schraffurmuster
+shp	Viewer	SolidWork.Shp	application/x-autocad-shp	AutoCAD Shape Source	AutoCAD-Shape-Quelle
+shx	Viewer	SolidWork.Shx	application/x-autocad-shx	AutoCAD Compiled Shape	AutoCAD-Shape-/Schriftdatei
+lsp	Viewer	SolidWork.Lsp	application/x-autolisp	AutoLISP Program	AutoLISP-Programm
+fas	Viewer	SolidWork.Fas	application/x-autocad-fas	Compiled AutoLISP	Kompiliertes AutoLISP
+vlx	Viewer	SolidWork.Vlx	application/x-autocad-vlx	Visual LISP Application	Visual-LISP-Anwendung
+arx	Viewer	SolidWork.Arx	application/x-autocad-arx	ObjectARX Application	ObjectARX-Anwendung
+scr	Viewer	SolidWork.Scr	application/x-autocad-scr	AutoCAD Script	AutoCAD-Skript
+cuix	Viewer	SolidWork.Cuix	application/x-autocad-cuix	AutoCAD Customization	AutoCAD-Anpassungsdatei
+arg	Viewer	SolidWork.Arg	application/x-autocad-arg	AutoCAD Profile	AutoCAD-Profil
+atc	Viewer	SolidWork.Atc	application/x-autocad-atc	Tool Palette Catalog	Werkzeugpaletten-Katalog
+iges	Viewer	SolidWork.Iges	model/iges	IGES Model	IGES-Modell
+igs	Viewer	SolidWork.Igs	model/iges	IGES Model	IGES-Modell
+sat	Viewer	SolidWork.Sat	application/x-acis-sat	ACIS Model	ACIS-Modell
+3ds	Viewer	SolidWork.ThreeDs	image/x-3ds	3D Studio Model	3D-Studio-Modell

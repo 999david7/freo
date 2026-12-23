@@ -133,8 +133,65 @@ builds the files for x86-64 and ARM64 on all three systems, plus 32-bit x86 on W
 On first launch, SolidWork imports settings and recent files from Freo if available. It reuses
 an existing `freo-work` folder when there is no `solidwork-work` folder yet.
 
-Open a model directly with `solidwork part.pfprt` / `solidwork asm0001.pfasm`, from Finder, or by
+Open a model directly with `solidwork part.swprt` / `solidwork asm0001.swasm`, from Finder, or by
 dragging a file onto the window (a part dropped onto an open assembly is assembled).
+
+## Engineering calculations and command line
+
+**Engineering** (*Anwendungen ▸ Engineering*) calculates machine elements and shows the formula, standard, assumptions and warnings for each result. Values that depend on an assumed default are marked *Schätzwert* (estimate). Inputs accept units (`1/2 in`, `20 lbf`, `50 N*m`), and results can be shown in imperial units.
+
+- **Gears**: spur gear pairs per ISO 21771 / DIN 3960, with profile shift, working centre distance and contact ratio. Also Lewis tooth bending (an estimate) and planetary sets.
+- **Springs**: compression, extension and torsion springs per EN 13906-1/-2/-3.
+- **Bolts**: preload and tightening torque per VDI 2230-1.
+- **Bearings**: rating life per ISO 281.
+- **Drives and shafts**: shafts, torque and power, belt drives, roller chains.
+- **Sheet metal**: bend allowance and bend deduction, with the K-factor per DIN 6935.
+- **Sprockets**: ISO 606 tooth form limits.
+
+The **Bauteilgenerator** (component generator) builds these parts as ordinary feature trees:
+
+- spur and helical gears, internal gears and racks, with optional backlash;
+- ISO 606 roller chain sprockets;
+- compression springs, stepped shafts;
+- deep groove ball bearings from catalogue dimensions.
+
+The part gets parameters such as `MODUL`, `ZAEHNE`, `BREITE` and `FLANKENSPIEL`. After you change them, *Generator aus Parametern aktualisieren* recalculates the generated features and keeps the features you added yourself. The planetary calculation can build the whole planetary set as an assembly, with the teeth in mesh.
+
+**Werkstoffe** lists materials with a source for every value; unknown values stay empty. You can add your own materials as long as you give a source.
+
+The assembly tab *Spielanalyse* (clearance analysis) lists component pairs closer than 2 mm, with the exact smallest distance.
+
+The Blech tab has **Saum** (hem) and **Absatz** (jog).
+
+**Projekt** keeps revisions of your files in a vault inside the project folder. A file must be checked out before you can change it; while it is not checked out it is read-only, and saving is refused. Check-in stores a new revision. *Freigeben* freezes the file until you open a new revision.
+
+`solidwork-cli` runs the same tools without the interface. Use `--json` for machine-readable output.
+
+```bash
+solidwork-cli calc bolt d=10 class=8.8 dw=16 dh=11
+solidwork-cli generate spur-gear module=2 teeth=24 width=10 bore=8 -o gear.swprt --export gear.step
+solidwork-cli rebuild gear.swprt ZAEHNE=30
+solidwork-cli --json validate gear.swprt
+solidwork-cli convert part.step part.stl
+solidwork-cli run workflow.json
+solidwork-cli generate sprocket pitch=12.7 roller=8.51 teeth=17 width=7.2 -o sprocket.swprt
+solidwork-cli project init GEARBOX
+solidwork-cli project add gear.swprt
+solidwork-cli project checkout gear.swprt
+solidwork-cli project checkin gear.swprt -m "30 teeth"
+```
+
+Exit codes:
+
+| Code | Meaning |
+| --- | --- |
+| 0 | success |
+| 1 | runtime error |
+| 2 | usage error |
+| 3 | invalid input |
+| 4 | validation found problems |
+
+The MCP server provides the same tools as `engineering_calc`, `generate_component` and `rebuild_component`. [docs/IMPLEMENTATION_PROGRESS.md](docs/IMPLEMENTATION_PROGRESS.md) tracks the roadmap and the status of each feature.
 
 ## AI assistants (MCP)
 
@@ -154,7 +211,7 @@ up in SolidWork's Startseite. Existing installations can keep using `~/Documents
 and the `FREO_WORK_DIR` environment variable. With `SolidWork.app` installed, `command` can also be
 `/Applications/SolidWork.app/Contents/MacOS/solidwork` with `args: ["--mcp"]`.
 
-**Tools:** `new_part`, `open_model` (`.pfprt`, or STEP/STL/OBJ as an import), `save_model`,
+**Tools:** `new_part`, `open_model` (`.swprt`, or STEP/STL/OBJ as an import), `save_model`,
 `get_model_info`, `list_features`, `get_feature`, `list_geometry` (faces, edges, datums),
 `add_datum_plane`, `add_sketch`, `add_extrude`, `add_revolve`, `add_hole`, `add_round`,
 `add_chamfer`, `add_shell`, `add_pattern`, `add_mirror`, `add_feature_json`, `edit_feature`,
@@ -233,6 +290,8 @@ for all agents). It only shows up once `mcp.servers.solidwork` is configured. Ch
 - **Spritzguss/Guss**: draft colours against the pull direction with undercut detection, projected area, clamping force, parting plane, shrinkage, wall thickness and cooling time for nine plastics and casting alloys; selects the faces without draft and starts a draft on them
 - **Expert Moldbase**: standard plate stack for 1 to 8 cavities with guide pillars, screws, ejector stroke, mould height, steel weight, a matching injection moulding machine, a section drawing and a CSV parts list
 - **Spritzgussanalyse**: filling simulation with fill time (animated), pressure, wall thickness, cooling time, fill quality, weld lines and air traps
+- **Belastungstest**: stress test for metals, plastics and other materials: marks the hottest spot, says whether the part holds and how much of it is idle, and on request removes the idle material (new part or STL; the original stays)
+- **Automatisch optimieren**: one-click topology optimisation: finds the lightest shape that still holds and checks it on a finer mesh; with a minimum thickness and, for 3D printing, no overhangs that need support
 - **Generatives Design**: topology optimisation from the loads of the structural study, with symmetry, live progress and STL export
 - **Ansys Simulation, Simulate, Simulate Ergebnisse, Flow Analysis**: high-accuracy studies, a mesh convergence study, side-by-side result comparison with report and CSV, and a pipe-flow calculator
 - **Mathcad**: a calculation sheet stored in the part that reads model parameters and mass properties and writes results back as parameters; four templates
@@ -318,17 +377,21 @@ For the PCB editor, Idea pages and connector profiles, see [PCB editor, Idea pag
 
 **Viewing & analysis**
 - Spin/pan/zoom (mouse, trackpad, pinch), standard and saved orientations, refit, perspective
+- Einstellungen ▸ Darstellung ▸ App-Design: the original look with green accents or the same in red, either as the standard
+- Einstellungen ▸ Tastenkürzel, Maus, Trackpad, Tastatur: own keys for every command (two each, with a check for keys already in use, export and import), button layouts like Creo, SolidWorks, Fusion 360, Onshape or Blender, separate wheel and trackpad functions, speeds and directions, side buttons, and a cube to try them on
 - Display styles: shading with reflections, shading with edges, shading, hidden line, no hidden, wireframe; transparency, appearance colours
 - Datum display toggles, section view through any datum plane with offset
 - Pre-selection highlighting, selection filters, context menus
 - Measure (area, length, diameter, distance, angle), mass properties (volume, area, mass, centre of gravity, inertia tensor, bounding box) with material densities, thickness and short-edge checks, model report
 
 **Live-Simulation**
-- Five study types are available for a part. **Real World** combines outdoor exposure, heat transfer and static mechanics. The other studies cover **structural** linear statics, **thermal** steady heat conduction, **modal** natural frequencies and mode shapes, and **fluid** flow around or through the part.
+- Seven study types are available for a part. **Real World** combines outdoor exposure, heat transfer and static mechanics. The other studies cover **structural** linear statics, **steady, layered and transient thermal** conduction, **modal** natural frequencies and mode shapes, and **fluid** flow around or through the part.
 - Constraints and loads picked on faces: fixed, displacement, frictionless, symmetry; force, moment, pressure, gravity, centrifugal, linear acceleration; temperature, convection, heat flow, heat flux; inlet, outlet, wind
 - The solver runs beside the UI on a worker thread and restarts when the model or the study changes
 - Results on the model: fringe plot with legend (von Mises stress, displacement, safety factor, temperature, heat flux, flow velocity), animated deformation with scale, stream lines, probes, and a simulation report
-- Statics and steady heat conduction use fully integrated 27-node quadratic bricks. Thermal strains use the nodal temperature field. Modal analysis uses the consistent mass matrix and removes the admissible rigid motions of each connected body.
+- **Instationäre Wärmeleitung** adds time stepping, a uniform volume source and a temperature history. Use `solidwork-cli --json heat part.swprt` to run a saved transient study. See the [workflow, assumptions and verification results](docs/TRANSIENT_HEAT.md) and [CAE roadmap](docs/SIMULATION_ROADMAP.md).
+- **Wärmeleitung in Schichten** assigns separate materials and heat sources to contacting rectangular bodies in a native part. Compare the power on both sides of each ideal interface in the report. See the [steel and copper example, equations and checks](docs/LAYERED_HEAT.md).
+- Statics and all three conduction studies use fully integrated 27-node quadratic bricks. Thermal strains use the nodal temperature field. Modal analysis uses the consistent mass matrix and removes the admissible rigid motions of each connected body.
 - Flow uses a double-precision regularized D3Q19 lattice Boltzmann solver with no-slip voxel walls and velocity or pressure openings. The report gives the simulated duration and the change between successive time averages. Internal studies also report inlet and outlet mass flow.
 - The simulation tests cover beam bending, axial vibration under mesh refinement, heat conduction, stress-free thermal expansion, and the pressure gradient in a fully developed square duct.
 
@@ -347,7 +410,7 @@ The solvers and numerical exports use 64-bit floating point (about 15–16 signi
 - Annotation features group them in the model tree; move, reattach, remove, clean up dimensions
 - Combination states with Creo's state tabs below the graphics window, and a model grid
 
-**Assemblies (`.pfasm`)**
+**Assemblies (`.swasm`)**
 - New ▸ Assembly with ASM_RIGHT / ASM_TOP / ASM_FRONT / ASM_DEF_CSYS; **assemble** part files (also by drag-and-drop or from the folder browser), **create** a new part in the assembly, repeat instances
 - **Component Placement** tab: Automatic, Coincident, Distance, Angle Offset, Parallel, Normal, Default and Fix constraints between planar surfaces, cylindrical surfaces (their axes), datum planes, axes, points and straight edges; offset, flip, constraint list, **Allow Assumptions**, live status (no constraints / partially constrained (n DOF) / fully constrained / invalid)
 - Drag the component being placed to move it (⇧-drag rotates); the free degrees of freedom follow the mouse while the constraints hold
@@ -356,7 +419,7 @@ The solvers and numerical exports use 64-bit floating point (about 15–16 signi
 - **Open a component** to edit its features with the rest of the assembly drawn as transparent context, then return to the assembly; saving writes modified parts back to their files
 - **Exploded view** with adjustable distance, **Bill of Materials** (quantities, volumes, masses, CSV export), **Global Interference**, assembly **mass properties** from each part's density, per-part colours
 
-**Drawings (`.pfdrw`)**
+**Drawings (`.swdrw`)**
 - New ▸ Drawing with Creo's dialog: default model (the part or assembly in session, or browse), template with front / top / right projection views and a pictorial view scaled to fit, or empty with format; ISO A4–A0 and ANSI A–E sheets, landscape or portrait, third- or first-angle projection
 - Drawing format: border with zone markers and a title block (company, title, drawing number, scale, size, sheet *n* of *m*, projection symbol, drawn by, date, material) edited in Drawing Properties
 - **Layout** tab: multiple sheets, general views (saved orientations), projection views aligned to their parent, detail views (circular boundary, own scale), 2D cross-sections through a datum plane (hatched cut faces, cutting-plane line with arrows and letters), per-view scale and display style, axes and centre marks, exploded assembly views, Lock View Movement, Open Model (edit in 3D, then return to the drawing)
@@ -380,8 +443,9 @@ The solvers and numerical exports use 64-bit floating point (about 15–16 signi
 
 **Files**
 
+- Drawing formats (`.swfrm`) are chosen as *Blattrahmen* in a drawing, which keeps a copy. Notebooks (`.swnote`) hand their parameters to a part (*Neues Teil damit*, or *Parameter ▸ Datei ▸ Aus Notizbuch übernehmen*).
 - Idea pages (`.prti`) store pen strokes and embedded reference images together.
-- Native `.pfprt` / `.pfasm` / `.pfdrw` (JSON with the full history; a drawing also embeds its model)
+- Native `.swprt` / `.swasm` / `.swdrw` (JSON with the full history; a drawing also embeds its model)
 - **Import**: STEP AP203 / AP214 / AP242 (B-rep with analytic and B-spline surfaces, tessellated; assemblies are flattened), STL and OBJ, opened as a part or inserted into a part as an import feature
 - **Export**: STEP AP214 (faceted B-rep, one body per component), STL (binary/ASCII), OBJ, PLY, VRML 2.0, glTF 2.0 and 3MF
 - Native Creo files (`.prt`, `.asm`, `.drw`, with or without version number) are recognised and listed, but their geometry is in PTC's closed format and cannot be read; SolidWork explains this and points to a STEP export of the same model
@@ -447,11 +511,20 @@ The solvers and numerical exports use 64-bit floating point (about 15–16 signi
 | Select / add | click / ⇧- or ⌘-click |
 | Edit dimensions | double-click a surface |
 | Edit definition | double-click a tree item, or the mini toolbar |
+| Start a sketch / extrude / revolve / sweep / blend | S / X / D / Z / V |
+| Start a hole / round / chamfer / draft / shell / rib | B / R / F / N / H / L |
+| Start a pattern / mirror / plane / axis / coordinate system | M / G / E / A / K |
+| In an open feature: sketch / type the main value / flip / remove material | S / W / U / E |
+| In an open feature: thin / surface / next depth type / symmetric / through all / preview | D / F / T / M / A / V |
+| In Drehen: pick the axis / 90° / 180° / 360° | X / 1 / 2 / 4 |
 | OK / cancel feature or placement | Enter / Esc |
 | Move / rotate the component being placed | drag / ⇧-drag |
 | New / open | ⌘N / ⌘O |
 | Undo / redo / regenerate | ⌘Z / ⇧⌘Z / ⌘G |
-| Sketcher: line chain / corner rectangle | L / R |
+| Sketcher: line / rectangle / circle / arc / spline / ellipse / polygon | L / R / K or C / B / S / E / N |
+| Sketcher: point / centerline / fillet / chamfer / trim / mirror / offset | P / M / V / F / T / G / O |
+| Sketcher: dimension / select | D / A |
+| 2D drafting command line, German short forms | K circle, B arc, RE rectangle, KO copy, SU trim, AB fillet … |
 | Sketcher: select all / toggle construction | ⌘⌥A / ⇧G |
 
 ## Architecture
@@ -502,6 +575,54 @@ FREO_DEMO=sim:structural FREO_SHOT=sim.png FREO_EXIT=1 cargo run --release
 FREO_DEMO=sketch FREO_DEMO_POPUP=palette:8 FREO_SHOT=palette.png FREO_EXIT=1 cargo run --release
 ```
 
+## File types
+
+| Extension | Contents |
+|---|---|
+| `.swprt` | Individual mechanical part |
+| `.swasm` | Mechanical assembly |
+| `.swdrw` | Drawing of a part or assembly |
+| `.swsch` | Electronic schematic and board (Leiterplatte) |
+| `.swcam` | CNC manufacturing setup |
+| `.swsim` | Engineering simulation (Live-Simulation studies) |
+| `.swslice` | 3D printing slicer project |
+| `.swanim` | Mechanical animation (Mechanismus with its analysis results) |
+| `.swmat` | Material definition: density, colour, stiffness, thermal values, yield strength |
+| `.swlib` | Component library: a collection of parts to build into an assembly or open |
+| `.swrnd` | Rendering project: Render Studio scene, material, light, quality and the view |
+| `.swwire` | Electrical wiring of an assembly (Assembler wires and pin programs) |
+| `.swbom` | Bill of materials of an assembly |
+| `.swproj` | Complete engineering project: the files that belong together |
+| `.swtpl` | Document template: new parts or assemblies start as a copy of it |
+| `.swmacro` | Automation macro: modelling commands run on the open part |
+| `.swfrm` | Drawing format: border, zones, title block and texts of a sheet |
+| `.swnote` | Notebook: pages of sketches and typed notes, and parameters for parts |
+
+The tool files are saved and opened from the **Projekt** group of each tool's ribbon, or with
+*Datei ▸ Öffnen*, the file browser or a double-click. Each one remembers the part or assembly it
+belongs to and opens it first (also when both files were moved to another folder together).
+Slicer projects never contain the printer's network address or API key.
+
+The other files are saved from *Datei ▸ SolidWork-Dateien* and open like any file:
+
+- **Material:** saving takes the part's density and colour, plus the mechanical values of the
+  matching simulation material. Opening assigns them to the open part (one undo step).
+- **Vorlage:** opening starts a new, unsaved document as a copy of the template.
+- **Bibliothek:** saving adds the open part (or every part of the open assembly) to the library,
+  replacing parts of the same name. Opening lists the parts to build in (*Einbauen*) or open.
+- **Stückliste:** opening shows the table in the Informationsfenster.
+- **Projekt:** saving lists every SolidWork file in the model's folder, plus the assembly's parts
+  stored elsewhere. Opening shows the list and opens the main model.
+- **Makro:** JSON with a list of steps, each a modelling command named like the MCP tools
+  (`add_extrude`, `add_hole`, `set_parameters`, …) with its arguments:
+  `{"solidwork":"swmacro","version":1,"data":{"steps":[{"tool":"set_parameters","args":{"parameters":{"W":120}}}]}}`.
+  *Datei ▸ Makro ausführen* (or opening the file) runs it on the open part as one undo step;
+  if a step fails, nothing changes. Macros cannot open, save, import or export files.
+  *Makro speichern* writes the part's parameter values as a macro.
+
+*Mechanismus ▸ Als GIF exportieren* saves the played analysis as a looping GIF animation. Files of earlier
+versions (`.pfprt`, `.pfasm`, `.pfdrw`) still open; they are saved with the new extensions.
+
 ## Mechanismus
 
 In an assembly, *Anwendungen ▸ Mechanismus* opens the Mechanismus tab. Components connected by
@@ -513,7 +634,7 @@ bodies along their free motion with the mouse or with one slider per joint axis.
 analysis steps through time, solves all closed loops together, stops at joint limits, checks
 interference between parts and records an animation that *Wiedergabe* plays back on a timeline.
 *Messungen* plots position, velocity and acceleration of body points, joint axes and distances.
-Connections, motors, analyses, measures and results are saved in the `.pfasm` file.
+Connections, motors, analyses, measures and results are saved in the `.swasm` file.
 
 ```bash
 FREO_DEMO=mech:play FREO_SHOT=mech.png FREO_EXIT=1 cargo run --release   # also ribbon, tree, joint, motor, analysis, measures, drag

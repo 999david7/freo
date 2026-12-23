@@ -89,14 +89,14 @@ pub fn screw(spec: &ThreadSpec, length: u16, head: Head) -> Result<ModelData, St
         }
     };
     if let Some(sk) = recess {
-        let top = PlaneRef::Face(FaceRef { point: V3::Y * h, normal: V3::Y });
+        let top = PlaneRef::Face(FaceRef { point: V3::Y * h, normal: V3::Y, owner: None, key: None });
         add("Antrieb", extrude(top, sk, 0.60 * h, true, true));
     }
-    let shaft = FaceRef { point: V3::new(d / 2.0, -len / 2.0, 0.0), normal: V3::X };
+    let shaft = FaceRef { point: V3::new(d / 2.0, -len / 2.0, 0.0), normal: V3::X, owner: None, key: None };
     add("Außengewinde", FeatureKind::Thread(ThreadDef { face: Some(shaft), diameter: Dim::v(d), pitch: Dim::v(spec.pitch), length: Dim::v(len), flip: false }));
     m.interface = vec![
         IfaceItem { name: "Bohrungsachse".into(), ty: AsmCType::Coincident, r: IfaceRef::Axis(6) },
-        IfaceItem { name: "Auflagefläche".into(), ty: AsmCType::Coincident, r: IfaceRef::Surface { face: FaceRef { point: V3::X * (0.70 * d), normal: -V3::Y }, planar: true } },
+        IfaceItem { name: "Auflagefläche".into(), ty: AsmCType::Coincident, r: IfaceRef::Surface { face: FaceRef { point: V3::X * (0.70 * d), normal: -V3::Y, owner: None, key: None }, planar: true } },
     ];
     Ok(m)
 }

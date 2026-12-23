@@ -155,7 +155,7 @@ impl Grid {
         let mut solid = vec![false; n.iter().product()];
         for (j, row) in hits.iter_mut().enumerate() {
             row.sort_by(f64::total_cmp);
-            for pair in row.chunks_exact(2) {
+            for pair in row.as_chunks::<2>().0 {
                 let start = (pair[0] - 0.5).ceil().max(0.0) as usize;
                 let end = ((pair[1] - 0.5).ceil().max(0.0) as usize).min(n[0]);
                 if start < end {
@@ -356,7 +356,7 @@ impl Mesh {
                             o * o
                         })
                         .sum();
-                    if best.map_or(true, |b| d < b.0) {
+                    if best.is_none_or(|b| d < b.0) {
                         best = Some((d, c));
                     }
                 }

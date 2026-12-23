@@ -7,13 +7,35 @@
 //! and queue the paths for the app to pick up on its next frame.
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+/// ⌘Q or "Beenden" in the Dock was chosen; the app asks before it goes.
+static QUIT: AtomicBool = AtomicBool::new(false);
+static WAKE: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+/// Whether quitting was asked for since the last call.
+pub fn take_quit() -> bool {
+    QUIT.swap(false, Ordering::Relaxed)
+}
+
+/// `f` brings the app to its next frame when quitting was asked for.
+pub fn on_quit(f: impl Fn() + Send + Sync + 'static) {
+    let _ = WAKE.set(Box::new(f));
+}
 
 static OPENED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 /// Paths Finder asked us to open since the last call.
 pub fn take() -> Vec<PathBuf> {
     OPENED.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default()
+}
+
+/// Hands a file to the app as if Finder had (sent by another window).
+pub fn push(p: PathBuf) {
+    if let Ok(mut v) = OPENED.lock() {
+        v.push(p);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -31,6 +53,56 @@ mod imp {
     }
     #[link(name = "AppKit", kind = "framework")]
     extern "C" {}
+    extern "C" {
+        static _dispatch_main_q: c_void;
+        fn dispatch_async_f(queue: *const c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
+    }
+
+    /// Lets the program `pid` (another window) take the front. macOS wants the active program
+    /// to agree to that.
+    pub fn activate(pid: u32) {
+        unsafe {
+            let get: unsafe extern "C" fn(Id, Sel, i32) -> Id = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            let other = get(objc_getClass(c"NSRunningApplication".as_ptr()), sel(c"runningApplicationWithProcessIdentifier:"), pid as i32);
+            if other.is_null() {
+                return;
+            }
+            let app = send0(objc_getClass(c"NSApplication".as_ptr()), sel(c"sharedApplication"));
+            let yield_to = sel(c"yieldActivationToApplication:");
+            let responds: unsafe extern "C" fn(Id, Sel, Sel) -> bool = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            // macOS 14 and later
+            if responds(app, sel(c"respondsToSelector:"), yield_to) {
+                send_id(app, yield_to, other);
+            }
+            // NSApplicationActivateAllWindows | NSApplicationActivateIgnoringOtherApps
+            send_usize(other, sel(c"activateWithOptions:"), 3);
+        }
+    }
+
+    extern "C" fn front_now(_: *mut c_void) {
+        unsafe {
+            let app = send0(objc_getClass(c"NSApplication".as_ptr()), sel(c"sharedApplication"));
+            let flag: unsafe extern "C" fn(Id, Sel, bool) = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            flag(app, sel(c"activateIgnoringOtherApps:"), true);
+            let is: unsafe extern "C" fn(Id, Sel) -> bool = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            let windows = send0(app, sel(c"windows"));
+            for i in 0..count(windows) {
+                let w = send_usize(windows, sel(c"objectAtIndex:"), i);
+                if is(w, sel(c"isMiniaturized")) {
+                    send_id(w, sel(c"deminiaturize:"), std::ptr::null_mut());
+                }
+                if is(w, sel(c"isVisible")) && is(w, sel(c"canBecomeMainWindow")) {
+                    send_id(w, sel(c"makeKeyAndOrderFront:"), std::ptr::null_mut());
+                }
+            }
+        }
+    }
+
+    /// Brings this program's window to the front, also out of the Dock. From any thread: a
+    /// hidden window draws no frames that could do it.
+    pub fn front() {
+        unsafe { dispatch_async_f(&raw const _dispatch_main_q, std::ptr::null_mut(), front_now) }
+    }
 
     fn sel(s: &CStr) -> Sel {
         unsafe { sel_registerName(s.as_ptr()) }
@@ -110,6 +182,15 @@ mod imp {
         }
     }
 
+    /// ⌘Q would end the program at once, without the question about unsaved work: refused here
+    /// (NSTerminateCancel) and handed to the app, which closes its window after asking.
+    extern "C" fn should_terminate(_this: Id, _cmd: Sel, _app: Id) -> usize {
+        let Some(wake) = super::WAKE.get() else { return 1 };
+        super::QUIT.store(true, super::Ordering::Relaxed);
+        wake();
+        0
+    }
+
     /// Call before the event loop starts. On a cold launch AppKit hands over the files
     /// before `applicationDidFinishLaunching`, earlier than any eframe callback, and the
     /// delegate class does not exist yet — so the method goes onto NSObject, where the
@@ -121,6 +202,7 @@ mod imp {
                 return;
             }
             let ok = class_addMethod(root, sel(c"application:openURLs:"), open_urls as *const c_void, c"v@:@@".as_ptr());
+            class_addMethod(root, sel(c"applicationShouldTerminate:"), should_terminate as *const c_void, c"Q@:@".as_ptr());
             if std::env::var("FREO_DEBUG_OPEN").is_ok() {
                 eprintln!("open-url handler installed: {}", ok);
             }
@@ -129,10 +211,16 @@ mod imp {
 }
 
 #[cfg(target_os = "macos")]
-pub use imp::{install, trash};
+pub use imp::{activate, front, install, trash};
 
 #[cfg(not(target_os = "macos"))]
 pub fn install() {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn activate(_pid: u32) {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn front() {}
 
 #[cfg(not(target_os = "macos"))]
 pub fn trash(_path: &std::path::Path) -> Result<std::path::PathBuf, String> {

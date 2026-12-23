@@ -1,5 +1,5 @@
 //! Einstellungen: one window for all of SolidWork's preferences, with a page list on the left
-//! (Darstellung, Maus & Tastatur, Dateien & Ordner, 3D-Druck, Über). Opened with the gear on
+//! (Darstellung, Tastenkürzel, Maus, Trackpad, Tastatur, Dateien & Ordner, 3D-Druck, Über). Opened with the gear on
 //! the tab strip, ⌘, , Datei ▸ Einstellungen and the Einstellungen group of the Startseite.
 //! Changes apply at once and are kept between sessions, like the macOS system settings.
 
@@ -18,18 +18,24 @@ use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, RichText, Se
 pub enum SetPage {
     #[default]
     Display,
-    Input,
+    Keys,
+    Mouse,
+    Pad,
+    Keyboard,
     Files,
     Print,
     About,
 }
 
 impl SetPage {
-    pub const ALL: [SetPage; 5] = [SetPage::Display, SetPage::Input, SetPage::Files, SetPage::Print, SetPage::About];
+    pub const ALL: [SetPage; 8] = [SetPage::Display, SetPage::Keys, SetPage::Mouse, SetPage::Pad, SetPage::Keyboard, SetPage::Files, SetPage::Print, SetPage::About];
     pub fn name(self) -> &'static str {
         match self {
             SetPage::Display => "Darstellung",
-            SetPage::Input => "Maus & Tastatur",
+            SetPage::Keys => "Tastenkürzel",
+            SetPage::Mouse => "Maus",
+            SetPage::Pad => "Trackpad",
+            SetPage::Keyboard => "Tastatur",
             SetPage::Files => "Dateien & Ordner",
             SetPage::Print => "3D-Druck",
             SetPage::About => "Über SolidWork",
@@ -38,7 +44,10 @@ impl SetPage {
     fn icon(self) -> Icon {
         match self {
             SetPage::Display => Icon::ModelDisplay,
-            SetPage::Input => Icon::Options,
+            SetPage::Keys => Icon::Options,
+            SetPage::Mouse => Icon::SkSelect,
+            SetPage::Pad => Icon::MoPlane,
+            SetPage::Keyboard => Icon::TlFeatList,
             SetPage::Files => Icon::Open,
             SetPage::Print => Icon::PrPrinter,
             SetPage::About => Icon::Help,
@@ -67,14 +76,14 @@ impl App {
     pub fn settings_window(&mut self, ctx: &egui::Context) {
         let Some(mut page) = self.creo.hm.settings else { return };
         let mut done = false;
-        let alive = cwin(ctx, "settings_dlg", "Einstellungen", false, pos2(330.0, 90.0), 780.0, |ui| {
+        let alive = cwin(ctx, "settings_dlg", "Einstellungen", pos2(330.0, 90.0), 820.0, |ui| {
             pad(ui, 0.0, |ui| {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                     // page list
                     egui::Frame::NONE.fill(PANEL_BG).inner_margin(egui::Margin::symmetric(6, 8)).show(ui, |ui| {
                         ui.set_width(186.0);
-                        ui.set_min_height(590.0);
+                        ui.set_min_height(562.0);
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
                             for pg in SetPage::ALL {
@@ -84,36 +93,41 @@ impl App {
                             }
                         });
                     });
-                    let (sep, _) = ui.allocate_exact_size(vec2(1.0, 606.0), Sense::hover());
+                    let (sep, _) = ui.allocate_exact_size(vec2(1.0, 578.0), Sense::hover());
                     ui.painter().rect_filled(sep, 0.0, SEP);
                     ui.vertical(|ui| {
                         egui::Frame::NONE.inner_margin(egui::Margin { left: 16, right: 14, top: 12, bottom: 6 }).show(ui, |ui| {
-                            ui.set_width(560.0);
+                            ui.set_width(600.0);
                             ui.label(RichText::new(page.name()).size(18.0).strong().color(TEXT));
                             ui.add_space(6.0);
-                            egui::ScrollArea::vertical().id_salt("settings_scroll").max_height(500.0).auto_shrink([false, false]).show(ui, |ui| {
-                                ui.set_width(540.0);
-                                match page {
-                                    SetPage::Display => self.settings_display(ui),
-                                    SetPage::Input => self.settings_input(ui),
-                                    SetPage::Files => self.settings_files(ui),
-                                    SetPage::Print => self.settings_print(ui),
-                                    SetPage::About => self.settings_about(ui),
-                                }
-                            });
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                lbl(ui, "Änderungen werden sofort übernommen.");
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if btn(ui, "Fertig", 90.0, 1) {
-                                        done = true;
+                            // the key list scrolls by itself, below its search field
+                            if page == SetPage::Keys {
+                                ui.allocate_ui(vec2(580.0, 500.0), |ui| {
+                                    ui.set_min_height(500.0);
+                                    self.settings_keys(ui);
+                                });
+                            } else {
+                                egui::ScrollArea::vertical().id_salt(("settings_scroll", page.name())).max_height(500.0).auto_shrink([false, false]).show(ui, |ui| {
+                                    ui.set_width(580.0);
+                                    match page {
+                                        SetPage::Display => self.settings_display(ui),
+                                        SetPage::Keys => {}
+                                        SetPage::Mouse => self.settings_mouse(ui),
+                                        SetPage::Pad => self.settings_pad(ui),
+                                        SetPage::Keyboard => self.settings_keyboard(ui),
+                                        SetPage::Files => self.settings_files(ui),
+                                        SetPage::Print => self.settings_print(ui),
+                                        SetPage::About => self.settings_about(ui),
                                     }
                                 });
-                            });
+                            }
+                            ui.add_space(8.0);
+                            lbl(ui, "Änderungen werden sofort übernommen.");
                         });
                     });
                 });
             });
+            done = super::dlgkit::footer(ui, &[], &[("Fertig", true)]).is_some();
         });
         // a page button may have closed it (e.g. the folder picker)
         if self.creo.hm.settings.is_none() {
@@ -125,9 +139,11 @@ impl App {
     fn settings_display(&mut self, ui: &mut egui::Ui) {
         let mut o = self.display_opts();
         let before = o;
+        self.settings_theme(ui);
+        ui.add_space(4.0);
         fieldset(ui, "Standard-Darstellungsstil", |ui| {
             for (i, s) in Style::ALL.iter().enumerate() {
-                if radio(ui, o.style == i, &format!("{}   ({})", s.name(), s.shortcut()), true) {
+                if radio(ui, o.style == i, &navinput::tip(ui.ctx(), s.name(), s.act()), true) {
                     o.style = i;
                 }
             }
@@ -199,18 +215,9 @@ impl App {
         if btn(ui, "Standard wiederherstellen", 120.0, 0) {
             self.apply_display_opts(DisplayOpts::default());
             self.set_background(Background::Standard);
+            super::themes::show(self.creo.theme_std);
             self.say("Darstellung auf Standard zurückgesetzt.", MsgKind::Success);
         }
-    }
-
-    fn settings_input(&mut self, ui: &mut egui::Ui) {
-        fieldset(ui, "Maus, Trackpad und Tastenkürzel", |ui| super::dialogs::controls_grid(ui));
-        ui.add_space(6.0);
-        fieldset(ui, "Anzeigestil", |ui| {
-            for s in Style::ALL {
-                super::dialogs::key_row(ui, s.name(), &s.shortcut().replace("Strg+", "⌘"));
-            }
-        });
     }
 
     fn settings_files(&mut self, ui: &mut egui::Ui) {
@@ -381,8 +388,8 @@ fn page_row(ui: &mut egui::Ui, pg: SetPage, on: bool) -> bool {
     if on {
         p.rect_filled(r, 3.0, SEL_BG);
         p.rect_stroke(r, 3.0, Stroke::new(1.0_f32, SEL_BORDER), egui::StrokeKind::Inside);
-    } else if resp.hovered() {
-        p.rect_filled(r, 3.0, HOVER_BG);
+    } else {
+        super::anim::hover_fill(p, r, 3.0, &resp, true, HOVER_BG);
     }
     icons::paint(p, Rect::from_center_size(pos2(r.left() + 18.0, r.center().y), vec2(18.0, 18.0)), pg.icon(), true);
     p.text(pos2(r.left() + 36.0, r.center().y), Align2::LEFT_CENTER, pg.name(), FontId::proportional(14.0), TEXT);

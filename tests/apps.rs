@@ -140,7 +140,7 @@ fn generative_design_removes_material_and_keeps_the_load_path() {
     f.faces = vec![SimFace::of(&r.topo, face(&r, V3::X))];
     f.vec = [0.0, -500.0, 0.0];
     s.items.push(f);
-    let inp = topopt::OptInput { topo: r.topo.clone(), study: s, volume: 0.4, iterations: 25, elements: 3000, filter: 1.5, symmetry: None, keep_skin: false };
+    let inp = topopt::OptInput { topo: r.topo.clone(), study: s, volume: 0.4, iterations: 25, elements: 3000, filter: 1.5, symmetry: None, keep_skin: false, keep_faces: vec![], make: Default::default() };
     let res = topopt::run(&inp, &shared()).expect("optimise");
     let pct = res.out.summary.iter().find(|x| x.0 == "Ergebnis").unwrap().1.clone();
     let share: f64 = pct.split('(').nth(1).unwrap().split('%').next().unwrap().trim().parse().unwrap();
@@ -253,9 +253,7 @@ fn gdt_advisor_proposes_a_datum_frame_and_finds_holes() {
 #[test]
 fn render_studio_draws_the_part() {
     let r = plate(60.0, 40.0, 20.0);
-    let mut cam = freo::app::camera::Camera::default();
-    cam.target = r.topo.bbox.center();
-    cam.scale = 50.0;
+    let cam = freo::app::camera::Camera { target: r.topo.bbox.center(), scale: 50.0, ..Default::default() };
     let s = raytrace::Settings {
         width: 48,
         height: 32,

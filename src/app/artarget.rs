@@ -2,7 +2,7 @@
 //! A target sits on one side of the model's bounding box, at a distance; it is saved with the
 //! part and drawn in the graphics window.
 
-use super::dlgkit::{combo, field, lbl, LINE};
+use super::dlgkit::{combo, field, lbl};
 use super::icons::{self, Icon};
 use super::ribbon::{group, large, theme::*};
 use super::*;
@@ -189,7 +189,8 @@ impl App {
             if a.sub == 0 {
                 return;
             }
-            egui::Frame::NONE.fill(Color32::from_rgb(250, 250, 250)).stroke(Stroke::new(1.0_f32, LINE)).inner_margin(12.0).show(ui, |ui| {
+            dlgkit::frame(ui.ctx()).inner_margin(dlgkit::MARGIN).show(ui, |ui| {
+                dlgkit::controls(ui);
                 ui.set_width(180.0);
                 ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
                 ui.visuals_mut().override_text_color = Some(TEXT);

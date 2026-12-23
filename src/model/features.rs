@@ -56,6 +56,8 @@ pub enum DepthType {
     ThroughAll,
     ToNext,
     ToSelected,
+    /// Durch bis: up to a selected face (planar or cylindrical) of the part, `until_face`
+    ThroughUntil,
 }
 
 impl DepthType {
@@ -66,6 +68,7 @@ impl DepthType {
             DepthType::ThroughAll => "Durch alle",
             DepthType::ToNext => "Bis zur nächsten",
             DepthType::ToSelected => "Bis zur ausgewählten",
+            DepthType::ThroughUntil => "Durch bis",
         }
     }
 }
@@ -75,14 +78,21 @@ pub enum Side2 {
     None,
     Blind,
     ThroughAll,
+    /// Bis zur nächsten Fläche entgegen der Profilrichtung
+    ToNext,
+    /// Bis zu `to_ref2` (Ebene / ebene Fläche) oder `to_point2` (Bezugspunkt)
+    ToSelected,
 }
 
 impl Side2 {
+    pub const ALL: [Side2; 5] = [Side2::None, Side2::Blind, Side2::ToNext, Side2::ThroughAll, Side2::ToSelected];
     pub fn label(self) -> &'static str {
         match self {
             Side2::None => "Keine",
             Side2::Blind => "Variabel",
             Side2::ThroughAll => "Durch alle",
+            Side2::ToNext => "Bis zur nächsten",
+            Side2::ToSelected => "Bis zur ausgewählten",
         }
     }
 }
@@ -94,6 +104,34 @@ pub enum PlaneKind {
     Right,
     Offset,
     Angle,
+    /// Mittelebene: halfway between two parallel planes; for planes that are not parallel the
+    /// plane bisecting their angle (Winkelhalbierende 1, or 2 with `flip`)
+    Midplane,
+    /// Durch drei Bezugspunkte (`points`)
+    ThreePoints,
+    /// Normal zur Achse `axis`, durch den Bezugspunkt `points[0]` (or the axis point)
+    NormalToAxis,
+    /// Parallel zu `reference`, durch den Bezugspunkt `points[0]`
+    ParallelThroughPoint,
+    /// Tangential an die Zylinderfläche `face`, parallel zu `reference` (die Seite, auf die die
+    /// Normale von `reference` zeigt; `flip` nimmt die andere Seite)
+    Tangent,
+}
+
+impl PlaneKind {
+    /// The kinds a user creates in the Bezugsebene dialog, with their labels.
+    pub const USER: [(PlaneKind, &'static str); 7] = [
+        (PlaneKind::Offset, "Versatz"),
+        (PlaneKind::Angle, "Durch Achse (Winkel)"),
+        (PlaneKind::Midplane, "Mittelebene"),
+        (PlaneKind::ThreePoints, "Durch drei Punkte"),
+        (PlaneKind::NormalToAxis, "Normal zur Achse"),
+        (PlaneKind::ParallelThroughPoint, "Parallel durch Punkt"),
+        (PlaneKind::Tangent, "Tangential an Zylinder"),
+    ];
+    pub fn label(self) -> &'static str {
+        Self::USER.iter().find(|k| k.0 == self).map(|k| k.1).unwrap_or("Standard")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -104,11 +142,20 @@ pub struct DatumPlaneDef {
     pub axis: Option<AxisRef>,
     pub angle: Dim,
     pub flip: bool,
+    /// Second plane of a Mittelebene
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference2: Option<PlaneRef>,
+    /// Datum points (feature ids): three for ThreePoints, one for the point-based kinds
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub points: Vec<u64>,
+    /// Cylinder of a tangent plane
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face: Option<FaceRef>,
 }
 
 impl DatumPlaneDef {
     pub fn builtin(kind: PlaneKind) -> Self {
-        DatumPlaneDef { kind, reference: None, offset: Dim::v(50.0), axis: None, angle: Dim::v(45.0), flip: false }
+        DatumPlaneDef { kind, reference: None, offset: Dim::v(50.0), axis: None, angle: Dim::v(45.0), flip: false, reference2: None, points: vec![], face: None }
     }
 }
 
@@ -117,6 +164,26 @@ pub enum AxisKind {
     TwoPlanes,
     World,
     Normal,
+    /// Durch zwei Bezugspunkte (`points`)
+    TwoPoints,
+    /// Entlang einer geraden Kante, oder die Achse einer kreisförmigen Kante (`edge`)
+    Edge,
+    /// Achse einer Zylinder- oder Kegelfläche (`face`)
+    Surface,
+}
+
+impl AxisKind {
+    pub const USER: [(AxisKind, &'static str); 6] = [
+        (AxisKind::TwoPlanes, "Schnitt zweier Ebenen"),
+        (AxisKind::World, "Koordinatensystemachse"),
+        (AxisKind::Normal, "Senkrecht zur Ebene"),
+        (AxisKind::TwoPoints, "Durch zwei Punkte"),
+        (AxisKind::Edge, "Durch Kante"),
+        (AxisKind::Surface, "Zylinder-/Kegelachse"),
+    ];
+    pub fn label(self) -> &'static str {
+        Self::USER.iter().find(|k| k.0 == self).map(|k| k.1).unwrap_or("")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -127,6 +194,78 @@ pub struct DatumAxisDef {
     pub world: u8,
     pub x: Dim,
     pub y: Dim,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub points: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge: Option<EdgeRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face: Option<FaceRef>,
+}
+
+impl DatumAxisDef {
+    pub fn new(kind: AxisKind) -> DatumAxisDef {
+        DatumAxisDef { kind, p1: None, p2: None, world: 1, x: Dim::v(0.0), y: Dim::v(0.0), points: vec![], edge: None, face: None }
+    }
+}
+
+/// How a datum point is placed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PointKind {
+    /// Versatz von einem Koordinatensystem (`csys`, BASIS when None) in `coord` coordinates
+    #[default]
+    Offset,
+    /// Auf einer Kante: at `ratio` of its length (or at length `ratio` with `by_length`), from
+    /// its start (or its end with `from_end`)
+    OnEdge,
+    /// Schnitt der Achse `axis` mit der Ebene `plane`
+    AxisPlane,
+}
+
+impl PointKind {
+    pub const ALL: [(PointKind, &'static str); 3] = [(PointKind::Offset, "Versatz Koordinatensystem"), (PointKind::OnEdge, "Auf Kante"), (PointKind::AxisPlane, "Schnitt Achse/Ebene")];
+    pub fn label(self) -> &'static str {
+        Self::ALL.iter().find(|k| k.0 == self).map(|k| k.1).unwrap_or("")
+    }
+}
+
+/// Coordinates of an offset datum point: x, y, z; or radius, θ (°, in the XY plane from X), z;
+/// or radius, θ, φ (°, from the Z axis).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CoordType {
+    #[default]
+    Cartesian,
+    Cylindrical,
+    Spherical,
+}
+
+impl CoordType {
+    pub const ALL: [(CoordType, &'static str); 3] = [(CoordType::Cartesian, "Kartesisch"), (CoordType::Cylindrical, "Zylindrisch"), (CoordType::Spherical, "Sphärisch")];
+    /// Labels of the three values.
+    pub fn names(self) -> [&'static str; 3] {
+        match self {
+            CoordType::Cartesian => ["X", "Y", "Z"],
+            CoordType::Cylindrical => ["Radius", "θ (°)", "Z"],
+            CoordType::Spherical => ["Radius", "θ (°)", "φ (°)"],
+        }
+    }
+    /// Local cartesian coordinates of the three values.
+    pub fn to_cartesian(self, a: f64, b: f64, c: f64) -> V3 {
+        match self {
+            CoordType::Cartesian => V3::new(a, b, c),
+            CoordType::Cylindrical => {
+                let t = b.to_radians();
+                V3::new(a * t.cos(), a * t.sin(), c)
+            }
+            CoordType::Spherical => {
+                let (t, f) = (b.to_radians(), c.to_radians());
+                V3::new(a * f.sin() * t.cos(), a * f.sin() * t.sin(), a * f.cos())
+            }
+        }
+    }
+}
+
+fn half() -> Dim {
+    Dim::v(0.5)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -134,6 +273,44 @@ pub struct DatumPointDef {
     pub x: Dim,
     pub y: Dim,
     pub z: Dim,
+    #[serde(default)]
+    pub kind: PointKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csys: Option<u64>,
+    #[serde(default)]
+    pub coord: CoordType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge: Option<EdgeRef>,
+    #[serde(default = "half")]
+    pub ratio: Dim,
+    #[serde(default)]
+    pub by_length: bool,
+    #[serde(default)]
+    pub from_end: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axis: Option<AxisRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plane: Option<PlaneRef>,
+}
+
+impl DatumPointDef {
+    /// A point at x, y, z of BASIS.
+    pub fn xyz(x: f64, y: f64, z: f64) -> DatumPointDef {
+        DatumPointDef {
+            x: Dim::v(x),
+            y: Dim::v(y),
+            z: Dim::v(z),
+            kind: PointKind::Offset,
+            csys: None,
+            coord: CoordType::Cartesian,
+            edge: None,
+            ratio: half(),
+            by_length: false,
+            from_end: false,
+            axis: None,
+            plane: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -158,6 +335,29 @@ pub struct ExtrudeDef {
     /// End reference for the "To Selected" depth option.
     #[serde(default)]
     pub to_ref: Option<PlaneRef>,
+    /// "To Selected" up to a datum point instead: the end lies in the plane through the point
+    /// parallel to the sketch plane
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_point: Option<u64>,
+    /// Side 2 "To Selected": a plane / planar face, or a datum point
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_ref2: Option<PlaneRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_point2: Option<u64>,
+    /// "Durch bis": the face the extrusion runs up to (planar or cylindrical)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_face: Option<FaceRef>,
+    /// Typ ▸ Fläche: the feature makes a Sammelfläche (open sheet) instead of adding or
+    /// removing material; open sketches are allowed then
+    #[serde(default)]
+    pub surface: bool,
+    /// Geschlossene Enden: the surface keeps its end caps (a closed quilt)
+    #[serde(default)]
+    pub capped: bool,
+    /// Verdrehung: the section turns about the sketch origin by this angle (degrees) over the
+    /// full depth, as for helical gears; 0 = a straight extrusion
+    #[serde(default = "d0")]
+    pub twist: Dim,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -166,8 +366,83 @@ pub struct RevolveDef {
     pub sketch: Sketch,
     pub symmetric: bool,
     pub angle: Dim,
+    /// Seite 2: the section also turns this angle the other way (not with `symmetric`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angle2: Option<Dim>,
     pub flip: bool,
     pub remove: bool,
+    /// Typ ▸ Fläche: the feature makes a Sammelfläche (open sheet) instead of adding or
+    /// removing material; open sketches are allowed then
+    #[serde(default)]
+    pub surface: bool,
+    /// Geschlossene Enden: the surface keeps its end caps (a closed quilt)
+    #[serde(default)]
+    pub capped: bool,
+    /// Drehachse from outside the sketch (a datum axis, a feature axis or a world axis); it
+    /// must lie in the sketch plane and wins over a centerline in the sketch
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axis: Option<AxisRef>,
+    /// Dünn: the sketch's curves are thickened by `thickness` (centred) instead of filled
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub thin: bool,
+    #[serde(default = "default_revolve_thickness", skip_serializing_if = "is_default_revolve_thickness")]
+    pub thickness: Dim,
+    /// Drehachse along a straight (or around a circular) edge of the part
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axis_edge: Option<EdgeRef>,
+    /// Bis ausgewählt: side 1 turns up to this plane (through the axis) or datum point
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_ref: Option<PlaneRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_point: Option<u64>,
+    /// Bis ausgewählt for side 2
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_ref2: Option<PlaneRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_point2: Option<u64>,
+    /// Which side of the curves the Dünn wall grows to
+    #[serde(default, skip_serializing_if = "ThinSide::is_default")]
+    pub thin_side: ThinSide,
+}
+
+/// Dünn: the wall centred on the sketched curves, or entirely on one side of them (side 1 is
+/// left of the curve's direction, outside of a circle).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ThinSide {
+    #[default]
+    Both,
+    Side1,
+    Side2,
+}
+
+impl ThinSide {
+    pub fn is_default(&self) -> bool {
+        *self == ThinSide::Both
+    }
+    /// share of the thickness on side 1 (left)
+    pub fn left_share(&self) -> f64 {
+        match self {
+            ThinSide::Both => 0.5,
+            ThinSide::Side1 => 1.0,
+            ThinSide::Side2 => 0.0,
+        }
+    }
+    pub fn label(&self) -> &'static str {
+        match self {
+            ThinSide::Both => "Mittig",
+            ThinSide::Side1 => "Seite 1",
+            ThinSide::Side2 => "Seite 2",
+        }
+    }
+    pub const ALL: [ThinSide; 3] = [ThinSide::Both, ThinSide::Side1, ThinSide::Side2];
+}
+
+fn default_revolve_thickness() -> Dim {
+    Dim::v(1.0)
+}
+
+fn is_default_revolve_thickness(d: &Dim) -> bool {
+    *d == default_revolve_thickness()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -181,6 +456,59 @@ pub struct SweepDef {
     pub mode: SweepMode,
     #[serde(default)]
     pub section2: Sketch,
+    /// Typ ▸ Fläche: the feature makes a Sammelfläche (open sheet) instead of adding or
+    /// removing material; open sketches are allowed then
+    #[serde(default)]
+    pub surface: bool,
+    /// Geschlossene Enden: the surface keeps its end caps (a closed quilt)
+    #[serde(default)]
+    pub capped: bool,
+    /// Zusätzliche Leitkurven (Variabler Querschnitt), sketched on the trajectory's plane. At
+    /// every station the section is solved again with TRAJPAR (0 … 1 along the trajectory) and,
+    /// for the n-th extra trajectory, TRAJn_X / TRAJn_Y: where it crosses the section plane, in
+    /// section coordinates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trajectories: Vec<Sketch>,
+    /// Steuerung der Schnittebene (normaler Zug)
+    #[serde(default, skip_serializing_if = "SweepOrient::is_default")]
+    pub orient: SweepOrient,
+    /// Richtungsreferenz für „Normal zu Projektion“ und „Konstante Normalenrichtung“
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orient_dir: Option<AxisRef>,
+    /// Richtung als Normale einer Ebene (Bezugsebene oder ebene Fläche), wenn `orient_dir` fehlt
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orient_plane: Option<PlaneRef>,
+    /// X-Leitkurve: index into `trajectories`; the section's x axis points at where that
+    /// trajectory crosses the section plane (horizontal/vertical control)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x_traj: Option<usize>,
+}
+
+/// How the section plane is placed along the trajectory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SweepOrient {
+    /// Normal zu Leitkurve: the section plane stays normal to the trajectory
+    #[default]
+    NormalToTrajectory,
+    /// Normal zu Projektion: the section plane contains the direction and is normal to the
+    /// trajectory projected along it (section y axis = the direction)
+    NormalToProjection,
+    /// Konstante Normalenrichtung: the section plane stays normal to the direction
+    ConstantNormal,
+}
+
+impl SweepOrient {
+    pub const ALL: [SweepOrient; 3] = [SweepOrient::NormalToTrajectory, SweepOrient::NormalToProjection, SweepOrient::ConstantNormal];
+    pub fn is_default(&self) -> bool {
+        *self == SweepOrient::NormalToTrajectory
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            SweepOrient::NormalToTrajectory => "Normal zu Leitkurve",
+            SweepOrient::NormalToProjection => "Normal zu Projektion",
+            SweepOrient::ConstantNormal => "Konstante Normalenrichtung",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -203,6 +531,13 @@ pub struct BlendDef {
     pub remove: bool,
     #[serde(default)]
     pub rotational: bool,
+    /// Typ ▸ Fläche: the feature makes a Sammelfläche (open sheet) instead of adding or
+    /// removing material; open sketches are allowed then
+    #[serde(default)]
+    pub surface: bool,
+    /// Geschlossene Enden: the surface keeps its end caps (a closed quilt)
+    #[serde(default)]
+    pub capped: bool,
 }
 
 /// Coordinate system offset and rotated (X, then Y, then Z) from BASIS.
@@ -238,9 +573,45 @@ pub struct HelixDef {
     pub plane: Option<PlaneRef>,
     pub profile: Sketch,
     pub section: Sketch,
+    /// pitch at the start of the profile (and everywhere when `pitch_points` is empty)
     pub pitch: Dim,
     pub left_handed: bool,
     pub remove: bool,
+    /// Variable Steigung: further pitch values at distances along the axis from the profile
+    /// start; the pitch changes linearly between them and stays constant after the last
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pitch_points: Vec<PitchPoint>,
+    /// Volumen-Spiralzug: the section (with its own centerline) turned about that centerline
+    /// is a tool body that moves along the helix, turning with it about the helix axis; the
+    /// feature is the region the tool passes through.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub volume: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PitchPoint {
+    pub at: Dim,
+    pub pitch: Dim,
+}
+
+/// Turn angle (radians) of a helix after `a` along its axis, for pitch values `(position, pitch)`
+/// sorted by position, starting at 0: the pitch is linear between them and constant after the
+/// last, so the angle is 2π ∫ da / p(a), integrated exactly per segment.
+pub fn helix_angle(points: &[(f64, f64)], a: f64) -> f64 {
+    let mut turns = 0.0;
+    for (k, &(x0, p0)) in points.iter().enumerate() {
+        if a <= x0 {
+            break;
+        }
+        let (x1, p1) = match points.get(k + 1) {
+            Some(&(x1, p1)) if a > x1 => (x1, p1),
+            Some(&(x1, p1)) => (a, p0 + (p1 - p0) * (a - x0) / (x1 - x0)),
+            None => (a, p0),
+        };
+        let dx = x1 - x0;
+        turns += if (p1 - p0).abs() < 1e-12 * p0 { dx / p0 } else { dx * (p1 / p0).ln() / (p1 - p0) };
+    }
+    turns * std::f64::consts::TAU
 }
 
 /// Cosmetic thread on a cylindrical surface.
@@ -569,6 +940,11 @@ pub struct RoundDef {
     /// Optionen ▸ Anhängen: Fläche – the round is made as a new surface, the solid stays
     #[serde(default)]
     pub surface: bool,
+    /// Feine Rundungen: finer round sections, and where two rounded edges of a set meet at an
+    /// angle the rounds are mitred to each other instead of ending square (which left wedges
+    /// and notches in the corner)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fine: bool,
 }
 
 /// Accepts rounds saved before round sets existed (`edges` + `radius`), and never yields an
@@ -582,26 +958,28 @@ enum RoundRepr {
         transitions: Vec<Transition>,
         #[serde(default)]
         surface: bool,
+        #[serde(default)]
+        fine: bool,
     },
     Single { edges: Vec<EdgeRef>, radius: Dim },
 }
 
 impl From<RoundRepr> for RoundDef {
     fn from(r: RoundRepr) -> RoundDef {
-        let (mut sets, transitions, surface) = match r {
+        let (mut sets, transitions, surface, fine) = match r {
             RoundRepr::Single { edges, radius } => {
                 let mut s = RoundSet::new(3.0);
                 s.edges = edges;
                 s.radius = radius;
                 s.radius_end = default_radius();
-                (vec![s], vec![], false)
+                (vec![s], vec![], false, false)
             }
-            RoundRepr::Sets { sets, transitions, surface } => (sets, transitions, surface),
+            RoundRepr::Sets { sets, transitions, surface, fine } => (sets, transitions, surface, fine),
         };
         if sets.is_empty() {
             sets.push(RoundSet::new(3.0));
         }
-        RoundDef { sets, transitions, surface }
+        RoundDef { sets, transitions, surface, fine }
     }
 }
 
@@ -753,6 +1131,28 @@ impl ChamferDef {
 pub struct ShellDef {
     pub faces: Vec<FaceRef>,
     pub thickness: Dim,
+    /// Flächen mit eigener Dicke (Creo: Nicht-Standard-Dicke)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other: Vec<ShellFaceThickness>,
+    /// Dicke nach außen: the material grows outside the original surfaces
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outward: bool,
+    /// Ausgeschlossene Flächen: the material-adding features these faces belong to (a boss, a
+    /// rib) stay solid; the cavity does not enter them
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded: Vec<FaceRef>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ShellFaceThickness {
+    pub face: FaceRef,
+    pub thickness: Dim,
+}
+
+impl ShellDef {
+    pub fn new(faces: Vec<FaceRef>, thickness: Dim) -> ShellDef {
+        ShellDef { faces, thickness, other: vec![], outward: false, excluded: vec![] }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -773,6 +1173,23 @@ pub enum PatternKind {
     Fill,
     Curve,
     Table,
+    /// Bemaßungsmuster: each instance is the leader regenerated with dimensions changed by
+    /// `dim_incs` (times the instance index); `count1` instances
+    Dimension,
+    /// Punktmuster: one instance at every sketched point (`sketch` on `sketch_plane`) and every
+    /// datum point in `point_ids`, projected onto that plane
+    Point,
+    /// Referenzmuster: follows the instances of another pattern (`ref_pattern`, or the pattern
+    /// of the leader's parent when empty)
+    Reference,
+}
+
+/// One driving dimension of a dimension pattern: a field of the leader's definition (dotted
+/// path as in get_feature, e.g. "x", "diameter", "sketch.points.2.p.0") and its increment.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DimIncrement {
+    pub path: String,
+    pub inc: Dim,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -781,15 +1198,85 @@ pub enum FillGrid {
     Square,
     Diamond,
     Triangle,
+    /// concentric circles around the leader, `fill_spacing` apart radially and along each circle
+    Circle,
+    /// an Archimedean spiral around the leader (turns `fill_spacing` apart), points `fill_spacing`
+    /// apart along it
+    Spiral,
 }
 
 impl FillGrid {
+    pub const ALL: [FillGrid; 5] = [FillGrid::Square, FillGrid::Diamond, FillGrid::Triangle, FillGrid::Circle, FillGrid::Spiral];
     pub fn label(self) -> &'static str {
         match self {
             FillGrid::Square => "Quadrat",
             FillGrid::Diamond => "Raute",
             FillGrid::Triangle => "Dreieck",
+            FillGrid::Circle => "Kreis",
+            FillGrid::Spiral => "Spirale",
         }
+    }
+
+    /// Grid points around the leader (at the origin, which is left out) out to `reach`; spacing `s`,
+    /// grid turned by `rot` (radians).
+    pub fn points(self, s: f64, rot: f64, reach: f64) -> Vec<crate::kernel::math::V2> {
+        use crate::kernel::math::V2;
+        let (u, v) = (V2::new(rot.cos(), rot.sin()), V2::new(-rot.sin(), rot.cos()));
+        let mut out = vec![];
+        let max = 20000;
+        match self {
+            FillGrid::Square | FillGrid::Diamond | FillGrid::Triangle => {
+                let (bu, bv) = match self {
+                    FillGrid::Square => (u * s, v * s),
+                    FillGrid::Diamond => ((u + v) * (s / 2f64.sqrt()), (v - u) * (s / 2f64.sqrt())),
+                    _ => (u * s, u * (s * 0.5) + v * (s * 3f64.sqrt() * 0.5)),
+                };
+                let n = ((reach / (s * 0.5)).ceil() as i64 + 1).min(80);
+                for i in -n..=n {
+                    for j in -n..=n {
+                        if i != 0 || j != 0 {
+                            out.push(bu * i as f64 + bv * j as f64);
+                        }
+                    }
+                }
+            }
+            FillGrid::Circle => {
+                let rings = ((reach / s).ceil() as usize).min(200);
+                for k in 1..=rings {
+                    let r = s * k as f64;
+                    let n = ((std::f64::consts::TAU * k as f64).round() as usize).max(1);
+                    for i in 0..n {
+                        let a = rot + std::f64::consts::TAU * i as f64 / n as f64;
+                        out.push(V2::new(a.cos(), a.sin()) * r);
+                    }
+                    if out.len() > max {
+                        break;
+                    }
+                }
+            }
+            FillGrid::Spiral => {
+                // r = b·θ with b = s/2π; arc length L(θ) = b/2·(θ√(1+θ²) + asinh θ); the next
+                // point is exactly s further along the arc (Newton on L)
+                let b = s / std::f64::consts::TAU;
+                let arc = |t: f64| b * 0.5 * (t * (1.0 + t * t).sqrt() + t.asinh());
+                let mut th = std::f64::consts::TAU;
+                while b * th <= reach + s && out.len() < max {
+                    let a = th + rot;
+                    out.push(V2::new(a.cos(), a.sin()) * (b * th));
+                    let goal = arc(th) + s;
+                    let mut t = th + s / (b * (1.0 + th * th).sqrt());
+                    for _ in 0..30 {
+                        let f = arc(t) - goal;
+                        t -= f / (b * (1.0 + t * t).sqrt());
+                        if f.abs() < 1e-12 * s {
+                            break;
+                        }
+                    }
+                    th = t;
+                }
+            }
+        }
+        out
     }
 }
 
@@ -841,6 +1328,384 @@ pub struct PatternDef {
     pub curve_spacing: Dim,
     #[serde(default)]
     pub curve_follow: bool,
+    /// Instanzen ausgelassen (Creo: schwarzer Punkt): [index in direction 1, index in direction 2],
+    /// 1-based; the leader is [1, 1]. Patterns with one index (axis, table, fill, curve) number
+    /// their instances [2, 1], [3, 1], … in creation order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded: Vec<[u32; 2]>,
+    /// Bemaßungsmuster: the dimensions that change from instance to instance
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dim_incs: Vec<DimIncrement>,
+    /// Punktmuster: datum points carrying instances
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub point_ids: Vec<u64>,
+    /// Referenzmuster: the pattern to follow (None: found from the leader's parents)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_pattern: Option<u64>,
+}
+
+/// The features owning the faces and edges this definition refers to (as recorded in its
+/// face and edge references).
+pub fn ref_owners(kind: &FeatureKind) -> Vec<u64> {
+    fn walk(v: &serde_json::Value, out: &mut Vec<u64>) {
+        match v {
+            serde_json::Value::Object(o) => {
+                if let Some(x) = o.get("owner").and_then(|x| x.as_u64()) {
+                    out.push(x);
+                }
+                if let Some(a) = o.get("owners").and_then(|x| x.as_array()) {
+                    out.extend(a.iter().filter_map(|x| x.as_u64()));
+                }
+                for c in o.values() {
+                    walk(c, out);
+                }
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|c| walk(c, out)),
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    if let Ok(v) = serde_json::to_value(kind) {
+        walk(&v, &mut out);
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Every face and edge reference inside a definition.
+pub fn collect_refs(kind: &FeatureKind) -> (Vec<FaceRef>, Vec<EdgeRef>) {
+    fn walk(v: &serde_json::Value, faces: &mut Vec<FaceRef>, edges: &mut Vec<EdgeRef>) {
+        match v {
+            serde_json::Value::Object(o) => {
+                if o.contains_key("point") && o.contains_key("normal") {
+                    if let Ok(f) = serde_json::from_value::<FaceRef>(v.clone()) {
+                        faces.push(f);
+                        return;
+                    }
+                }
+                if ["a", "m", "b", "n1", "n2"].iter().all(|k| o.contains_key(*k)) {
+                    if let Ok(e) = serde_json::from_value::<EdgeRef>(v.clone()) {
+                        edges.push(e);
+                        return;
+                    }
+                }
+                o.values().for_each(|c| walk(c, faces, edges));
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|c| walk(c, faces, edges)),
+            _ => {}
+        }
+    }
+    let (mut faces, mut edges) = (vec![], vec![]);
+    if let Ok(v) = serde_json::to_value(kind) {
+        walk(&v, &mut faces, &mut edges);
+    }
+    (faces, edges)
+}
+
+/// The definition with every face and edge reference moved by `x` (for a reference pattern
+/// instance). The moved faces belong to the followed pattern: owners in `sources` (the features
+/// it patterns) become `pattern`; generator keys are dropped.
+pub fn moved_refs(kind: &FeatureKind, x: &crate::kernel::math::Xform, sources: &[u64], pattern: u64) -> Result<FeatureKind, String> {
+    use crate::kernel::math::V3;
+    use serde_json::Value;
+    fn v3(v: &Value) -> Option<V3> {
+        let a = v.as_array()?;
+        (a.len() == 3).then(|| V3::new(a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(0.0), a[2].as_f64().unwrap_or(0.0)))
+    }
+    fn put(o: &mut serde_json::Map<String, Value>, k: &str, p: V3) {
+        o.insert(k.into(), serde_json::json!([p.x, p.y, p.z]));
+    }
+    fn walk(v: &mut Value, x: &crate::kernel::math::Xform, sources: &[u64], pattern: u64) {
+        let remap = |v: &mut Value| {
+            if let Some(id) = v.as_u64() {
+                if sources.contains(&id) {
+                    *v = serde_json::json!(pattern);
+                }
+            }
+        };
+        match v {
+            Value::Object(o) => {
+                let face = o.contains_key("point") && o.contains_key("normal") && o.get("point").and_then(v3).is_some();
+                let edge = ["a", "m", "b", "n1", "n2"].iter().all(|k| o.get(*k).and_then(v3).is_some());
+                if face {
+                    let (p, n) = (v3(&o["point"]).unwrap(), v3(&o["normal"]).unwrap());
+                    put(o, "point", x.point(p));
+                    put(o, "normal", x.vector(n));
+                    if let Some(ow) = o.get_mut("owner") {
+                        remap(ow);
+                    }
+                    o.remove("key");
+                } else if edge {
+                    for k in ["a", "m", "b"] {
+                        let p = v3(&o[k]).unwrap();
+                        put(o, k, x.point(p));
+                    }
+                    for k in ["n1", "n2"] {
+                        let n = v3(&o[k]).unwrap();
+                        put(o, k, x.vector(n));
+                    }
+                    if let Some(Value::Array(a)) = o.get_mut("owners") {
+                        a.iter_mut().for_each(remap);
+                    }
+                    o.remove("keys");
+                } else {
+                    for (_, c) in o.iter_mut() {
+                        walk(c, x, sources, pattern);
+                    }
+                }
+            }
+            Value::Array(a) => {
+                for c in a {
+                    walk(c, x, sources, pattern);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut v = serde_json::to_value(kind).map_err(|e| e.to_string())?;
+    walk(&mut v, x, sources, pattern);
+    serde_json::from_value(v).map_err(|e| e.to_string())
+}
+
+/// A reference a feature uses (for Referenzen ersetzen): a datum (plane, axis, point) by id, a
+/// face or an edge by its stored geometry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RefItem {
+    Datum(u64),
+    Face(FaceRef),
+    Edge(EdgeRef),
+}
+
+/// JSON keys of the enum variants that hold a datum id: PlaneRef::Datum, AxisRef::Axis and the
+/// Plane/Axis/Point variants of interface and annotation references.
+const DATUM_KEYS: [&str; 4] = ["Datum", "Plane", "Axis", "Point"];
+
+fn v3_of(v: &serde_json::Value) -> Option<crate::kernel::math::V3> {
+    let a = v.as_array()?;
+    if a.len() != 3 {
+        return None;
+    }
+    Some(crate::kernel::math::V3::new(a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?))
+}
+
+fn same_face(a: &FaceRef, b: &FaceRef) -> bool {
+    let tol = 1e-6 * (1.0 + a.point.length().max(b.point.length()));
+    a.point.distance(b.point) <= tol && a.normal.dot(b.normal) > 1.0 - 1e-9
+}
+
+fn same_edge(a: &EdgeRef, b: &EdgeRef) -> bool {
+    let tol = 1e-6 * (1.0 + a.m.length().max(b.m.length()));
+    a.a.distance(b.a) <= tol && a.m.distance(b.m) <= tol && a.b.distance(b.b) <= tol
+}
+
+fn json_face(o: &serde_json::Map<String, serde_json::Value>) -> Option<FaceRef> {
+    if o.get("point").and_then(v3_of).is_some() && o.get("normal").and_then(v3_of).is_some() {
+        serde_json::from_value(serde_json::Value::Object(o.clone())).ok()
+    } else {
+        None
+    }
+}
+
+fn json_edge(o: &serde_json::Map<String, serde_json::Value>) -> Option<EdgeRef> {
+    if ["a", "m", "b", "n1", "n2"].iter().all(|k| o.get(*k).and_then(v3_of).is_some()) {
+        serde_json::from_value(serde_json::Value::Object(o.clone())).ok()
+    } else {
+        None
+    }
+}
+
+/// Every datum, face and edge reference of a definition, each once, in the order found.
+pub fn list_refs(kind: &FeatureKind) -> Vec<RefItem> {
+    fn walk(v: &serde_json::Value, out: &mut Vec<RefItem>) {
+        match v {
+            serde_json::Value::Object(o) => {
+                if o.len() == 1 {
+                    let (k, x) = o.iter().next().unwrap();
+                    if DATUM_KEYS.contains(&k.as_str()) {
+                        if let Some(id) = x.as_u64() {
+                            if !out.contains(&RefItem::Datum(id)) {
+                                out.push(RefItem::Datum(id));
+                            }
+                            return;
+                        }
+                    }
+                }
+                if let Some(f) = json_face(o) {
+                    if !out.iter().any(|r| matches!(r, RefItem::Face(g) if same_face(g, &f))) {
+                        out.push(RefItem::Face(f));
+                    }
+                    return;
+                }
+                if let Some(e) = json_edge(o) {
+                    if !out.iter().any(|r| matches!(r, RefItem::Edge(g) if same_edge(g, &e))) {
+                        out.push(RefItem::Edge(e));
+                    }
+                    return;
+                }
+                o.values().for_each(|c| walk(c, out));
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|c| walk(c, out)),
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    if let Ok(v) = serde_json::to_value(kind) {
+        walk(&v, &mut out);
+    }
+    out
+}
+
+/// What a datum id can stand for, by the JSON key of the reference holding it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DatumClass {
+    Plane,
+    Axis,
+    Point,
+}
+
+impl DatumClass {
+    fn fits(self, key: &str) -> bool {
+        match self {
+            DatumClass::Plane => key == "Datum" || key == "Plane",
+            DatumClass::Axis => key == "Axis",
+            DatumClass::Point => key == "Point",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            DatumClass::Plane => "Ebene",
+            DatumClass::Axis => "Achse",
+            DatumClass::Point => "Punkt",
+        }
+    }
+}
+
+fn key_label(key: &str) -> &'static str {
+    match key {
+        "Datum" | "Plane" => "Ebene",
+        "Axis" => "Achse",
+        _ => "Punkt",
+    }
+}
+
+/// The definition with every use of `from` replaced by `to`, and how many places changed.
+/// `to_class` says what a datum `to` is (plane, axis or point). A plane (datum or planar face)
+/// replaces a plane, an axis an axis, a point a point, a face a face, an edge an edge; a face
+/// may replace a datum plane where a plane is expected (sketch and placement planes) and the
+/// other way round.
+pub fn replace_ref(kind: &FeatureKind, from: &RefItem, to: &RefItem, to_class: Option<DatumClass>) -> Result<(FeatureKind, usize), String> {
+    use serde_json::{json, Value};
+    fn walk(v: &mut Value, from: &RefItem, to: &RefItem, to_class: Option<DatumClass>, n: &mut usize, plane_slot: bool) -> Result<(), String> {
+        let Value::Object(o) = v else {
+            if let Value::Array(a) = v {
+                for c in a {
+                    walk(c, from, to, to_class, n, false)?;
+                }
+            }
+            return Ok(());
+        };
+        // a datum id in a PlaneRef/AxisRef/… variant
+        if o.len() == 1 {
+            let (k, x) = o.iter().next().map(|(k, x)| (k.clone(), x.clone())).unwrap();
+            if DATUM_KEYS.contains(&k.as_str()) && x.is_u64() {
+                if let RefItem::Datum(id) = from {
+                    if x.as_u64() == Some(*id) {
+                        match to {
+                            RefItem::Datum(nid) => {
+                                let c = to_class.ok_or("Unbekannte neue Referenz")?;
+                                if !c.fits(&k) {
+                                    return Err(format!("Hier wird eine {} erwartet, die neue Referenz ist eine {}.", key_label(&k), c.label()));
+                                }
+                                o.insert(k, json!(nid));
+                            }
+                            RefItem::Face(f) if k == "Datum" => {
+                                *v = json!({ "Face": f });
+                            }
+                            RefItem::Face(f) if k == "Plane" => {
+                                *v = json!({ "Surface": { "face": f, "planar": true } });
+                            }
+                            _ => return Err(format!("Hier wird eine {} erwartet.", key_label(&k))),
+                        }
+                        *n += 1;
+                    }
+                }
+                return Ok(());
+            }
+            // PlaneRef::Face holding the face to replace: may become a datum plane
+            if k == "Face" {
+                if let (Some(f), RefItem::Face(old), RefItem::Datum(nid)) = (x.as_object().and_then(json_face), from, to) {
+                    if same_face(&f, old) {
+                        if to_class != Some(DatumClass::Plane) {
+                            return Err("Hier wird eine Ebene erwartet.".into());
+                        }
+                        *v = json!({ "Datum": nid });
+                        *n += 1;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        if let Some(f) = json_face(o) {
+            if let RefItem::Face(old) = from {
+                if same_face(&f, old) {
+                    match to {
+                        RefItem::Face(nf) => {
+                            *v = serde_json::to_value(nf).map_err(|e| e.to_string())?;
+                            *n += 1;
+                        }
+                        _ => return Err(if plane_slot { "Hier wird eine Ebene erwartet.".into() } else { "Hier wird eine Fläche erwartet.".to_string() }),
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if let Some(e) = json_edge(o) {
+            if let RefItem::Edge(old) = from {
+                if same_edge(&e, old) {
+                    match to {
+                        RefItem::Edge(ne) => {
+                            *v = serde_json::to_value(ne).map_err(|e| e.to_string())?;
+                            *n += 1;
+                        }
+                        _ => return Err("Hier wird eine Kante erwartet.".into()),
+                    }
+                }
+            }
+            return Ok(());
+        }
+        for (_, c) in o.iter_mut() {
+            walk(c, from, to, to_class, n, false)?;
+        }
+        Ok(())
+    }
+    let mut v = serde_json::to_value(kind).map_err(|e| e.to_string())?;
+    let mut n = 0;
+    walk(&mut v, from, to, to_class, &mut n, false)?;
+    let k = serde_json::from_value(v).map_err(|e| e.to_string())?;
+    Ok((k, n))
+}
+
+/// The leader's definition with the field at `path` changed by `delta`: a dimension (text)
+/// becomes "(old) + delta", a plain number grows by delta.
+pub fn bump_field(kind: &FeatureKind, path: &str, delta: f64) -> Result<FeatureKind, String> {
+    let mut v = serde_json::to_value(kind).map_err(|e| e.to_string())?;
+    let inner = v.as_object_mut().and_then(|o| o.values_mut().next()).ok_or("Feature ohne Definition")?;
+    let mut cur = inner;
+    for part in path.split('.') {
+        cur = match cur {
+            serde_json::Value::Object(o) => o.get_mut(part),
+            serde_json::Value::Array(a) => part.parse::<usize>().ok().and_then(|i| a.get_mut(i)),
+            _ => None,
+        }
+        .ok_or_else(|| format!("Das Maß „{}“ gibt es im Ausgangs-KE nicht.", path))?;
+    }
+    match cur {
+        serde_json::Value::String(s) => *s = format!("({}) + ({})", s, fmt_num(delta, 9)),
+        serde_json::Value::Number(n) => *cur = serde_json::json!(n.as_f64().unwrap_or(0.0) + delta),
+        _ => return Err(format!("„{}“ ist kein Maß.", path)),
+    }
+    serde_json::from_value(v).map_err(|e| format!("Maß „{}“: {}", path, e))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -862,6 +1727,9 @@ pub struct ImportDef {
     pub source: String,
     pub format: String,
     pub faces: Vec<ImportFace>,
+    /// the exact solid, when the file had one; its face tags are indices into `faces`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<std::sync::Arc<crate::kernel::brep::Body>>,
 }
 
 /// Surface (Sammelfläche) features of the Formen / Editieren / Flächen groups.
@@ -1116,19 +1984,26 @@ impl FeatureKind {
             thin: false,
             thickness: Dim::v(2.0),
             to_ref: None,
+            to_point: None,
+            to_ref2: None,
+            to_point2: None,
+            until_face: None,
+            surface: false,
+            capped: false,
+            twist: Dim::v(0.0),
         })
     }
     pub fn new_revolve() -> Self {
-        FeatureKind::Revolve(RevolveDef { plane: None, sketch: Sketch::default(), symmetric: false, angle: Dim::v(360.0), flip: false, remove: false })
+        FeatureKind::Revolve(RevolveDef { plane: None, sketch: Sketch::default(), symmetric: false, angle: Dim::v(360.0), angle2: None, flip: false, remove: false, surface: false, capped: false, axis: None, thin: false, thickness: default_revolve_thickness(), axis_edge: None, to_ref: None, to_point: None, to_ref2: None, to_point2: None, thin_side: ThinSide::Both })
     }
     pub fn new_sweep() -> Self {
-        FeatureKind::Sweep(SweepDef { plane: None, trajectory: Sketch::default(), section: Sketch::default(), remove: false, mode: SweepMode::Normal, section2: Sketch::default() })
+        FeatureKind::Sweep(SweepDef { plane: None, trajectory: Sketch::default(), section: Sketch::default(), remove: false, mode: SweepMode::Normal, section2: Sketch::default(), surface: false, capped: false, trajectories: vec![], orient: SweepOrient::NormalToTrajectory, orient_dir: None, orient_plane: None, x_traj: None })
     }
     pub fn new_blend() -> Self {
-        FeatureKind::Blend(BlendDef { plane: None, sections: vec![Sketch::default()], offsets: vec![], flip: false, remove: false, rotational: false })
+        FeatureKind::Blend(BlendDef { plane: None, sections: vec![Sketch::default()], offsets: vec![], flip: false, remove: false, rotational: false, surface: false, capped: false })
     }
     pub fn new_rotational_blend() -> Self {
-        FeatureKind::Blend(BlendDef { plane: None, sections: vec![Sketch::default()], offsets: vec![], flip: false, remove: false, rotational: true })
+        FeatureKind::Blend(BlendDef { plane: None, sections: vec![Sketch::default()], offsets: vec![], flip: false, remove: false, rotational: true, surface: false, capped: false })
     }
     pub fn new_csys() -> Self {
         let z = || Dim::v(0.0);
@@ -1141,7 +2016,7 @@ impl FeatureKind {
         FeatureKind::Rib(RibDef { plane: None, sketch: Sketch::default(), thickness: Dim::v(4.0), flip: false, side: 0, trajectory: true })
     }
     pub fn new_helix() -> Self {
-        FeatureKind::Helix(HelixDef { plane: None, profile: Sketch::default(), section: Sketch::default(), pitch: Dim::v(5.0), left_handed: false, remove: false })
+        FeatureKind::Helix(HelixDef { plane: None, profile: Sketch::default(), section: Sketch::default(), pitch: Dim::v(5.0), left_handed: false, remove: false, pitch_points: vec![], volume: false })
     }
     pub fn new_thread() -> Self {
         FeatureKind::Thread(ThreadDef { face: None, diameter: Dim::v(10.0), pitch: Dim::v(1.5), length: Dim::v(10.0), flip: false })
@@ -1208,7 +2083,7 @@ impl FeatureKind {
         })
     }
     pub fn new_round() -> Self {
-        FeatureKind::Round(RoundDef { sets: vec![RoundSet::new(3.0)], transitions: vec![], surface: false })
+        FeatureKind::Round(RoundDef { sets: vec![RoundSet::new(3.0)], transitions: vec![], surface: false, fine: false })
     }
     pub fn new_chamfer() -> Self {
         FeatureKind::Chamfer(ChamferDef {
@@ -1220,7 +2095,7 @@ impl FeatureKind {
         })
     }
     pub fn new_shell() -> Self {
-        FeatureKind::Shell(ShellDef { faces: vec![], thickness: Dim::v(2.0) })
+        FeatureKind::Shell(ShellDef::new(vec![], Dim::v(2.0)))
     }
     pub fn new_draft() -> Self {
         FeatureKind::Draft(DraftDef { faces: vec![], hinge: None, angle: Dim::v(5.0), flip: false, angle2: None })
@@ -1249,6 +2124,10 @@ impl FeatureKind {
             curve_by_spacing: false,
             curve_spacing: Dim::v(20.0),
             curve_follow: false,
+            excluded: vec![],
+            dim_incs: vec![],
+            point_ids: vec![],
+            ref_pattern: None,
             table: vec![[20.0, 0.0, 0.0], [40.0, 0.0, 0.0]],
         })
     }
@@ -1259,10 +2138,10 @@ impl FeatureKind {
         FeatureKind::DatumPlane(DatumPlaneDef::builtin(PlaneKind::Offset))
     }
     pub fn new_axis() -> Self {
-        FeatureKind::DatumAxis(DatumAxisDef { kind: AxisKind::TwoPlanes, p1: None, p2: None, world: 1, x: Dim::v(0.0), y: Dim::v(0.0) })
+        FeatureKind::DatumAxis(DatumAxisDef::new(AxisKind::TwoPlanes))
     }
     pub fn new_point() -> Self {
-        FeatureKind::DatumPoint(DatumPointDef { x: Dim::v(0.0), y: Dim::v(0.0), z: Dim::v(0.0) })
+        FeatureKind::DatumPoint(DatumPointDef::xyz(0.0, 0.0, 0.0))
     }
 
     pub fn type_name(&self) -> &'static str {
@@ -1473,7 +2352,7 @@ impl FeatureKind {
             FeatureKind::Sketch(d) => d.plane,
             FeatureKind::Rib(d) => d.plane,
             FeatureKind::Helix(d) => d.plane,
-            FeatureKind::Pattern(d) if matches!(d.kind, PatternKind::Fill | PatternKind::Curve) => d.sketch_plane,
+            FeatureKind::Pattern(d) if matches!(d.kind, PatternKind::Fill | PatternKind::Curve | PatternKind::Point) => d.sketch_plane,
             FeatureKind::Surface(d) if d.op.needs_sketch() => d.plane,
             _ => None,
         }
@@ -1516,21 +2395,45 @@ impl FeatureKind {
         match self {
             FeatureKind::DatumPlane(d) => {
                 plane(&d.reference, &mut out);
+                plane(&d.reference2, &mut out);
                 if let Some(a) = &d.axis {
                     axis(a, &mut out)
                 }
+                out.extend(&d.points);
             }
             FeatureKind::DatumAxis(d) => {
                 plane(&d.p1, &mut out);
                 plane(&d.p2, &mut out);
+                out.extend(&d.points);
+            }
+            FeatureKind::DatumPoint(d) => {
+                out.extend(d.csys);
+                plane(&d.plane, &mut out);
+                if let Some(a) = &d.axis {
+                    axis(a, &mut out)
+                }
             }
             FeatureKind::Sketch(d) => plane(&d.plane, &mut out),
-            FeatureKind::Extrude(d) => plane(&d.plane, &mut out),
+            FeatureKind::Extrude(d) => {
+                plane(&d.plane, &mut out);
+                // end references count only while the depth option uses them
+                if d.depth_type == DepthType::ToSelected {
+                    plane(&d.to_ref, &mut out);
+                    out.extend(d.to_point);
+                }
+                if d.side2 == Side2::ToSelected && d.depth_type != DepthType::Symmetric {
+                    plane(&d.to_ref2, &mut out);
+                    out.extend(d.to_point2);
+                }
+            }
             FeatureKind::Revolve(d) => plane(&d.plane, &mut out),
             FeatureKind::Sweep(d) => plane(&d.plane, &mut out),
             FeatureKind::Blend(d) => plane(&d.plane, &mut out),
             FeatureKind::Hole(d) => {
                 plane(&d.plane, &mut out);
+                if d.depth_type == DepthType::ToSelected {
+                    plane(&d.depth_ref, &mut out);
+                }
                 plane(&d.offset_x, &mut out);
                 plane(&d.offset_y, &mut out);
             }
@@ -1541,6 +2444,12 @@ impl FeatureKind {
                 axis(&d.dir2, &mut out);
                 axis(&d.axis, &mut out);
                 plane(&d.sketch_plane, &mut out);
+                if d.kind == PatternKind::Point {
+                    out.extend(&d.point_ids);
+                }
+                if d.kind == PatternKind::Reference {
+                    out.extend(d.ref_pattern);
+                }
             }
             FeatureKind::Mirror(d) => {
                 plane(&d.plane, &mut out);
@@ -1583,6 +2492,48 @@ pub struct Parameter {
     pub name: String,
     pub expr: String,
     pub note: String,
+    /// Real (default), Ganzzahl, Text or Ja/Nein
+    #[serde(default, skip_serializing_if = "ParamType::is_real")]
+    pub kind: ParamType,
+    /// Einheit eines Real-Parameters ("mm", "in", "deg", "kg", "N", "MPa" …): the value is given
+    /// in it and used in the model's units (mmNs, degrees); empty: no unit
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub unit: String,
+}
+
+impl Parameter {
+    pub fn new(name: &str, expr: &str) -> Parameter {
+        Parameter { name: name.into(), expr: expr.into(), note: String::new(), kind: ParamType::Real, unit: String::new() }
+    }
+}
+
+/// Type of a parameter, as Creo's Real Number / Integer / String / Yes No.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ParamType {
+    #[default]
+    Real,
+    Integer,
+    String,
+    YesNo,
+}
+
+impl ParamType {
+    pub const ALL: [(ParamType, &'static str); 4] = [(ParamType::Real, "Reelle Zahl"), (ParamType::Integer, "Ganzzahl"), (ParamType::String, "Zeichenkette"), (ParamType::YesNo, "Ja/Nein")];
+    pub fn label(self) -> &'static str {
+        Self::ALL.iter().find(|k| k.0 == self).map(|k| k.1).unwrap_or("")
+    }
+    fn is_real(&self) -> bool {
+        *self == ParamType::Real
+    }
+}
+
+/// Result of evaluating parameters and relations.
+#[derive(Clone, Debug, Default)]
+pub struct Evaluated {
+    pub vars: Vars,
+    /// string parameters by upper-case name
+    pub strings: expr::Strs,
+    pub errors: Vec<String>,
 }
 
 /// A family table column: a parameter value or whether a feature is present.
@@ -1872,10 +2823,96 @@ impl ModelData {
     pub fn new_part_template(name: &str) -> ModelData {
         let mut m = ModelData::new_part(name);
         for (i, n) in ["A_X", "A_Y", "A_Z"].iter().enumerate() {
-            let kind = FeatureKind::DatumAxis(DatumAxisDef { kind: AxisKind::World, p1: None, p2: None, world: i as u8, x: Dim::v(0.0), y: Dim::v(0.0) });
+            let kind = FeatureKind::DatumAxis(DatumAxisDef { world: i as u8, ..DatumAxisDef::new(AxisKind::World) });
             m.features.push(Feature { id: 5 + i as u64, name: n.to_string(), suppressed: false, hidden: false, kind });
         }
         m
+    }
+
+    /// What a datum id is (for Referenzen ersetzen): datum plane, datum axis or datum point;
+    /// an id that is no feature (a hole's axis) counts as an axis.
+    pub fn datum_class(&self, id: u64) -> Option<DatumClass> {
+        match self.feature(id).map(|f| &f.kind) {
+            Some(FeatureKind::DatumPlane(_)) => Some(DatumClass::Plane),
+            Some(FeatureKind::DatumAxis(_)) => Some(DatumClass::Axis),
+            Some(FeatureKind::DatumPoint(_)) => Some(DatumClass::Point),
+            Some(_) => None,
+            None => Some(DatumClass::Axis),
+        }
+    }
+
+    /// Referenzen ersetzen: every use of `from` in the features `only` (all features when empty)
+    /// becomes `to`. The new reference must come from a feature before each changed one (no
+    /// reference to a later feature or to itself). Returns the changed features; an error when
+    /// none uses `from` or a use cannot take `to`.
+    pub fn replace_references(&mut self, from: &RefItem, to: &RefItem, only: &[u64]) -> Result<Vec<u64>, String> {
+        if from == to {
+            return Err("Alte und neue Referenz sind gleich.".into());
+        }
+        let to_class = match to {
+            RefItem::Datum(id) => Some(self.datum_class(*id).ok_or("Die neue Referenz ist kein Bezugselement (Ebene, Achse, Punkt).")?),
+            _ => None,
+        };
+        // features the new reference comes from
+        let sources: Vec<u64> = match to {
+            RefItem::Datum(id) => vec![*id],
+            RefItem::Face(f) => f.owner.into_iter().collect(),
+            RefItem::Edge(e) => e.owners.map(|o| o.to_vec()).unwrap_or_default(),
+        };
+        let index = |id: u64| self.features.iter().position(|f| f.id == id);
+        let mut changed = vec![];
+        let mut new_kinds = vec![];
+        for (i, f) in self.features.iter().enumerate() {
+            if !only.is_empty() && !only.contains(&f.id) {
+                continue;
+            }
+            if !list_refs(&f.kind).iter().any(|r| match (r, from) {
+                (RefItem::Datum(a), RefItem::Datum(b)) => a == b,
+                (RefItem::Face(a), RefItem::Face(b)) => same_face(a, b),
+                (RefItem::Edge(a), RefItem::Edge(b)) => same_edge(a, b),
+                _ => false,
+            }) {
+                continue;
+            }
+            for s in &sources {
+                match index(*s) {
+                    Some(k) if k >= i => {
+                        return Err(format!(
+                            "{}: die neue Referenz stammt von „{}“, das {} kommt – das gäbe einen Bezug nach vorn.",
+                            f.name,
+                            self.features[k].name,
+                            if k == i { "das KE selbst ist und nicht davor" } else { "erst danach" }
+                        ))
+                    }
+                    _ => {}
+                }
+            }
+            let (k, n) = replace_ref(&f.kind, from, to, to_class).map_err(|e| format!("{}: {}", f.name, e))?;
+            if n > 0 {
+                changed.push(f.id);
+                new_kinds.push((i, k));
+            }
+        }
+        if changed.is_empty() {
+            return Err("Kein KE verwendet die alte Referenz.".into());
+        }
+        for (i, k) in new_kinds {
+            self.features[i].kind = k;
+        }
+        Ok(changed)
+    }
+
+    /// A short readable name of a reference.
+    pub fn ref_label(&self, r: &RefItem) -> String {
+        let owner = |id: Option<u64>| id.and_then(|i| self.feature(i)).map(|f| format!(" von {}", f.name)).unwrap_or_default();
+        match r {
+            RefItem::Datum(id) => match self.feature(*id) {
+                Some(f) => format!("{} {}", self.datum_class(*id).map(|c| c.label()).unwrap_or("Bezug"), f.name),
+                None => format!("Achse {}", id),
+            },
+            RefItem::Face(f) => format!("Fläche ({:.1}, {:.1}, {:.1}){}", f.point.x, f.point.y, f.point.z, owner(f.owner)),
+            RefItem::Edge(e) => format!("Kante ({:.1}, {:.1}, {:.1}){}", e.m.x, e.m.y, e.m.z, owner(e.owners.map(|o| o[0]))),
+        }
     }
 
     pub fn feature(&self, id: u64) -> Option<&Feature> {
@@ -1927,33 +2964,261 @@ impl ModelData {
 
     /// Evaluate parameters, then relations, into a variable table.
     pub fn evaluate_parameters(&self) -> (Vars, Vec<String>) {
+        let e = self.evaluate_all();
+        (e.vars, e.errors)
+    }
+
+    /// The type a parameter is evaluated as: a Real whose value is quoted text (older files
+    /// wrote string parameters so) counts as a string.
+    fn param_type(p: &Parameter) -> ParamType {
+        if p.kind == ParamType::Real && p.expr.trim_start().starts_with('"') {
+            ParamType::String
+        } else {
+            p.kind
+        }
+    }
+
+    /// Parameters (in dependency order, so they may refer to later ones; cycles are reported),
+    /// then the relations in order.
+    pub fn evaluate_all(&self) -> Evaluated {
         let mut vars = Vars::new();
+        let mut strs = expr::Strs::new();
         let mut errors = vec![];
-        for p in &self.parameters {
-            match expr::eval(&p.expr, &vars) {
-                Ok(v) => {
-                    vars.insert(p.name.to_uppercase(), v);
+        let names: Vec<String> = self.parameters.iter().map(|p| p.name.to_uppercase()).collect();
+        let deps: Vec<Vec<usize>> = self
+            .parameters
+            .iter()
+            .map(|p| {
+                if Self::param_type(p) == ParamType::String && !p.expr.trim_start().starts_with('"') {
+                    return vec![];
+                }
+                expr::identifiers(&p.expr).iter().filter_map(|n| names.iter().position(|m| m == n)).collect()
+            })
+            .collect();
+        let n = self.parameters.len();
+        let mut done = vec![false; n];
+        let mut order = vec![];
+        loop {
+            match (0..n).find(|&i| !done[i] && deps[i].iter().all(|&d| done[d])) {
+                Some(i) => {
+                    done[i] = true;
+                    order.push(i);
+                }
+                None => break,
+            }
+        }
+        if order.len() < n {
+            // the rest lie on or behind a cycle: name one cycle
+            let rest: Vec<usize> = (0..n).filter(|&i| !done[i]).collect();
+            let mut path = vec![rest[0]];
+            loop {
+                let cur = *path.last().unwrap();
+                let next = deps[cur].iter().copied().find(|d| !done[*d]).unwrap_or(cur);
+                if let Some(k) = path.iter().position(|&x| x == next) {
+                    let cyc: Vec<&str> = path[k..].iter().chain(std::iter::once(&next)).map(|&i| self.parameters[i].name.as_str()).collect();
+                    errors.push(format!("Zyklische Abhängigkeit der Parameter: {}", cyc.join(" → ")));
+                    break;
+                }
+                path.push(next);
+            }
+            for &i in &rest {
+                errors.push(format!("{}: hängt von einem Zyklus ab und wurde nicht ausgewertet", self.parameters[i].name));
+            }
+        }
+        // units: dimension of every parameter with a unit, for the unit check
+        let mut dims: std::collections::HashMap<String, [i8; 4]> = std::collections::HashMap::new();
+        let mut factors: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+        for (i, p) in self.parameters.iter().enumerate() {
+            if p.unit.trim().is_empty() {
+                continue;
+            }
+            if Self::param_type(p) != ParamType::Real {
+                errors.push(format!("{}: nur reelle Parameter haben eine Einheit", p.name));
+                continue;
+            }
+            match crate::eng::units::to_model(&p.unit) {
+                Ok((f, d)) => {
+                    dims.insert(names[i].clone(), d);
+                    factors.insert(names[i].clone(), f);
                 }
                 Err(e) => errors.push(format!("{}: {}", p.name, e)),
             }
         }
+        for i in order {
+            let p = &self.parameters[i];
+            let name = names[i].clone();
+            let kind = Self::param_type(p);
+            // a parameter's own formula: its terms must fit together; a formula with units must
+            // give the parameter's unit
+            if kind == ParamType::Real && !p.expr.trim_start().starts_with('"') {
+                match expr::dimension(&p.expr, &dims) {
+                    Ok(Some(d)) if d != [0; 4] => match dims.get(&name) {
+                        Some(&own) if own != d => {
+                            errors.push(format!("{}: die Formel ergibt {}, der Parameter ist {}", p.name, crate::eng::units::dim_name(d), crate::eng::units::dim_name(own)));
+                            continue;
+                        }
+                        None => {
+                            errors.push(format!("{}: die Formel ergibt {} – dem Parameter eine passende Einheit geben", p.name, crate::eng::units::dim_name(d)));
+                            continue;
+                        }
+                        _ => {}
+                    },
+                    Err(e) => {
+                        errors.push(format!("{}: {}", p.name, e));
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            let value = if kind == ParamType::String && !p.expr.trim_start().starts_with('"') {
+                Ok(expr::Val::Str(p.expr.trim().to_string()))
+            } else if kind == ParamType::YesNo && matches!(p.expr.trim().to_uppercase().as_str(), "JA" | "NEIN" | "J" | "N" | "Y") {
+                Ok(expr::Val::Num(if matches!(p.expr.trim().to_uppercase().as_str(), "JA" | "J" | "Y") { 1.0 } else { 0.0 }))
+            } else {
+                expr::eval_value(&p.expr, &vars, &strs)
+            };
+            // a formula of plain numbers is in the parameter's unit; one that uses parameters with
+            // units is already in model units
+            let plain = expr::dimension(&p.expr, &dims).ok().flatten().is_none_or(|d| d == [0; 4]) && !expr::identifiers(&p.expr).iter().any(|n| dims.contains_key(n));
+            let factor = if plain { factors.get(&name).copied().unwrap_or(1.0) } else { 1.0 };
+            match value.and_then(|v| typed(kind, v)) {
+                Ok(expr::Val::Num(v)) => {
+                    vars.insert(name, v * factor);
+                }
+                Ok(expr::Val::Str(s)) => {
+                    strs.insert(name, s);
+                }
+                Err(e) => errors.push(format!("{}: {}", p.name, e)),
+            }
+        }
+        // IF … ELSE … ENDIF blocks: (this branch runs, a branch of this block was taken)
+        let mut blocks: Vec<(bool, bool)> = vec![];
+        let active = |b: &Vec<(bool, bool)>| b.iter().all(|x| x.0);
+        let keyword = |line: &str, k: &str| {
+            let u = line.to_uppercase();
+            u == k || (u.starts_with(k) && u[k.len()..].starts_with(|c: char| c.is_whitespace() || c == '('))
+        };
         for (ln, raw) in self.relations.lines().enumerate() {
             let line = raw.split("/*").next().unwrap_or("").trim();
             if line.is_empty() {
                 continue;
             }
-            let parts: Vec<&str> = line.splitn(2, '=').map(|s| s.trim()).collect();
+            if keyword(line, "IF") {
+                let outer = active(&blocks);
+                let cond = if outer {
+                    match expr::dimension(&line[2..], &dims).and_then(|_| expr::eval_value(&line[2..], &vars, &strs)).and_then(|v| match v {
+                        expr::Val::Num(x) => Ok(x),
+                        expr::Val::Str(_) => Err("die Bedingung ergibt Text".to_string()),
+                    }) {
+                        Ok(v) => v != 0.0,
+                        Err(e) => {
+                            errors.push(format!("Beziehungszeile {}: {}", ln + 1, e));
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+                blocks.push((cond, cond));
+                continue;
+            }
+            if keyword(line, "ELSE") {
+                if line.len() > 4 {
+                    errors.push(format!("Beziehungszeile {}: nach ELSE steht nichts (für eine weitere Bedingung ein neues IF … ENDIF schachteln)", ln + 1));
+                }
+                match blocks.last_mut() {
+                    Some(b) => {
+                        b.0 = !b.1;
+                        b.1 = true;
+                    }
+                    None => errors.push(format!("Beziehungszeile {}: ELSE ohne IF", ln + 1)),
+                }
+                continue;
+            }
+            if keyword(line, "ENDIF") {
+                if blocks.pop().is_none() {
+                    errors.push(format!("Beziehungszeile {}: ENDIF ohne IF", ln + 1));
+                }
+                continue;
+            }
+            if !active(&blocks) {
+                continue;
+            }
+            // the assignment's `=` is the first one that is not part of a comparison
+            let parts: Vec<&str> = match assignment_split(line) {
+                Some((a, b)) => vec![a.trim(), b.trim()],
+                None => vec![line],
+            };
             if parts.len() != 2 || parts[0].is_empty() {
                 errors.push(format!("Beziehungszeile {}: NAME = Ausdruck erwartet", ln + 1));
                 continue;
             }
-            match expr::eval(parts[1], &vars) {
-                Ok(v) => {
-                    vars.insert(parts[0].to_uppercase(), v);
+            let target = parts[0].to_uppercase();
+            let declared = self.parameters.iter().find(|p| p.name.eq_ignore_ascii_case(&target)).map(Self::param_type);
+            // unit check: the right side must give the target's unit
+            match expr::dimension(parts[1], &dims) {
+                Err(e) => {
+                    errors.push(format!("Beziehungszeile {}: {}", ln + 1, e));
+                    continue;
+                }
+                Ok(Some(d)) => {
+                    if let Some(&own) = dims.get(&target) {
+                        if d != own && d != [0; 4] {
+                            errors.push(format!("Beziehungszeile {}: {} ist {}, der Ausdruck ergibt {}", ln + 1, parts[0], crate::eng::units::dim_name(own), crate::eng::units::dim_name(d)));
+                            continue;
+                        }
+                    }
+                }
+                Ok(None) => {}
+            }
+            match expr::eval_value(parts[1], &vars, &strs).and_then(|v| match declared {
+                Some(k) => typed(k, v),
+                None => Ok(v),
+            }) {
+                Ok(expr::Val::Num(v)) => {
+                    strs.remove(&target);
+                    vars.insert(target, v);
+                }
+                Ok(expr::Val::Str(s)) => {
+                    vars.remove(&target);
+                    strs.insert(target, s);
                 }
                 Err(e) => errors.push(format!("Beziehungszeile {}: {}", ln + 1, e)),
             }
         }
-        (vars, errors)
+        if !blocks.is_empty() {
+            errors.push(format!("Beziehungen: {} IF ohne ENDIF", blocks.len()));
+        }
+        Evaluated { vars, strings: strs, errors }
     }
+}
+
+/// A value checked against a parameter type: integers must be whole, Ja/Nein becomes 1/0,
+/// strings and numbers do not mix.
+fn typed(kind: ParamType, v: expr::Val) -> Result<expr::Val, String> {
+    use expr::Val;
+    match (kind, v) {
+        (ParamType::String, Val::Str(s)) => Ok(Val::Str(s)),
+        (ParamType::String, Val::Num(x)) => Err(format!("Zeichenkette erwartet, Zahl {} gefunden (mit itos()/rtos() umwandeln)", x)),
+        (_, Val::Str(s)) => Err(format!("Zahl erwartet, Text \"{}\" gefunden", s)),
+        (ParamType::Integer, Val::Num(x)) if (x - x.round()).abs() > 1e-9 => Err(format!("Ganzzahl erwartet, {} gefunden", x)),
+        (ParamType::Integer, Val::Num(x)) => Ok(Val::Num(x.round())),
+        (ParamType::YesNo, Val::Num(x)) => Ok(Val::Num(if x != 0.0 { 1.0 } else { 0.0 })),
+        (ParamType::Real, Val::Num(x)) => Ok(Val::Num(x)),
+    }
+}
+
+/// `NAME = expr` split at the assignment: the first `=` that is not part of ==, !=, <=, >=, ~=.
+fn assignment_split(line: &str) -> Option<(&str, &str)> {
+    let b = line.as_bytes();
+    for i in 0..b.len() {
+        if b[i] == b'=' {
+            let prev = if i > 0 { b[i - 1] } else { 0 };
+            let next = b.get(i + 1).copied().unwrap_or(0);
+            if !matches!(prev, b'=' | b'!' | b'<' | b'>' | b'~') && next != b'=' {
+                return Some((&line[..i], &line[i + 1..]));
+            }
+        }
+    }
+    None
 }

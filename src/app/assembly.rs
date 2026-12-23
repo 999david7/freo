@@ -54,6 +54,8 @@ pub struct AsmSession {
     pub editing: Option<OpenPart>,
     pub show_bom: bool,
     pub interference: Option<Vec<(u64, u64, f64)>>,
+    /// exact curves where the surfaces of the interfering pairs cross (assembly coordinates)
+    pub interference_curves: Vec<am::InterferenceCurve>,
     pub assembler: super::assembler::Assembler,
     /// lit LEDs of the circuit simulation: surface tag → colour (channels above 2 are drawn unshaded)
     pub glow: std::collections::HashMap<u32, [f32; 3]>,
@@ -76,6 +78,7 @@ impl AsmSession {
             editing: None,
             show_bom: false,
             interference: None,
+            interference_curves: vec![],
             assembler: Default::default(),
             glow: Default::default(),
             staged_part: None,
@@ -83,18 +86,109 @@ impl AsmSession {
     }
 }
 
+/// What Datei ▸ Neu creates.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum NewKind {
+    Draft2d,
+    #[default]
+    Part,
+    Assembly,
+    /// 3D-Druck: a print project of a part
+    Slicer,
+    /// CNC-Fräsen: a machining project of a part
+    Cnc,
+    /// Leiterplatte: schematic and board
+    Pcb,
+    /// Fertigung ▸ Formenbau
+    Mould,
+    Drawing,
+    /// drawing border and title block
+    Format,
+    /// pages of notes with parameters
+    Notebook,
+    Idea,
+}
+
+impl NewKind {
+    pub const ALL: [NewKind; 11] = [NewKind::Draft2d, NewKind::Part, NewKind::Assembly, NewKind::Slicer, NewKind::Cnc, NewKind::Pcb, NewKind::Mould, NewKind::Drawing, NewKind::Format, NewKind::Notebook, NewKind::Idea];
+
+    /// (key on the command line, label, proposed file name, icon)
+    fn row(self) -> (&'static str, &'static str, &'static str, Icon) {
+        match self {
+            NewKind::Draft2d => ("draft", "2D-Konstruktion", "konstr0001", Icon::Fab2d),
+            NewKind::Part => ("part", "Teil", "prt0001", Icon::Part),
+            NewKind::Assembly => ("assembly", "Baugruppe", "asm0001", Icon::Assembly),
+            NewKind::Slicer => ("slicer", "Slicer (3D-Druck)", "druck0001", Icon::FabPrint),
+            NewKind::Cnc => ("cnc", "CNC-Fräsen", "cnc0001", Icon::FabCnc),
+            NewKind::Pcb => ("pcb", "Platine", "pcb0001", Icon::FabPcb),
+            NewKind::Mould => ("mould", "Fertigung (Formenbau)", "mfg0001", Icon::Mold),
+            NewKind::Drawing => ("drawing", "Zeichnung", "drw0001", Icon::Drawing),
+            NewKind::Format => ("format", "Format", "format0001", Icon::TitleBlock),
+            NewKind::Notebook => ("notebook", "Notizbuch", "notiz0001", Icon::Note3d),
+            NewKind::Idea => ("idea", "Idee", "idee0001", Icon::Idea),
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        self.row().0
+    }
+
+    pub fn from_key(k: &str) -> Option<NewKind> {
+        Self::ALL.into_iter().find(|x| x.key() == k)
+    }
+
+    /// Print and machining projects are made of a part.
+    fn needs_part(self) -> bool {
+        matches!(self, NewKind::Slicer | NewKind::Cnc)
+    }
+}
+
+/// The part a new print or machining project is for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum NewSource {
+    OpenModel,
+    File,
+    /// a new, empty part to model first
+    #[default]
+    Empty,
+}
+
+impl NewSource {
+    const ALL: [(NewSource, &'static str, &'static str); 3] =
+        [(NewSource::OpenModel, "open", "Geöffnetes Modell"), (NewSource::File, "file", "Teil aus Datei …"), (NewSource::Empty, "empty", "Neues, leeres Teil")];
+
+    pub fn key(self) -> &'static str {
+        Self::ALL.iter().find(|x| x.0 == self).map(|x| x.1).unwrap_or_default()
+    }
+
+    pub fn from_key(k: &str) -> Option<NewSource> {
+        Self::ALL.iter().find(|x| x.1 == k).map(|x| x.0)
+    }
+}
+
+/// Everything `App::create_new` needs to know.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct NewSpec {
+    pub kind: NewKind,
+    pub name: String,
+    pub source: NewSource,
+    /// the second subtype: Teil ▸ Blech, Format ▸ Leerer Rahmen
+    pub sheet: bool,
+}
+
 /// State of the File ▸ New dialog.
 pub struct NewDialog {
-    pub idea: bool,
-    /// 2D-Konstruktion
-    pub draft: bool,
-    pub assembly: bool,
-    pub drawing: bool,
-    pub name: String,
+    pub spec: NewSpec,
     pub common: String,
     pub template: bool,
     /// The file name takes the keyboard with its text selected (on opening, and after the type changes).
     pub focus: bool,
+}
+
+impl NewDialog {
+    pub fn new(kind: NewKind) -> NewDialog {
+        NewDialog { spec: NewSpec { kind, name: kind.row().2.into(), ..Default::default() }, common: String::new(), template: true, focus: true }
+    }
 }
 
 fn status_color(s: &PlaceStatus) -> Color32 {
@@ -127,7 +221,7 @@ fn tree_copy(d: &AssemblyData) -> AssemblyData {
             .iter()
             .map(|f| match &f.kind {
                 FeatureKind::Import(i) => Feature {
-                    kind: FeatureKind::Import(crate::model::features::ImportDef { source: i.source.clone(), format: i.format.clone(), faces: vec![] }),
+                    kind: FeatureKind::Import(crate::model::features::ImportDef { source: i.source.clone(), format: i.format.clone(), faces: vec![], body: None }),
                     name: f.name.clone(),
                     ..*f
                 },
@@ -190,7 +284,7 @@ impl App {
     // ---------- lifecycle ----------
 
     pub fn new_assembly(&mut self, name: &str) {
-        self.idea = None;
+        self.close_pages();
         self.leave_home();
         self.editor = None;
         self.sketch = None;
@@ -213,6 +307,7 @@ impl App {
     pub fn asm_regenerate(&mut self, announce: bool) {
         let Some(a) = &mut self.asm else { return };
         a.interference = None;
+        a.interference_curves.clear();
         a.assembler.bench = None;
         let factor = if a.exploded && a.place.is_none() { a.explode } else { 0.0 };
         a.res = crate::model::weld::regen(&a.data, &mut a.cache, &am::RegenOpts { explode: factor, editing: None });
@@ -231,6 +326,11 @@ impl App {
                     }
                 }
             }
+        }
+        // studies set up in the assembly belong to it (they live in its skeleton model)
+        if self.data.sims.len() > a.data.skeleton.sims.len() || (!self.data.sims.is_empty() && self.data.name == a.data.skeleton.name) {
+            a.data.skeleton.sims = self.data.sims.clone();
+            a.data.skeleton.sim_active = self.data.sim_active;
         }
         self.data = a.data.skeleton.clone();
         self.result = a.res.display.clone();
@@ -293,7 +393,7 @@ impl App {
         }
         let Some(name) = self.asm.as_ref().map(|a| a.data.name.clone()) else { return };
         let cur = self.path.clone();
-        let path = self.save_target(cur.as_ref(), save_as, &format!("{}.pfasm", name.to_lowercase()), super::creo::SaveKind::Assembly);
+        let path = self.save_target(cur.as_ref(), save_as, &format!("{}.swasm", name.to_lowercase()), super::creo::SaveKind::Assembly);
         if let Some(p) = path {
             self.asm_save_to(p);
         }
@@ -308,9 +408,12 @@ impl App {
             if !pe.modified {
                 continue;
             }
-            if let Some(src) = &pe.source {
-                match serde_json::to_string_pretty(&pe.data).map_err(|e| e.to_string()).and_then(|s| std::fs::write(src, s).map_err(|e| e.to_string())) {
+            if let Some(old) = &pe.source {
+                // a part from an older .pfprt (or an imported model) is written as .swprt next to it
+                let src = crate::filetypes::current_path(old, crate::filetypes::PART);
+                match serde_json::to_string_pretty(&pe.data).map_err(|e| e.to_string()).and_then(|s| crate::model::fileio::write_atomic(&src, s).map_err(|e| e.to_string())) {
                     Ok(_) => {
+                        pe.source = Some(src);
                         pe.modified = false;
                         parts_saved += 1;
                     }
@@ -318,7 +421,7 @@ impl App {
                 }
             }
         }
-        match serde_json::to_string_pretty(&a.data).map_err(|e| e.to_string()).and_then(|s| std::fs::write(&p, s).map_err(|e| e.to_string())) {
+        match serde_json::to_string_pretty(&a.data).map_err(|e| e.to_string()).and_then(|s| crate::model::fileio::write_atomic(&p, s).map_err(|e| e.to_string())) {
             Ok(_) => {
                 let extra = if parts_saved > 0 { format!(" und {} geänderte Teiledatei(en)", parts_saved) } else { String::new() };
                 self.say(format!("{}{} gespeichert.", p.display(), extra), MsgKind::Success);
@@ -336,7 +439,7 @@ impl App {
     pub fn asm_load(&mut self, p: PathBuf) {
         match std::fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str::<AssemblyData>(&s).map_err(|e| e.to_string())) {
             Ok(d) => {
-                self.idea = None;
+                self.close_pages();
                 self.editor = None;
                 self.sketch = None;
                 self.drw = None;
@@ -616,7 +719,7 @@ impl App {
                     return None;
                 }
                 let fr = t.surface_ref(f);
-                Some(AsmRef::Surface { comp, face: FaceRef { point: x.point(fr.point), normal: x.vector(fr.normal) }, planar: face.planar })
+                Some(AsmRef::Surface { comp, face: FaceRef { point: x.point(fr.point), normal: x.vector(fr.normal), owner: None, key: None }, planar: face.planar })
             }
             Pick::Edge(e) => {
                 let c = t.chains.get(e)?;
@@ -1311,6 +1414,12 @@ impl App {
             if large(ui, Icon::Interference, "Globale\nDurchdringung", !self.placing(), false).clicked() {
                 self.run_interference();
             }
+            if large(ui, Icon::MeasDistance, "Spiel-\nanalyse", !self.placing(), false)
+                .on_hover_text("Komponentenpaare, die sich nicht durchdringen, aber näher als 2 mm beieinander liegen: kleinster Abstand und nächste Punkte.")
+                .clicked()
+            {
+                self.run_clearance(2.0);
+            }
         });
     }
 
@@ -1517,17 +1626,7 @@ impl App {
         let mut e = ed.clone();
         let mut close = false;
         egui::Area::new(egui::Id::new("place_panel")).fixed_pos(self.dash_panel_anchor).order(egui::Order::Foreground).show(ctx, |ui| {
-            egui::Frame::popup(ui.style()).fill(Color32::WHITE).inner_margin(10.0).show(ui, |ui| {
-                ui.set_width(430.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(panel).strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("✕").clicked() {
-                            close = true;
-                        }
-                    });
-                });
-                ui.separator();
+            close = dlgkit::panel(ui, panel, 450.0, false, |ui| {
                 if panel == "Eigenschaften" {
                     ui.label(format!("Komponente: {}.PRT  (ID {})", e.comp.part, e.comp.id));
                     let src = self.asm.as_ref().and_then(|a| a.data.part(&e.comp.part)).and_then(|p| p.source.clone());
@@ -1546,7 +1645,7 @@ impl App {
                             let c = e.comp.constraints[i].clone();
                             ui.horizontal(|ui| {
                                 let mut en = c.enabled;
-                                if ui.checkbox(&mut en, "").changed() {
+                                if dlgkit::check(ui, &mut en, "").changed() {
                                     e.comp.constraints[i].enabled = en;
                                 }
                                 icons::paint(ui.painter(), Rect::from_min_size(ui.cursor().min + vec2(0.0, 1.0), vec2(16.0, 16.0)), ctype_icon(c.ty), true);
@@ -1574,7 +1673,7 @@ impl App {
                     ui.vertical(|ui| {
                         if let Some(c) = e.comp.constraints.get_mut(e.active) {
                             ui.label(RichText::new("Bedingungstyp").size(11.0).color(LABEL));
-                            egui::ComboBox::from_id_salt("pp_type").width(150.0).selected_text(c.ty.name()).show_ui(ui, |ui| {
+                            dlgkit::list("pp_type").width(150.0).selected_text(c.ty.name()).show_ui(ui, |ui| {
                                 for t in AsmCType::MENU {
                                     if ui.selectable_value(&mut c.ty, t, t.name()).changed() {
                                         c.sign = 0.0;
@@ -1592,7 +1691,7 @@ impl App {
                         ui.add_space(6.0);
                         ui.label(RichText::new("Status").size(11.0).color(LABEL));
                         ui.label(RichText::new(ed.status.text()).color(status_color(&ed.status)));
-                        ui.checkbox(&mut e.comp.assumptions, "Annahmen zulassen");
+                        dlgkit::check(ui, &mut e.comp.assumptions, "Annahmen zulassen");
                     });
                 });
             });
@@ -1613,15 +1712,39 @@ impl App {
 
     // ---------- analysis windows ----------
 
+    /// Clearance analysis: pairs closer than `limit` mm, shown in the information window.
+    pub fn run_clearance(&mut self, limit: f64) {
+        let Some(a) = &self.asm else { return };
+        let rows = am::clearance(&a.data, &a.res, limit);
+        let name = |id: u64| a.data.components.iter().find(|c| c.id == id).map_or_else(|| format!("#{id}"), |c| format!("{}.PRT (#{id})", c.part));
+        let mut text = format!("SPIELANALYSE FÜR BAUGRUPPE {}\n================================================\n\nGrenze: {} mm. Abstände exakt zwischen den tessellierten Oberflächen (Sehnenfehler gekrümmter Flächen gilt).\n\n", a.data.name.to_uppercase(), fmt_num(limit, 3));
+        if rows.is_empty() {
+            text += "Keine Komponentenpaare innerhalb der Grenze.\n";
+        }
+        for r in &rows {
+            text += &format!("{} ↔ {}: {} mm\n    nächste Punkte ({}, {}, {}) und ({}, {}, {})\n", name(r.a), name(r.b), fmt_num(r.gap, 4), fmt_num(r.pa.x, 3), fmt_num(r.pa.y, 3), fmt_num(r.pa.z, 3), fmt_num(r.pb.x, 3), fmt_num(r.pb.y, 3), fmt_num(r.pb.z, 3));
+        }
+        let n = rows.len();
+        self.creo.tools.info = Some(("Informationsfenster (spiel.txt)".into(), text.clone()));
+        self.creo.tools.analyses.push(("Spielanalyse".into(), text));
+        if n == 0 {
+            self.say(format!("Spielanalyse: kein Paar näher als {} mm.", fmt_num(limit, 3)), MsgKind::Success);
+        } else {
+            self.say(format!("Spielanalyse: {n} Paar(e) näher als {} mm, kleinstes Spiel {} mm.", fmt_num(limit, 3), fmt_num(rows[0].gap, 4)), MsgKind::Warning);
+        }
+    }
+
     pub fn run_interference(&mut self) {
         let Some(a) = &mut self.asm else { return };
         let hits = am::interference(&a.data, &a.res);
         let n = hits.len();
+        a.interference_curves = hits.iter().flat_map(|(x, y, _)| am::interference_curves(&a.data, &a.res, *x, *y)).collect();
+        let (nc, len) = (a.interference_curves.len(), a.interference_curves.iter().map(|c| c.length).sum::<f64>());
         a.interference = Some(hits);
         if n == 0 {
             self.say("Globale Durchdringung: keine sich durchdringenden Komponenten.", MsgKind::Success);
         } else {
-            self.say(format!("Globale Durchdringung: {} durchdringende(s) Paar(e).", n), MsgKind::Warning);
+            self.say(format!("Globale Durchdringung: {} durchdringende(s) Paar(e), {} Schnittkurve(n), {} mm lang.", n, nc, fmt_num(len, 2)), MsgKind::Warning);
         }
     }
 
@@ -1635,11 +1758,11 @@ impl App {
             let rows = am::bom(&a.data, &a.res);
             let name = a.data.name.clone();
             let data = a.data.clone();
-            let mut export = false;
-            egui::Window::new("Stückliste").open(&mut show_bom).default_width(560.0).show(ctx, |ui| {
+            let (mut export, mut close) = (false, false);
+            show_bom &= dlgkit::Dlg::new("asm_bom", "Stückliste").width(600.0).show(ctx, |ui| {
                 ui.label(RichText::new(format!("Baugruppe {} enthält:", name)).strong());
                 ui.add_space(4.0);
-                egui::Grid::new("bom").striped(true).min_col_width(40.0).show(ui, |ui| {
+                egui::Grid::new("bom").min_row_height(20.0).striped(true).min_col_width(40.0).show(ui, |ui| {
                     for h in ["Pos.", "Teil", "Menge", "Volumen (mm³)", "Masse (kg)", "Gesamt (kg)"] {
                         ui.label(RichText::new(h).strong());
                     }
@@ -1663,39 +1786,38 @@ impl App {
                     ui.label(RichText::new(fmt_num(total, 4)).strong());
                     ui.end_row();
                 });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.button("CSV exportieren...").clicked() {
-                        export = true;
-                    }
-                    if ui.button("Kopieren").clicked() {
-                        ui.ctx().copy_text(am::bom_csv(&data, &rows));
-                    }
-                });
+                match dlgkit::footer(ui, &[("CSV exportieren...", true), ("Kopieren", true)], &[("Schließen", true)]) {
+                    Some("Kopieren") => ui.ctx().copy_text(am::bom_csv(&data, &rows)),
+                    Some("Schließen") => close = true,
+                    Some(_) => export = true,
+                    None => {}
+                }
             });
             if export {
                 let dir = self.save_dir(self.path.as_ref());
                 self.browse(super::creo::BrowsePurpose::BomCsv(am::bom_csv(&data, &rows)), dir, &format!("{}_bom", name.to_lowercase()));
             }
             if let Some(a) = &mut self.asm {
-                a.show_bom = show_bom;
+                a.show_bom = show_bom && !close;
             }
         }
         let Some(a) = &self.asm else { return };
         if let Some(hits) = a.interference.clone() {
+            let curves = a.interference_curves.clone();
             let mut open = true;
             let mut select = None;
-            let mut again = false;
-            egui::Window::new("Globale Durchdringung").open(&mut open).default_width(380.0).show(ctx, |ui| {
+            let (mut again, mut close) = (false, false);
+            open &= dlgkit::Dlg::new("asm_interference", "Globale Durchdringung").at(eframe::egui::pos2(420.0, 200.0)).width(520.0).show(ctx, |ui| {
                 if hits.is_empty() {
                     ui.label(RichText::new("Keine Durchdringung gefunden.").color(Color32::from_rgb(20, 130, 50)));
                 } else {
-                    egui::Grid::new("interf").striped(true).show(ui, |ui| {
-                        for h in ["Teil 1", "Teil 2", "Volumen (mm³)"] {
+                    egui::Grid::new("interf").min_row_height(20.0).striped(true).show(ui, |ui| {
+                        for h in ["Teil 1", "Teil 2", "Volumen (mm³)", "Schnittkurven", "Länge (mm)"] {
                             ui.label(RichText::new(h).strong());
                         }
                         ui.end_row();
                         for (a1, b1, v) in &hits {
+                            let mine: Vec<&am::InterferenceCurve> = curves.iter().filter(|c| c.a == *a1 && c.b == *b1).collect();
                             if ui.link(self.comp_label(*a1)).clicked() {
                                 select = Some((*a1, *b1));
                             }
@@ -1703,13 +1825,32 @@ impl App {
                                 select = Some((*a1, *b1));
                             }
                             ui.label(RichText::new(fmt_num(*v, 3)).color(Color32::from_rgb(200, 36, 28)));
+                            // the curve kinds, e.g. "2 Kreis, 1 Spline"
+                            let mut kinds: Vec<(&str, usize)> = vec![];
+                            for c in &mine {
+                                let name = match c.kind {
+                                    "line" => "Linie",
+                                    "circle" => "Kreis",
+                                    "ellipse" => "Ellipse",
+                                    "spline" => "Spline",
+                                    _ => "Polylinie",
+                                };
+                                match kinds.iter_mut().find(|(k, _)| *k == name) {
+                                    Some(e) => e.1 += 1,
+                                    None => kinds.push((name, 1)),
+                                }
+                            }
+                            let text = if kinds.is_empty() { "–".to_string() } else { kinds.iter().map(|(k, n)| format!("{n} {k}")).collect::<Vec<_>>().join(", ") };
+                            ui.label(text);
+                            ui.label(fmt_num(mine.iter().map(|c| c.length).sum::<f64>(), 2));
                             ui.end_row();
                         }
                     });
                 }
-                ui.add_space(4.0);
-                if ui.button("Berechnen").clicked() {
-                    again = true;
+                match dlgkit::footer(ui, &[("Berechnen", true)], &[("Schließen", true)]) {
+                    Some("Berechnen") => again = true,
+                    Some(_) => close = true,
+                    None => {}
                 }
             });
             if let Some((x, y)) = select {
@@ -1719,9 +1860,10 @@ impl App {
             if again {
                 self.run_interference();
             }
-            if !open {
+            if !open || close {
                 if let Some(a) = &mut self.asm {
                     a.interference = None;
+                    a.interference_curves.clear();
                 }
             }
         }
@@ -1732,14 +1874,8 @@ impl App {
         if let Some(mut d) = self.new_dialog.take() {
             let mut keep = true;
             let mut ok = false;
-            let mut x_open = true;
-            // Fertigung ▸ Formenbau (the mould design application)
-            let mut mfg = self.mould.new_mfg;
-            egui::Window::new("Neu").title_bar(false).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, -60.0)).show(ctx, |ui| {
-                if super::creo::dialog_header(ui, "Neu") {
-                    x_open = false;
-                }
-                ui.set_width(400.0);
+            let has_part = self.new_has_part();
+            keep &= dlgkit::Dlg::new("new_dlg", "Neu").width(440.0).show(ctx, |ui| {
                 let boxed = |ui: &mut egui::Ui, title: &str, w: f32, f: &mut dyn FnMut(&mut egui::Ui)| {
                     ui.vertical(|ui| {
                         ui.set_width(w);
@@ -1752,90 +1888,60 @@ impl App {
                     });
                 };
                 ui.horizontal_top(|ui| {
-                    let cur = if d.draft {
-                        4
-                    } else if mfg {
-                        5
-                    } else if d.idea {
-                        3
-                    } else if d.drawing {
-                        2
-                    } else if d.assembly {
-                        1
-                    } else {
-                        0
-                    };
-                    boxed(ui, "Typ", 175.0, &mut |ui| {
-                        for (n, kind, en, icon) in [
-                            ("2D-Konstruktion", 4, true, Icon::Fab2d),
-                            ("Teil", 0, true, Icon::Part),
-                            ("Baugruppe", 1, true, Icon::Assembly),
-                            ("Fertigung", 5, true, Icon::Mold),
-                            ("Zeichnung", 2, true, Icon::Drawing),
-                            ("Format", 9, false, Icon::TitleBlock),
-                            ("Notizbuch", 9, false, Icon::Note3d),
-                            ("Idee", 3, true, Icon::Idea),
-                        ] {
+                    boxed(ui, "Typ", 195.0, &mut |ui| {
+                        for kind in NewKind::ALL {
+                            let (_, label, name, icon) = kind.row();
                             ui.horizontal(|ui| {
-                                let r = ui.add_enabled(en, egui::RadioButton::new(en && cur == kind, ""));
+                                let r = dlgkit::choice(ui, d.spec.kind == kind, "");
                                 let (ir, _) = ui.allocate_exact_size(vec2(18.0, 18.0), egui::Sense::hover());
-                                super::icons::paint(ui.painter(), ir, icon, en);
-                                let l = ui.add_enabled(en, egui::Label::new(n).sense(egui::Sense::click()));
-                                if (r.clicked() || l.clicked()) && cur != kind {
-                                    d.idea = kind == 3;
-                                    d.draft = kind == 4;
-                                    d.assembly = kind == 1;
-                                    d.drawing = kind == 2;
-                                    d.name = match kind {
-                                        1 => "asm0001",
-                                        2 => "drw0001",
-                                        3 => "idee0001",
-                                        4 => "konstr0001",
-                                        _ => "prt0001",
-                                    }
-                                    .into();
+                                super::icons::paint(ui.painter(), ir, icon, true);
+                                let l = ui.add(egui::Label::new(label).sense(egui::Sense::click()));
+                                if (r.clicked() || l.clicked()) && d.spec.kind != kind {
+                                    d.spec.kind = kind;
+                                    d.spec.name = name.into();
                                     d.focus = true;
-                                    mfg = kind == 5;
-                                    if mfg {
-                                        d.name = "mfg0001".into();
-                                    }
                                 }
                             });
                         }
                     });
-                    ui.add_space(8.0);
-                    boxed(ui, "Untertyp", 205.0, &mut |ui| {
-                        let subs: &[&str] = if mfg {
-                            &["Formenbau", "Gussform", "NC-Baugruppe"]
-                        } else if d.idea || d.drawing || d.draft {
-                            &[]
-                        } else if d.assembly {
-                            &["Konstruktion", "Austausch", "Prozessplan", "NC-Baugruppe"]
-                        } else {
-                            &["Volumenkörper", "Blech", "Massenelement", "Kabelbaum"]
+                    ui.add_space(2.0);
+                    boxed(ui, if d.spec.kind.needs_part() { "Teil" } else { "Untertyp" }, 185.0, &mut |ui| {
+                        if d.spec.kind.needs_part() {
+                            for (s, _, label) in NewSource::ALL {
+                                let on = s != NewSource::OpenModel || has_part;
+                                if ui.add_enabled_ui(on, |ui| dlgkit::choice(ui, d.spec.source == s, label)).inner.clicked() {
+                                    d.spec.source = s;
+                                }
+                            }
+                            return;
+                        }
+                        let subs: &[&str] = match d.spec.kind {
+                            NewKind::Mould => &["Formenbau", "Gussform", "NC-Baugruppe"],
+                            NewKind::Assembly => &["Konstruktion", "Austausch", "Prozessplan", "NC-Baugruppe"],
+                            NewKind::Part => &["Volumenkörper", "Blech", "Massenelement", "Kabelbaum"],
+                            NewKind::Pcb => &["Schaltplan und Platine"],
+                            NewKind::Format => &["Mit Schriftfeld", "Leerer Rahmen"],
+                            _ => &[],
                         };
                         // Teil ▸ Blech opens the new part in the Blech application
-                        let part = !d.idea && !d.drawing && !d.assembly && !d.draft && !mfg;
-                        let blech_id = egui::Id::new("new_part_blech");
-                        let mut blech = part && ui.ctx().data(|m| m.get_temp::<bool>(blech_id)).unwrap_or(false);
+                        let part = matches!(d.spec.kind, NewKind::Part | NewKind::Format);
                         for (i, s) in subs.iter().enumerate() {
-                            let on = if part && i <= 1 { (i == 1) == blech } else { i == 0 };
-                            if ui.add_enabled(i == 0 || (part && i == 1), egui::RadioButton::new(on, *s)).clicked() {
-                                blech = i == 1;
+                            let on = if part && i <= 1 { (i == 1) == d.spec.sheet } else { i == 0 };
+                            if ui.add_enabled_ui(i == 0 || (part && i == 1), |ui| dlgkit::choice(ui, on, *s)).inner.clicked() {
+                                d.spec.sheet = i == 1;
                             }
                         }
-                        ui.ctx().data_mut(|m| m.insert_temp(blech_id, blech));
                     });
                 });
                 ui.add_space(8.0);
                 egui::Grid::new("new_names").num_columns(2).spacing([8.0, 8.0]).show(ui, |ui| {
                     ui.label("Dateiname:");
-                    let out = egui::TextEdit::singleline(&mut d.name).desired_width(300.0).show(ui);
+                    let out = dlgkit::edit(&mut d.spec.name).desired_width(300.0).show(ui);
                     let r = out.response;
                     if d.focus {
                         // whole name selected, so typing a name replaces "prt0001"
                         r.request_focus();
-                        let end = d.name.chars().count();
+                        let end = d.spec.name.chars().count();
                         let mut st = out.state;
                         st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(end))));
                         st.store(ui.ctx(), r.id);
@@ -1843,23 +1949,24 @@ impl App {
                     }
                     ui.end_row();
                     ui.label("Üblicher Name:");
-                    ui.add(egui::TextEdit::singleline(&mut d.common).desired_width(300.0));
+                    ui.add(dlgkit::edit(&mut d.common).desired_width(300.0));
                     ui.end_row();
                 });
                 ui.add_space(6.0);
-                ui.add_enabled(!d.idea && !d.draft, egui::Checkbox::new(&mut d.template, "Standardschablone verwenden"));
-                ui.add_space(6.0);
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(egui::Button::new("  Abbrechen  ").min_size(vec2(100.0, 28.0))).clicked() {
-                            keep = false;
-                        }
-                        if ui.add(egui::Button::new("OK").min_size(vec2(100.0, 28.0))).clicked() {
-                            ok = true;
-                        }
-                    });
-                });
+                ui.add_enabled_ui(matches!(d.spec.kind, NewKind::Part | NewKind::Assembly | NewKind::Drawing | NewKind::Mould), |ui| dlgkit::check(ui, &mut d.template, "Standardschablone verwenden")).inner;
+                let here = self.new_here(&d.spec);
+                let text = match d.spec.kind {
+                    _ if !here => "Öffnet in einem neuen Fenster.",
+                    NewKind::Drawing if !self.creo.home => "Öffnet hier, beim geöffneten Modell.",
+                    _ if !self.creo.home => "Öffnet hier: das geöffnete Modell ist noch nicht gespeichert.",
+                    _ => "Öffnet in diesem Fenster.",
+                };
+                ui.label(RichText::new(text).size(11.0).color(LABEL));
+                let (o, c) = dlgkit::ok_cancel(ui, "OK", true);
+                ok |= o;
+                if c {
+                    keep = false;
+                }
             });
             // Enter is OK and Esc is Abbrechen, wherever the keyboard is in the dialog
             if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -1869,48 +1976,14 @@ impl App {
                 keep = false;
             }
             if ok {
+                d.spec.name = d.spec.name.trim().to_uppercase();
                 keep = false;
-                let name = d.name.trim().to_uppercase();
-                if d.draft {
-                    if !name.is_empty() {
-                        self.d2_new(&name);
-                    }
-                } else if mfg {
-                    if !name.is_empty() {
-                        self.trail(format!("new mould {}", name));
-                        self.mould_new(&name);
-                    }
-                } else if d.drawing {
-                    if self.idea.is_some() && !self.confirm_discard() {
-                        keep = true;
-                    } else if !name.is_empty() {
-                        self.windows.new_drawing = Some(super::drawui::NewDrawing {
-                            name,
-                            size: crate::model::drawing::SheetSize::A3,
-                            orient: crate::model::drawing::Orientation::Landscape,
-                            template: true,
-                            projection: crate::model::drawing::Projection::Third,
-                        });
-                    }
-                } else if !name.is_empty() && self.confirm_discard() {
-                    if d.idea {
-                        self.new_idea(&name);
-                    } else if d.assembly {
-                        self.trail(format!("new assembly {}", name));
-                        self.remember_in_session();
-                        self.new_assembly(&name);
-                    } else {
-                        self.trail(format!("new part {}", name));
-                        self.remember_in_session();
-                        self.new_part_named(&name);
-                        if ctx.data(|m| m.get_temp::<bool>(egui::Id::new("new_part_blech"))).unwrap_or(false) {
-                            self.blech_open();
-                        }
-                    }
+                if d.spec.name.is_empty() {
+                } else {
+                    keep = !self.create(&d.spec);
                 }
             }
-            self.mould.new_mfg = mfg && keep && x_open;
-            if keep && x_open {
+            if keep {
                 self.new_dialog = Some(d);
             }
         }
@@ -1919,28 +1992,24 @@ impl App {
             let mut keep = true;
             let mut ok = false;
             let mut x_open = true;
-            egui::Window::new("Komponente erzeugen").title_bar(false).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, -60.0)).show(ctx, |ui| {
-                if super::creo::dialog_header(ui, "Komponente erzeugen") {
-                    x_open = false;
-                }
-                ui.set_width(300.0);
+            x_open &= dlgkit::Dlg::new("new_component", "Komponente erzeugen").width(360.0).show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.label(RichText::new("Typ").strong());
-                        let _ = ui.radio(true, "Teil");
-                        let _ = ui.add_enabled(false, egui::RadioButton::new(false, "Unterbaugruppe"));
-                        let _ = ui.add_enabled(false, egui::RadioButton::new(false, "Skelettmodell"));
+                        let _ = dlgkit::choice(ui, true, "Teil");
+                        let _ = ui.add_enabled_ui(false, |ui| dlgkit::choice(ui, false, "Unterbaugruppe")).inner;
+                        let _ = ui.add_enabled_ui(false, |ui| dlgkit::choice(ui, false, "Skelettmodell")).inner;
                     });
                     ui.add_space(20.0);
                     ui.vertical(|ui| {
                         ui.label(RichText::new("Untertyp").strong());
-                        let _ = ui.radio(true, "Volumenkörper");
+                        let _ = dlgkit::choice(ui, true, "Volumenkörper");
                     });
                 });
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.label("Name:");
-                    let r = ui.add(egui::TextEdit::singleline(&mut name).desired_width(180.0));
+                    let r = ui.add(dlgkit::edit(&mut name).desired_width(180.0));
                     if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         ok = true;
                     }
@@ -1948,15 +2017,11 @@ impl App {
                 ui.label(
                     RichText::new("Erzeugungsmethode: Standardbezüge, mit der Bedingung Standard platziert; das neue Teil wird zum Bearbeiten geöffnet.").size(11.0).color(LABEL),
                 );
-                ui.separator();
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("  Abbrechen  ").clicked() {
-                        keep = false;
-                    }
-                    if ui.button("    OK    ").clicked() {
-                        ok = true;
-                    }
-                });
+                let (o, c) = dlgkit::ok_cancel(ui, "OK", true);
+                ok |= o;
+                if c {
+                    keep = false;
+                }
             });
             if ok {
                 keep = false;
@@ -1968,44 +2033,153 @@ impl App {
         }
     }
 
-    /// Asks before discarding unsaved changes; true when it is fine to continue.
-    fn has_unsaved(&self) -> bool {
+    /// The model shown has a shape that can be printed or milled.
+    pub(super) fn new_has_part(&self) -> bool {
+        !self.creo.home && !self.page_open() && !self.displayed().topo.polys.is_empty()
+    }
+
+    /// Creates what Datei ▸ Neu asks for. False when that waits for a question: the dialog stays
+    /// open behind it and closes when the answer lets it go on.
+    pub fn create_new(&mut self, n: &NewSpec) -> bool {
+        // the tools show the model side of the window: a sketch board closes, a drawing waits
+        let tool = matches!(n.kind, NewKind::Draft2d | NewKind::Mould | NewKind::Pcb | NewKind::Slicer | NewKind::Cnc);
+        let replaces = match n.kind {
+            NewKind::Idea | NewKind::Notebook | NewKind::Format | NewKind::Assembly | NewKind::Part => true,
+            NewKind::Slicer | NewKind::Cnc => n.source == NewSource::Empty,
+            NewKind::Drawing => self.page_open(),
+            _ => false,
+        };
+        let page = tool && self.page_open();
+        if (page || replaces) && self.has_unsaved() {
+            let n = n.clone();
+            self.discard_then(move |app| {
+                let done = if page {
+                    app.close_pages();
+                    app.create_new(&n)
+                } else {
+                    app.create_now(&n)
+                };
+                if done {
+                    app.new_dialog = None;
+                }
+            });
+            return false;
+        }
+        if page {
+            self.close_pages();
+        }
+        self.create_now(n)
+    }
+
+    /// `create_new` when the open work may go.
+    fn create_now(&mut self, n: &NewSpec) -> bool {
+        let name = n.name.as_str();
+        let asked = self.questions.len();
+        if matches!(n.kind, NewKind::Draft2d | NewKind::Mould | NewKind::Pcb | NewKind::Slicer | NewKind::Cnc) && self.drawing_active() {
+            self.drawing_open_model();
+        }
+        match n.kind {
+            NewKind::Draft2d => self.d2_new(name),
+            NewKind::Mould => {
+                self.trail(format!("new mould {}", name));
+                self.mould_new(name);
+            }
+            NewKind::Pcb => self.pcb_new(name),
+            NewKind::Slicer | NewKind::Cnc => self.new_tool_project(n),
+            NewKind::Drawing => {
+                self.windows.new_drawing = Some(super::drawui::NewDrawing {
+                    name: name.into(),
+                    size: crate::model::drawing::SheetSize::A3,
+                    orient: crate::model::drawing::Orientation::Landscape,
+                    template: true,
+                    projection: crate::model::drawing::Projection::Third,
+                    format: None,
+                });
+            }
+            NewKind::Idea | NewKind::Notebook | NewKind::Format | NewKind::Assembly | NewKind::Part => {
+                match n.kind {
+                    NewKind::Idea => self.new_idea(name),
+                    NewKind::Notebook => self.new_notebook(name),
+                    NewKind::Format => self.new_format(name, n.sheet),
+                    _ => {}
+                }
+                if self.page_open() {
+                    return true;
+                }
+                self.trail(format!("new {} {}", n.kind.key(), name));
+                self.remember_in_session();
+                if n.kind == NewKind::Assembly {
+                    self.new_assembly(name);
+                } else {
+                    self.new_part_named(name);
+                    if n.sheet {
+                        self.blech_open();
+                    }
+                }
+            }
+        }
+        self.questions.len() == asked
+    }
+
+    /// Neu ▸ Slicer / CNC-Fräsen: first the part, then the tool with an empty project.
+    fn new_tool_project(&mut self, n: &NewSpec) {
+        match n.source {
+            NewSource::OpenModel if self.new_has_part() => self.start_tool_project(n.kind, &n.name),
+            NewSource::OpenModel => self.say("Es ist kein Modell mit Geometrie geöffnet.", MsgKind::Warning),
+            NewSource::File => {
+                let (kind, name) = (n.kind, n.name.clone());
+                let exts = [crate::filetypes::PART, "pfprt", "step", "stp", "p21", "stl", "obj"];
+                let dir = self.save_dir(self.path.as_ref());
+                self.pick(super::creo::PickMode::Open, "Teil für das neue Projekt", "Teile (.swprt, STEP, STL, OBJ)", &exts, Some(dir), "", move |app, p| {
+                    app.leave_then(move |app| {
+                        let before = app.result.generation;
+                        app.load_now(p);
+                        // (what went wrong is in the message line)
+                        if app.result.generation != before && app.new_has_part() {
+                            app.start_tool_project(kind, &name);
+                        }
+                    });
+                });
+            }
+            NewSource::Empty => {
+                self.remember_in_session();
+                self.new_part_named(&n.name);
+                self.start_tool_project(n.kind, &n.name);
+                self.say("Das Teil ist noch leer: im Reiter Modell konstruieren, dann hierher zurückkehren.", MsgKind::Prompt);
+            }
+        }
+    }
+
+    fn start_tool_project(&mut self, kind: NewKind, name: &str) {
+        if kind == NewKind::Cnc {
+            self.cnc_new_project(name);
+            self.cnc_open();
+        } else {
+            self.print_new_project(name);
+            self.print_open();
+        }
+    }
+
+    pub(super) fn has_unsaved(&self) -> bool {
         if let Some(idea) = &self.idea { return idea.dirty(); }
+        if let Some(f) = &self.format { return f.dirty(); }
         let unsaved_part_from_asm = self.editing_from_asm().map(|o| o.dirty).unwrap_or(false);
         let unsaved_drawing = self.drw.as_ref().map(|d| d.dirty).unwrap_or(false);
         // a sketch or feature still open with work in it counts too
         self.dirty || unsaved_part_from_asm || unsaved_drawing || self.editor_has_work()
     }
 
-    /// Asks what to do with unsaved work: Speichern / Nicht speichern / Abbrechen.
-    /// True when it is fine to go on (saved, or discarded on purpose).
-    pub fn confirm_discard(&mut self) -> bool {
-        if !self.has_unsaved() {
-            return true;
+    /// What the question about unsaved work calls it.
+    pub(super) fn unsaved_name(&self) -> String {
+        if let Some(idea) = &self.idea {
+            return idea.data.name.clone();
         }
-        let name = if let Some(idea) = &self.idea { idea.data.name.clone() } else { match &self.drw {
+        if let Some(f) = &self.format {
+            return f.data.name.clone();
+        }
+        match &self.drw {
             Some(d) if d.dirty => format!("{} und dessen Modell", d.data.name),
             _ => self.asm.as_ref().map(|a| a.data.name.clone()).unwrap_or_else(|| self.data.name.clone()),
-        }};
-        let (save, discard, cancel) = ("Speichern".to_string(), "Nicht speichern".to_string(), "Abbrechen".to_string());
-        let r = rfd::MessageDialog::new()
-            .set_title("Nicht gespeicherte Änderungen")
-            .set_description(format!("Änderungen an {} speichern?", name))
-            .set_buttons(rfd::MessageButtons::YesNoCancelCustom(save.clone(), discard.clone(), cancel))
-            .show();
-        match r {
-            rfd::MessageDialogResult::Custom(c) if c == save => {
-                self.save(false);
-                // still unsaved when saving failed or needs a file name first: stay here
-                !self.has_unsaved()
-            }
-            rfd::MessageDialogResult::Custom(c) => c == discard,
-            rfd::MessageDialogResult::Yes => {
-                self.save(false);
-                !self.has_unsaved()
-            }
-            rfd::MessageDialogResult::No => true,
-            _ => false,
         }
     }
 }
@@ -2085,7 +2259,7 @@ impl App {
             r.display.time * 1000.0
         ));
         egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-            egui::Grid::new("asm_info").striped(true).show(ui, |ui| {
+            egui::Grid::new("asm_info").min_row_height(20.0).striped(true).show(ui, |ui| {
                 for h in ["#", "Komponente", "Bedingungen", "Status", "Position (mm)"] {
                     ui.label(RichText::new(h).strong());
                 }

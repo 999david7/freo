@@ -9,6 +9,14 @@
 pub mod autoroute;
 pub mod board;
 pub mod bench;
+pub mod breadboard;
+pub mod breadboard3d;
+pub mod breadboard_mcp;
+pub mod bb_models;
+pub mod bb_parts;
+pub mod bb_sim;
+pub mod bb_draw;
+pub mod bb_examples;
 pub mod body3d;
 pub mod bom;
 pub mod circuit;
@@ -44,10 +52,13 @@ pub struct Project {
     /// footprints made in the footprint editor (project library)
     #[serde(default)]
     pub footprints: Vec<footprints::Footprint>,
+    /// Steckbrett (breadboard) with its parts and jumper wires
+    #[serde(default)]
+    pub breadboard: breadboard::Breadboard,
 }
 
 impl Project {
     pub fn new(name: &str) -> Project {
-        Project { name: name.into(), schematic: Schematic::default(), board: Board::default(), footprints: vec![] }
+        Project { name: name.into(), schematic: Schematic::default(), board: Board::default(), footprints: vec![], breadboard: breadboard::Breadboard::default() }
     }
 }

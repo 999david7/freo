@@ -243,7 +243,7 @@ fn plate_with_hole_regenerate_and_export_stl() {
     assert_eq!(&std::fs::read(dir.join("plate.bin")).unwrap()[..4], b"PK\x03\x04");
 
     // save, reopen, same part
-    let file = dir.join("plate.pfprt");
+    let file = dir.join("plate.swprt");
     c.call("save_model", json!({ "path": file }));
     c.call("new_part", json!({}));
     let o = c.call("open_model", json!({ "path": file }));

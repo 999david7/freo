@@ -1,10 +1,16 @@
 //! Support. First every layer is analysed: overhangs steeper than the threshold angle, the
 //! ones the printer can bridge on its own (held on two or more sides, short enough), and
-//! islands that start in mid-air. What really needs support is then held up either by
-//! normal grid support (projected straight down) or by tree support: thin tips under the
-//! overhang whose branches lean towards each other, merge, thicken on the way down and steer
-//! around the part to the bed (or onto the part). Both keep `xy` away from the part, `top_z`
-//! below and `bottom_z` above it, with dense interface layers right under the part.
+//! islands that start in mid-air. What really needs support is then held up by one of five
+//! styles:
+//! - normal (grid): projected straight down and merged into sturdy blocks,
+//! - snug: projected straight down, following the overhang's outline closely,
+//! - tree (organic): thin tips under the overhang whose branches lean towards each other,
+//!   merge, thicken on the way down and steer around the part to the bed (or onto the part),
+//! - slim tree: thinner, steeper branches that merge less,
+//! - pillars: square columns on a grid, straight down, with a dense roof between them.
+//!
+//! All keep `xy` away from the part, `top_z` below and `bottom_z` above it, with dense
+//! interface layers right under the part.
 
 use super::config::{PaintKind, Process, SupportStyle};
 use super::poly::{self, Pt, Shape, Shapes};
@@ -41,7 +47,7 @@ pub struct SupportLayers {
     pub base: Vec<Shapes>,
     /// dense interface area per layer
     pub interface: Vec<Shapes>,
-    /// tree support: the base is printed as walls around branches, not as grid lines
+    /// tree and pillar support: the base is printed as walls around branches, not as lines
     pub tree: bool,
     pub report: Report,
 }
@@ -103,6 +109,15 @@ pub fn bridgeable(piece: &Shape, lower: &Shapes, grow: f64, max_span: f64, w: f6
         return false;
     }
     let one: Shapes = vec![piece.clone()];
+    // a ring around the layer below (the underside of a sphere, a dome, a mushroom cap) is a
+    // slope held from the inside only, not a bridge: something of the layer below lies in
+    // one of the piece's holes
+    for hole in piece.iter().skip(1) {
+        let h = poly::from_loops(std::slice::from_ref(hole));
+        if !poly::drop_small(poly::inter(&h, lower), w * w * 0.25).is_empty() {
+            return false;
+        }
+    }
     let anchors = poly::drop_small(poly::inter(&poly::offset_join(&one, grow, true), lower), w * w);
     let held = anchors.len() >= 2 || anchors.iter().any(|a| a.len() > 1);
     if !held {
@@ -117,7 +132,8 @@ pub fn generate(slices: &[Shapes], heights: &[f64], q: &Process, w: f64) -> Supp
     let n = slices.len();
     let mut base = vec![vec![]; n];
     let mut interface = vec![vec![]; n];
-    let tree = q.support_style == SupportStyle::Tree;
+    let style = q.support_style;
+    let tree = style.branched();
     if n < 2 {
         return SupportLayers { base, interface, tree, report: Report::default() };
     }
@@ -134,7 +150,7 @@ pub fn generate(slices: &[Shapes], heights: &[f64], q: &Process, w: f64) -> Supp
     let keep_out: Vec<Shapes> = slices.iter().map(|s| poly::offset_join(s, q.support_xy, true)).collect();
     // bed-only: everything above the part's shadow is removed
     let mut shadow: Vec<Shapes> = vec![vec![]; n];
-    if q.support_build_plate_only || tree {
+    if q.support_build_plate_only || style.is_tree() {
         let mut acc: Shapes = vec![];
         for i in 0..n {
             acc = poly::union(&acc, &keep_out[i]);
@@ -171,7 +187,8 @@ pub fn generate(slices: &[Shapes], heights: &[f64], q: &Process, w: f64) -> Supp
         near
     };
     if tree {
-        let (b, i) = tree_support(slices, heights, q, w, &overhang, &keep_out, &shadow, gap_top, &mut report);
+        let tp = TreeParams::new(q, w);
+        let (b, i) = tree_support(slices, heights, q, w, &tp, &overhang, &keep_out, &shadow, gap_top, &mut report);
         for j in 0..n {
             if b[j].is_empty() && i[j].is_empty() {
                 continue;
@@ -184,6 +201,9 @@ pub fn generate(slices: &[Shapes], heights: &[f64], q: &Process, w: f64) -> Supp
         }
         return SupportLayers { base, interface, tree, report };
     }
+    // normal support closes gaps between nearby columns into sturdy blocks; snug support
+    // only merges crumbs and follows the overhang's outline
+    let close_r = if style == SupportStyle::Grid { (q.support_spacing * 0.75).max(w * 2.0) } else { w };
     let mut carry: Shapes = vec![];
     for j in (0..n.saturating_sub(1)).rev() {
         // overhangs that start supporting at this layer (gap_top layers below them)
@@ -199,7 +219,7 @@ pub fn generate(slices: &[Shapes], heights: &[f64], q: &Process, w: f64) -> Supp
         // what hits the part stops there: below, the part is in the way
         carry = poly::diff(&carry, &slices[j]);
         // closing merges crumbs into printable islands; it must not refill the gaps
-        let s = poly::drop_small(poly::diff(&poly::close(&s, w), &blocked), min_area);
+        let s = poly::drop_small(poly::diff(&poly::close(&s, close_r), &blocked), min_area);
         if s.is_empty() {
             continue;
         }
@@ -212,6 +232,83 @@ pub fn generate(slices: &[Shapes], heights: &[f64], q: &Process, w: f64) -> Supp
 }
 
 // ------------------------------------------------------------------ tree support
+
+/// How the branches grow: trees lean and merge, pillars stand straight.
+#[derive(Clone, Debug)]
+pub struct TreeParams {
+    /// radius at the tip and the thickest trunk (mm)
+    pub tip_r: f64,
+    pub trunk_r: f64,
+    /// sideways move per mm of height (tan of the lean angle)
+    pub lean: f64,
+    /// radius growth per mm of height
+    pub grow: f64,
+    /// distance between tips (mm)
+    pub spacing: f64,
+    /// branches within this distance lean towards each other (0: never)
+    pub attract: f64,
+    /// branches merge when closer than this fraction of their radii summed (0: never)
+    pub merge: f64,
+    /// tips flare into a cone this high (mm) to carry the roof between them
+    pub flare_h: f64,
+    /// square pillars instead of round branches
+    pub square: bool,
+    /// sideways room a branch may take to clear the part when it cannot lean (mm)
+    pub min_budget: f64,
+}
+
+impl TreeParams {
+    pub fn new(q: &Process, w: f64) -> TreeParams {
+        let tip_r = (q.tree_tip_diameter / 2.0).max(w);
+        let trunk_r = (q.tree_trunk_diameter / 2.0).max(tip_r);
+        let spacing = (q.support_spacing * 1.6).clamp(2.5, 8.0);
+        match q.support_style {
+            SupportStyle::TreeSlim => {
+                let tip_r = (tip_r * 0.75).max(w);
+                TreeParams {
+                    tip_r,
+                    trunk_r: (trunk_r * 0.5).max(tip_r),
+                    lean: (q.tree_angle + 10.0).clamp(5.0, 75.0).to_radians().tan(),
+                    grow: 0.02,
+                    spacing: (spacing * 0.8).max(2.0),
+                    attract: 5.0,
+                    merge: 0.25,
+                    flare_h: 0.8,
+                    square: false,
+                    min_budget: 0.0,
+                }
+            }
+            SupportStyle::Pillars => {
+                let r = (q.support_pillar_size / 2.0).max(w);
+                TreeParams {
+                    tip_r: r,
+                    trunk_r: r,
+                    lean: 0.0,
+                    grow: 0.0,
+                    spacing: (q.support_spacing * 2.0).max(r * 3.6).clamp(3.0, 15.0),
+                    attract: 0.0,
+                    merge: 0.0,
+                    flare_h: 0.0,
+                    square: true,
+                    min_budget: w * 0.5,
+                }
+            }
+            _ => TreeParams {
+                tip_r,
+                trunk_r,
+                lean: q.tree_angle.clamp(5.0, 75.0).to_radians().tan(),
+                // branches thicken by about 1 mm in diameter per 12 mm of height
+                grow: 0.04,
+                spacing,
+                attract: 12.0,
+                merge: 0.45,
+                flare_h: 1.2,
+                square: false,
+                min_budget: 0.0,
+            },
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 struct Node {
@@ -317,6 +414,10 @@ pub fn apply_paint(need: &mut [Shapes], slices: &[Shapes], heights: &[f64], q: &
     }
 }
 
+fn square(c: Pt, r: f64) -> Shape {
+    vec![vec![[c[0] - r, c[1] - r], [c[0] + r, c[1] - r], [c[0] + r, c[1] + r], [c[0] - r, c[1] + r]]]
+}
+
 fn circle(c: Pt, r: f64) -> Shape {
     let seg = ((r * 10.0) as usize).clamp(10, 40);
     vec![(0..seg)
@@ -373,6 +474,7 @@ fn tree_support(
     heights: &[f64],
     q: &Process,
     w: f64,
+    tp: &TreeParams,
     need: &[Shapes],
     keep_out: &[Shapes],
     shadow: &[Shapes],
@@ -382,14 +484,12 @@ fn tree_support(
     let n = slices.len();
     let mut circles: Vec<Vec<Shape>> = vec![vec![]; n];
     let mut roof: Vec<Shapes> = vec![vec![]; n];
-    let tip_r = (q.tree_tip_diameter / 2.0).max(w);
-    let trunk_r = (q.tree_trunk_diameter / 2.0).max(tip_r);
-    let lean = q.tree_angle.clamp(5.0, 75.0).to_radians().tan();
-    // branches thicken by about 1 mm in diameter per 12 mm of height
-    let grow = 0.04;
+    let (tip_r, trunk_r, lean, spacing) = (tp.tip_r, tp.trunk_r, tp.lean, tp.spacing);
     let roof_layers = (q.interface_layers as usize).max(2);
-    let spacing = (q.support_spacing * 1.6).clamp(2.5, 8.0);
-    let radius = |run: f64| (tip_r + run * grow).min(trunk_r);
+    let radius = |run: f64| (tip_r + run * tp.grow).min(trunk_r);
+    // right under the roof a tip widens into a cone that reaches its neighbours, so the
+    // lowest roof layer does not have to bridge from tip to tip
+    let flare = |run: f64| if tp.flare_h <= 0.0 { 0.0 } else { (spacing * 0.5 - tip_r).max(0.0) * (1.0 - run / tp.flare_h).max(0.0) };
     let mut nodes: Vec<Node> = vec![];
     for j in (0..n).rev() {
         let h = heights[j].max(1e-3);
@@ -418,7 +518,8 @@ fn tree_support(
         }
         // ---- draw this layer
         for nd in &nodes {
-            circles[j].push(circle(nd.pos, radius(nd.run)));
+            let r = radius(nd.run);
+            circles[j].push(if tp.square { square(nd.pos, r) } else { circle(nd.pos, r + flare(nd.run)) });
         }
         if j == 0 {
             rep.on_bed += nodes.len();
@@ -435,7 +536,7 @@ fn tree_support(
             let r = radius(nd.run + h);
             let mut want = nd.pos;
             // to the bed: leave the part's shadow (it would end on the part)
-            let escaping = (q.support_build_plate_only || !shadow[below].is_empty()) && poly::in_shapes(&shadow[below], nd.pos);
+            let escaping = lean > 0.0 && (q.support_build_plate_only || !shadow[below].is_empty()) && poly::in_shapes(&shadow[below], nd.pos);
             if escaping {
                 if let Some((e, _)) = nearest_edge(&shadow[below], nd.pos) {
                     let d = poly::dist(e, nd.pos).max(1e-9);
@@ -450,7 +551,7 @@ fn tree_support(
                         continue;
                     }
                     let d = poly::dist(nd.pos, nodes[b].pos);
-                    if d < 12.0 && best.is_none_or(|(_, bd)| d < bd) {
+                    if d < tp.attract && best.is_none_or(|(_, bd)| d < bd) {
                         best = Some((b, d));
                     }
                 }
@@ -462,7 +563,8 @@ fn tree_support(
             }
             // keep clear of the part
             let clear = r.min(trunk_r) * 0.6 + w * 0.25;
-            let moved = push_out(avoid, want, clear, step * 1.5).or_else(|| push_out(avoid, nd.pos, clear, step * 1.5));
+            let budget = (step * 1.5).max(tp.min_budget);
+            let moved = push_out(avoid, want, clear, budget).or_else(|| push_out(avoid, nd.pos, clear, budget));
             match moved {
                 Some(p) => next.push(Node { pos: p, run: nd.run + h, tips: nd.tips }),
                 None => {
@@ -473,7 +575,7 @@ fn tree_support(
                         } else {
                             rep.on_part += 1;
                         }
-                    } else if let Some(p) = push_out(avoid, nd.pos, w * 0.5, step * 4.0) {
+                    } else if let Some(p) = push_out(avoid, nd.pos, w * 0.5, (step * 4.0).max(tp.min_budget)) {
                         // tight spot: squeeze past with a thin branch
                         next.push(Node { pos: p, run: nd.run + h, tips: nd.tips });
                     } else if q.support_build_plate_only {
@@ -501,7 +603,7 @@ fn tree_support(
                     }
                     let ra = radius(m.run);
                     let rb = radius(next[b].run);
-                    if poly::dist(m.pos, next[b].pos) < (ra + rb) * 0.45 {
+                    if poly::dist(m.pos, next[b].pos) < (ra + rb) * tp.merge {
                         let (wa, wb) = (m.tips, next[b].tips);
                         let t = wa + wb;
                         let p = [(m.pos[0] * wa + next[b].pos[0] * wb) / t, (m.pos[1] * wa + next[b].pos[1] * wb) / t];

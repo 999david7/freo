@@ -139,7 +139,7 @@ impl App {
         let mut v = vec![];
         for (id, _, dev) in self.circuit_parts() {
             for p in &dev.pins {
-                if let Some(s) = self.pin_world(id, &p.name).and_then(|w| to_screen(w)) {
+                if let Some(s) = self.pin_world(id, &p.name).and_then(to_screen) {
                     v.push((PinRef::new(id, &p.name), s));
                 }
             }
@@ -152,7 +152,7 @@ impl App {
         let Some(ui) = self.asm.as_ref().filter(|_| self.in_asm() && !self.placing()).and_then(|a| a.assembler.circuit.as_ref()) else { return };
         let a = self.asm.as_ref().unwrap();
         for w in &a.data.wiring.wires {
-            let (Some(p), Some(q)) = (self.pin_world(w.a.comp, &w.a.pin).and_then(|x| to_screen(x)), self.pin_world(w.b.comp, &w.b.pin).and_then(|x| to_screen(x))) else { continue };
+            let (Some(p), Some(q)) = (self.pin_world(w.a.comp, &w.a.pin).and_then(to_screen), self.pin_world(w.b.comp, &w.b.pin).and_then(to_screen)) else { continue };
             let level = ui.sol.as_ref().map(|s| s.level(w.a.comp, &w.a.pin));
             let col = wire_color(level);
             painter.line_segment([p, q], Stroke::new(4.5_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 140)));
@@ -174,12 +174,12 @@ impl App {
                 let label = format!("{} · {}", self.comp_label(r.comp), r.pin);
                 painter.text(*s + egui::vec2(8.0, -8.0), egui::Align2::LEFT_BOTTOM, label, egui::FontId::proportional(13.0), Color32::from_rgb(20, 20, 20));
                 if let (Some(f), Some(h)) = (&ui.first, hover) {
-                    if let Some(fs) = self.pin_world(f.comp, &f.pin).and_then(|w| to_screen(w)) {
+                    if let Some(fs) = self.pin_world(f.comp, &f.pin).and_then(to_screen) {
                         painter.line_segment([fs, h], Stroke::new(2.0_f32, Color32::from_rgb(255, 180, 0)));
                     }
                 }
             } else if let (Some(f), Some(h)) = (&ui.first, hover) {
-                if let Some(fs) = self.pin_world(f.comp, &f.pin).and_then(|w| to_screen(w)) {
+                if let Some(fs) = self.pin_world(f.comp, &f.pin).and_then(to_screen) {
                     painter.line_segment([fs, h], Stroke::new(1.5_f32, Color32::from_rgb(255, 180, 0)));
                 }
             }
@@ -261,13 +261,13 @@ impl App {
         if ui_state.hidden {
             return;
         }
-        egui::Window::new("Schaltung testen").id(egui::Id::new("asm_circuit")).open(&mut open).default_size([480.0, 560.0]).default_pos(egui::pos2(ctx.screen_rect().right() - 500.0, 240.0)).show(ctx, |ui| {
+        open &= dlgkit::Dlg::new("asm_circuit", "Schaltung testen").at(egui::pos2(ctx.screen_rect().right() - 520.0, 240.0)).resizable([500.0, 560.0]).show(ctx, |ui| {
             if parts.is_empty() {
                 ui.label("Die Baugruppe enthält noch keine Elektronik. Mikrocontroller, LEDs, Taster und Batterien aus der Teilebibliothek einbauen.");
                 return;
             }
             ui.horizontal(|ui| {
-                ui.checkbox(&mut ui_state.running, "Simulation läuft").on_hover_text("LEDs leuchten im Modell, Blinkprogramme laufen");
+                dlgkit::check(ui, &mut ui_state.running, "Simulation läuft").on_hover_text("LEDs leuchten im Modell, Blinkprogramme laufen");
                 if ui.selectable_label(ui_state.picking, "Pins im Modell verbinden").on_hover_text("Erst einen Pin, dann den zweiten im Grafikfenster anklicken").clicked() {
                     ui_state.picking = !ui_state.picking;
                     ui_state.first = None;
@@ -288,7 +288,7 @@ impl App {
                         match dev.kind {
                             Kind::Board(b) => {
                                 let mut on = ui_state.stim.usb.contains(id);
-                                if ui.checkbox(&mut on, format!("USB · {label}")).changed() {
+                                if dlgkit::check(ui, &mut on, format!("USB · {label}")).changed() {
                                     if on {
                                         ui_state.stim.usb.insert(*id);
                                     } else {
@@ -309,7 +309,7 @@ impl App {
                             }
                             Kind::UsbC | Kind::MicroUsb => {
                                 let mut on = ui_state.stim.usb.contains(id);
-                                if ui.checkbox(&mut on, format!("Kabel · {label}")).changed() {
+                                if dlgkit::check(ui, &mut on, format!("Kabel · {label}")).changed() {
                                     if on {
                                         ui_state.stim.usb.insert(*id);
                                     } else {
@@ -319,7 +319,7 @@ impl App {
                             }
                             Kind::Battery9V => {
                                 let mut inside = !ui_state.stim.removed.contains(id);
-                                if ui.checkbox(&mut inside, format!("Eingesetzt · {label}")).changed() {
+                                if dlgkit::check(ui, &mut inside, format!("Eingesetzt · {label}")).changed() {
                                     if inside {
                                         ui_state.stim.removed.remove(id);
                                     } else {
@@ -355,13 +355,13 @@ impl App {
                     }
                     let add = &mut ui_state.add;
                     let pin_combo = |ui: &mut egui::Ui, salt: &str, comp: &mut u64, pin: &mut String| {
-                        egui::ComboBox::from_id_salt(format!("{salt}_c")).width(150.0).selected_text(label_of(*comp)).show_ui(ui, |ui| {
+                        dlgkit::list(format!("{salt}_c")).width(150.0).selected_text(label_of(*comp)).show_ui(ui, |ui| {
                             for (id, label, _) in &parts {
                                 ui.selectable_value(comp, *id, label);
                             }
                         });
                         let names = parts.iter().find(|p| p.0 == *comp).map(|p| p.2.pin_names()).unwrap_or_default();
-                        egui::ComboBox::from_id_salt(format!("{salt}_p")).width(70.0).selected_text(pin.as_str()).show_ui(ui, |ui| {
+                        dlgkit::list(format!("{salt}_p")).width(70.0).selected_text(pin.as_str()).show_ui(ui, |ui| {
                             for n in names {
                                 ui.selectable_value(pin, n.clone(), n);
                             }
@@ -400,17 +400,17 @@ impl App {
                             (k, n)
                         }).unwrap();
                         ui.horizontal(|ui| {
-                            egui::ComboBox::from_id_salt("pg_c").width(150.0).selected_text(label_of(prog.0)).show_ui(ui, |ui| {
+                            dlgkit::list("pg_c").width(150.0).selected_text(label_of(prog.0)).show_ui(ui, |ui| {
                                 for b in &boards {
                                     ui.selectable_value(&mut prog.0, b.0, &b.1);
                                 }
                             });
-                            egui::ComboBox::from_id_salt("pg_p").width(70.0).selected_text(prog.1.as_str()).show_ui(ui, |ui| {
+                            dlgkit::list("pg_p").width(70.0).selected_text(prog.1.as_str()).show_ui(ui, |ui| {
                                 for n in &names {
                                     ui.selectable_value(&mut prog.1, n.clone(), n);
                                 }
                             });
-                            egui::ComboBox::from_id_salt("pg_m").width(130.0).selected_text(MODES[prog.2]).show_ui(ui, |ui| {
+                            dlgkit::list("pg_m").width(130.0).selected_text(MODES[prog.2]).show_ui(ui, |ui| {
                                 for (k, m) in MODES.iter().enumerate() {
                                     ui.selectable_value(&mut prog.2, k, *m);
                                 }
@@ -421,12 +421,12 @@ impl App {
                                 ui.add(egui::DragValue::new(&mut prog.3).range(10..=10_000).suffix(" ms"));
                             }
                             if prog.2 == 5 {
-                                egui::ComboBox::from_id_salt("pg_in").width(70.0).selected_text(prog.4.as_str()).show_ui(ui, |ui| {
+                                dlgkit::list("pg_in").width(70.0).selected_text(prog.4.as_str()).show_ui(ui, |ui| {
                                     for n in &names {
                                         ui.selectable_value(&mut prog.4, n.clone(), n);
                                     }
                                 });
-                                ui.checkbox(&mut prog.5, "invertiert");
+                                dlgkit::check(ui, &mut prog.5, "invertiert");
                             }
                             let output = prog.2 >= 2;
                             let ok = !prog.1.is_empty() && !(output && dev_kind.input_only(&prog.1)) && (prog.2 != 5 || !prog.4.is_empty());
@@ -441,7 +441,7 @@ impl App {
                         for w in &sol.warnings {
                             ui.colored_label(Color32::from_rgb(190, 61, 40), format!("⚠ {w}"));
                         }
-                        egui::Grid::new("circuit_status").striped(true).spacing([12.0, 3.0]).show(ui, |ui| {
+                        egui::Grid::new("circuit_status").min_row_height(20.0).striped(true).spacing([12.0, 3.0]).show(ui, |ui| {
                             for (id, text) in &sol.status {
                                 ui.label(label_of(*id));
                                 ui.label(text);
@@ -451,13 +451,13 @@ impl App {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             ui.label("Messpunkte");
-                            ui.text_edit_singleline(&mut ui_state.filter);
+                            ui.add(dlgkit::edit(&mut ui_state.filter));
                         });
                         let q = ui_state.filter.trim().to_lowercase();
                         if !q.is_empty() {
                             let mut rows: Vec<_> = sol.pins.iter().filter(|(r, _)| format!("{} {}", label_of(r.comp), r.pin).to_lowercase().contains(&q)).collect();
                             rows.sort_by(|a, b| (a.0.comp, &a.0.pin).cmp(&(b.0.comp, &b.0.pin)));
-                            egui::Grid::new("circuit_pins").striped(true).show(ui, |ui| {
+                            egui::Grid::new("circuit_pins").min_row_height(20.0).striped(true).show(ui, |ui| {
                                 for (r, l) in rows.into_iter().take(60) {
                                     ui.label(format!("{} · {}", label_of(r.comp), r.pin));
                                     ui.label(l.label());

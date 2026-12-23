@@ -19,8 +19,6 @@ use crate::dxf_ext::{self, DimVal, K};
 mod assoc;
 mod blocks;
 mod common;
-#[cfg(test)]
-pub(crate) use common::{attdef_definition_visits, reset_attdef_definition_visits};
 mod ctx;
 mod entity;
 mod header;
@@ -30,11 +28,7 @@ mod proxy;
 pub use proxy::proxies_lost;
 mod sections;
 
-#[cfg(test)]
-pub(crate) use assoc::polyline_vertex_ref;
 pub(crate) use blocks::is_generated_arrow;
-#[cfg(test)]
-pub(crate) use blocks::table_block_entities;
 use ctx::Ctx;
 use entity::entity;
 pub(crate) use header::code_page;

@@ -164,7 +164,7 @@ pub fn exact_loop(lp: &ProfileLoop) -> Option<ExactLoop> {
         };
         let before = segs.len();
         split(piece, &mut segs);
-        first_seg.extend(std::iter::repeat(a).take(segs.len() - before));
+        first_seg.extend(std::iter::repeat_n(a, segs.len() - before));
     }
     // drop zero-length pieces
     let keep: Vec<bool> = segs.iter().map(|s| (s.end() - s.start()).length() > 1e-12 || matches!(s, Seg2::Arc { .. })).collect();

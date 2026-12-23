@@ -412,7 +412,6 @@ fn split_params(t: &str, pd: char, rd: char) -> Vec<String> {
     out
 }
 
-/// Point of a rational B-spline (de Boor on homogeneous coordinates).
 // ---------------------------------------------------------------- Adobe Illustrator
 
 /// Adobe Illustrator: PDF-based files (content streams, Flate-compressed or plain) and older

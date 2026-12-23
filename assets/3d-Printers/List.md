@@ -2,13 +2,13 @@
 
 ## Artillery
 
-- M1 Pro
-- Sidewinder X1
-- Sidewinder X2
-- Sidewinder X3 Plus
-- Sidewinder X3 Pro
-- Sidewinder X4 Plus
-- Sidewinder X4 Pro
+- M1 Pro yes
+- Sidewinder X1 yes
+- Sidewinder X2 yes
+- Sidewinder X3 Plus yes
+- Sidewinder X3 Pro yes
+- Sidewinder X4 Plus yes
+- Sidewinder X4 Pro yes
 - Genius
 - Genius Pro
 - Hornet
@@ -21,10 +21,10 @@
 - P1P
 - A1
 - A1 Mini
-
+all done
 ## Prusa
 
-- MK4S
+- MK4S yes
 - MK4
 - MK3S+
 - MINI+

@@ -286,7 +286,7 @@ fn intersect(ctx: &Ctx, o: V3, d: V3) -> Option<Hit> {
     }
     if ctx.s.ground && d.y < -1e-9 {
         let t = (ctx.ground_y - o.y) / d.y;
-        if t > ctx.diag * 1e-7 && best.as_ref().map_or(true, |b| t < b.t) {
+        if t > ctx.diag * 1e-7 && best.as_ref().is_none_or(|b| t < b.t) {
             let p = o + d * t;
             if (V3::new(p.x, 0.0, p.z) - V3::new(ctx.center.x, 0.0, ctx.center.z)).length() < ctx.ground_r {
                 best = Some(Hit { t, n: V3::Y, ground: true });

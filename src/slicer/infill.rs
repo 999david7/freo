@@ -168,7 +168,7 @@ pub fn gyroid_raw(lo: Pt, hi: Pt, p: f64, z: f64) -> Vec<Vec<Pt>> {
     let point = |e: usize| -> Pt {
         let cell = e / 2;
         let (i, j) = (cell % w, cell / w);
-        let (a, b, pa, pb) = if e % 2 == 0 {
+        let (a, b, pa, pb) = if e.is_multiple_of(2) {
             (at(i, j), at(i + 1, j), [x0 + i as f64 * g, y0 + j as f64 * g], [x0 + (i + 1) as f64 * g, y0 + j as f64 * g])
         } else {
             (at(i, j), at(i, j + 1), [x0 + i as f64 * g, y0 + j as f64 * g], [x0 + i as f64 * g, y0 + (j + 1) as f64 * g])

@@ -8,14 +8,15 @@
 
 use super::geom::*;
 use crate::kernel::math::*;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Vertex {
     pub p: V3,
 }
 
 /// A piece of a curve from parameter t0 (at vertex v0) to t1 (at v1); t1 may be below t0.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Edge {
     pub curve: Curve,
     pub t0: f64,
@@ -25,7 +26,7 @@ pub struct Edge {
 }
 
 /// An edge mapped into a face's parameters, as a function of the edge parameter t.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Pcurve {
     /// uv = a + b·t
     Line { a: V2, b: V2 },
@@ -35,7 +36,7 @@ pub enum Pcurve {
     Project { near: V2 },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Coedge {
     pub edge: usize,
     /// runs along the edge (t0 → t1) or against it
@@ -43,12 +44,12 @@ pub struct Coedge {
     pub pcurve: Pcurve,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Loop {
     pub coedges: Vec<usize>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Face {
     pub surface: Surface,
     /// the outward normal is the surface normal (true) or its opposite
@@ -61,7 +62,7 @@ pub struct Face {
     pub hint: V2,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Body {
     pub vertices: Vec<Vertex>,
     pub edges: Vec<Edge>,
@@ -74,6 +75,26 @@ pub struct Body {
 pub const TOL: f64 = 1e-7;
 
 impl Body {
+    /// Adds the shells of another body that touches none of this one's (the caller checks).
+    pub fn append(&mut self, o: &Body) {
+        let (nv, ne, nc, nl) = (self.vertices.len(), self.edges.len(), self.coedges.len(), self.loops.len());
+        self.vertices.extend(o.vertices.iter().cloned());
+        self.edges.extend(o.edges.iter().cloned().map(|mut e| {
+            e.v0 += nv;
+            e.v1 += nv;
+            e
+        }));
+        self.coedges.extend(o.coedges.iter().cloned().map(|mut c| {
+            c.edge += ne;
+            c
+        }));
+        self.loops.extend(o.loops.iter().map(|l| Loop { coedges: l.coedges.iter().map(|c| c + nc).collect() }));
+        self.faces.extend(o.faces.iter().cloned().map(|mut f| {
+            f.loops.iter_mut().for_each(|l| *l += nl);
+            f
+        }));
+    }
+
     pub fn add_vertex(&mut self, p: V3) -> usize {
         self.vertices.push(Vertex { p });
         self.vertices.len() - 1
@@ -195,6 +216,15 @@ impl Body {
     /// Checks the body is a closed, consistently oriented shell set: loops are closed chains,
     /// every edge has two coedges running opposite ways, every vertex lies on its edges' ends.
     pub fn validate(&self) -> Result<(), String> {
+        // a body read from a file may point anywhere
+        let within = |i: usize, n: usize| i < n;
+        let sound = self.faces.iter().all(|f| f.loops.iter().all(|&l| within(l, self.loops.len())))
+            && self.loops.iter().all(|l| l.coedges.iter().all(|&c| within(c, self.coedges.len())))
+            && self.coedges.iter().all(|c| within(c.edge, self.edges.len()))
+            && self.edges.iter().all(|e| within(e.v0, self.vertices.len()) && within(e.v1, self.vertices.len()));
+        if !sound {
+            return Err("Verweise auf fehlende Teile".into());
+        }
         let mut uses = vec![(0usize, 0usize); self.edges.len()];
         for (fi, f) in self.faces.iter().enumerate() {
             if f.loops.is_empty() {
@@ -251,8 +281,16 @@ fn unwrap(s: &Surface, uv: V2, near: V2) -> V2 {
 
 /// Maps points of an edge into a surface's parameters, continuous along the edge and in the turn
 /// nearest `near`. Where u is undetermined (a pole, an apex) it takes the neighbour's u.
-fn project_run(s: &Surface, pts: &[V3], near: V2) -> Vec<V2> {
-    let pr: Vec<Proj> = pts.iter().map(|p| s.project(*p)).collect();
+pub(crate) fn project_run(s: &Surface, pts: &[V3], near: V2) -> Vec<V2> {
+    let mut last = near;
+    let pr: Vec<Proj> = pts
+        .iter()
+        .map(|p| {
+            let q = s.project_near(*p, last);
+            last = q.uv;
+            q
+        })
+        .collect();
     let mut out: Vec<Option<V2>> = vec![None; pts.len()];
     let mut prev = near;
     for (i, q) in pr.iter().enumerate() {
@@ -283,7 +321,7 @@ pub fn fit_pcurve(s: &Surface, e: &Edge, near: V2) -> Pcurve {
     let ts: Vec<f64> = (0..n).map(|k| e.t0 + (e.t1 - e.t0) * k as f64 / (n - 1) as f64).collect();
     let pts: Vec<V3> = ts.iter().map(|&t| e.curve.eval(t)).collect();
     // start near the face's own parameters, then follow the edge
-    let first = s.project(pts[0]);
+    let first = s.project_near(pts[0], near);
     let uvs = project_run(s, &pts, if first.u_free { near } else { unwrap(s, first.uv, near) });
     let scale = pts.iter().map(|p| p.length()).fold(1.0, f64::max);
     if (e.t1 - e.t0).abs() > 1e-300 {

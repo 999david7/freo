@@ -1,7 +1,7 @@
 //! Fase / Rundung: when one edge of an opening (or of a face's outline) is picked, SolidWork finds the
 //! whole loop of edges it belongs to and asks whether all of it should be chamfered or rounded.
 
-use super::dlgkit::{btn, cwin_top, hline, lbl, pad};
+use super::dlgkit::{cwin_top, lbl, pad};
 use super::*;
 use crate::kernel::topology::{EdgeRef, Topology};
 use eframe::egui::{self, pos2, Color32, Pos2, Stroke};
@@ -191,24 +191,16 @@ impl App {
         };
         let what = if o.opening { "die gesamte Öffnung" } else { "die gesamte Umrandung der Fläche" };
         let (mut yes, mut no) = (false, false);
-        let open = cwin_top(ctx, "dlg_loop_offer", if verb == "gefast" { "Fase" } else { "Rundung" }, false, pos2(self.viewport_size.0 * 0.5 + 120.0, 210.0), 400.0, |ui| {
+        let open = cwin_top(ctx, "dlg_loop_offer", if verb == "gefast" { "Fase" } else { "Rundung" }, pos2(self.viewport_size.0 * 0.5 + 120.0, 210.0), 400.0, |ui| {
             pad(ui, 14.0, |ui| {
                 lbl(ui, &format!("Soll {} {} werden?", what, verb));
                 lbl(ui, &format!("Die gewählte Kante gehört zu einer geschlossenen Kette aus {} Kanten (im Modell hervorgehoben).", o.count));
             });
-            hline(ui);
-            pad(ui, 10.0, |ui| {
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if btn(ui, "Nein", 100.0, 0) {
-                            no = true;
-                        }
-                        if btn(ui, "Ja", 100.0, 1) {
-                            yes = true;
-                        }
-                    });
-                });
-            });
+            match dlgkit::footer(ui, &[], &[("Ja", true), ("Nein", true)]) {
+                Some("Ja") => yes = true,
+                Some("Nein") => no = true,
+                _ => {}
+            }
         });
         let (enter, esc) = ctx.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
         if yes || enter {

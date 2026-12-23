@@ -33,7 +33,7 @@ fn dxf_of(m: &ModelData, proj: Projection) -> String {
     let mut app = App::new(None);
     app.data = m.clone();
     app.regenerate(false);
-    app.new_drawing(&NewDrawing { name: "D".into(), size: SheetSize::A3, orient: Orientation::Landscape, template: true, projection: proj });
+    app.new_drawing(&NewDrawing { name: "D".into(), size: SheetSize::A3, orient: Orientation::Landscape, template: true, projection: proj, format: None });
     let ids: Vec<u32> = app.drw.as_ref().unwrap().data.sheets[0].views.iter().map(|v| v.id).collect();
     app.show_model_dims(&ids);
     let (prims, _) = app.sheet_scene(0, &[]);
@@ -80,7 +80,7 @@ fn freo_drawings_give_the_part_back() {
     // through hole seen as a circle in the front view, in both projection methods
     let mut m = ModelData::new_part("P1");
     ext(&mut m, 10, PlaneRef::Datum(TOP_ID), Sketch::rect(80.0, 40.0, 0.0, 0.0), 30.0, false, false, false);
-    ext(&mut m, 11, PlaneRef::Face(FaceRef { point: V3::new(0.0, 30.0, 0.0), normal: V3::Y }), Sketch::rect(30.0, 16.0, -15.0, 0.0), 10.0, true, false, true);
+    ext(&mut m, 11, PlaneRef::Face(FaceRef { point: V3::new(0.0, 30.0, 0.0), normal: V3::Y, owner: None, key: None }), Sketch::rect(30.0, 16.0, -15.0, 0.0), 10.0, true, false, true);
     ext(&mut m, 12, PlaneRef::Datum(FRONT_ID), Sketch::circle(5.0, 22.0, 12.0), 0.0, true, true, false);
     for proj in [Projection::First, Projection::Third] {
         let (notes, part) = round_trip(&m, &dxf_of(&m, proj), 2e-5);

@@ -14,6 +14,8 @@ mod draw;
 mod draw2;
 mod draworder;
 mod edit;
+mod express;
+pub mod solid3d;
 pub mod exchange;
 pub mod file;
 mod gripcmds;
@@ -224,6 +226,8 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(txt2mtxt::specs());
         v.extend(constraints::specs());
         v.extend(lisp::specs());
+        v.extend(express::specs());
+    v.extend(solid3d::specs());
         v
     })
 }

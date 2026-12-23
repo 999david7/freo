@@ -10,6 +10,7 @@
 use super::dlgkit::{self, btn, chk, combo, lbl, lbl_dim};
 use super::icons::{self, Icon};
 use super::ribbon::{group, group_drop, group_menu, large, menu_item, small, stack, theme::*};
+use super::windows::SaveAnswer;
 use super::*;
 use crate::draft::color::Rgb;
 use crate::draft::doc::{Handle, Space};
@@ -22,6 +23,12 @@ use std::path::{Path, PathBuf};
 
 #[path = "draft2d_extra.rs"]
 mod extra;
+#[path = "draft2d_catalog.rs"]
+pub mod catalog;
+#[path = "draft2d_cmds.rs"]
+mod cmds;
+#[path = "draft2d_view3d.rs"]
+pub mod view3d;
 
 const SELC: Color32 = Color32::from_rgb(0, 168, 60);
 const PREC: Color32 = Color32::from_rgb(0, 150, 255);
@@ -49,8 +56,14 @@ impl Default for PlotDlg {
 pub enum D2Page {
     #[default]
     Start,
+    Insert,
+    Annotate,
     Param,
+    View,
+    Manage,
+    Output,
     Blatt,
+    Model3d,
 }
 
 /// "Neues Blatt" dialog state.
@@ -119,6 +132,17 @@ pub struct D2Ui {
     pub show_constraints: bool,
     /// The symbol library is shown in the panel.
     pub symbols_open: bool,
+    /// Dynamic input (F12): the prompt and what is typed follow the cursor, as in AutoCAD.
+    pub dyn_input: bool,
+    /// Lines entered on the command line, newest last (Up/Down recall them).
+    pub hist: Vec<String>,
+    hist_pos: Option<usize>,
+    /// The settings dialog of a command (UNITS, DIMSTYLE …), when open.
+    pub cmd_dlg: Option<cmds::CmdDlg>,
+    /// "Alle Befehle" is open: its search text.
+    pub browser: Option<String>,
+    /// The model is shown in 3D (a preset view or 3DORBIT); None is the plan view.
+    pub view3d: Option<view3d::View3d>,
 }
 
 impl Default for D2Ui {
@@ -147,6 +171,12 @@ impl Default for D2Ui {
             params_open: false,
             show_constraints: true,
             symbols_open: false,
+            dyn_input: true,
+            hist: Vec::new(),
+            hist_pos: None,
+            cmd_dlg: None,
+            browser: None,
+            view3d: None,
         }
     }
 }
@@ -196,6 +226,11 @@ impl D2Ui {
             self.s.input(Input::Enter)
         } else if let Some(k) = prompt.as_ref().and_then(|p| de::typed_keyword(t, &p.keywords)) {
             self.s.input(Input::Keyword(k))
+        } else if prompt.as_ref().is_some_and(|p| p.accept.point && !(p.accept.number && de::is_decimal_comma(t))) && de::looks_like_coords(t) {
+            // a coordinate: spaces inside must not split it (the engine reads a space as Enter)
+            let relative = self.dyn_input && prompt.as_ref().is_some_and(|p| p.base.is_some());
+            let c = de::coords_for_engine(t, relative);
+            self.s.cmdline(&de::typed_point(&c, true))
         } else {
             // `12,5` is a point only where no number is asked for; elsewhere the comma is decimal
             let comma_point = prompt.as_ref().is_some_and(|p| p.accept.point && !p.accept.number);
@@ -279,12 +314,12 @@ impl Xf {
     fn new(rect: Rect, center: Vec2, scale: f64) -> Xf {
         Xf { rect, center, scale, vp: None }
     }
-    fn to_screen(&self, p: Vec2) -> Pos2 {
+    fn to_screen(self, p: Vec2) -> Pos2 {
         let p = self.vp.as_ref().map_or(p, |v| v.model_to_paper(p));
         let c = self.rect.center();
         pos2(c.x + ((p.x - self.center.x) * self.scale) as f32, c.y - ((p.y - self.center.y) * self.scale) as f32)
     }
-    fn to_world(&self, p: Pos2) -> Vec2 {
+    fn to_world(self, p: Pos2) -> Vec2 {
         let c = self.rect.center();
         let w = Vec2::new(self.center.x + f64::from(p.x - c.x) / self.scale, self.center.y - f64::from(p.y - c.y) / self.scale);
         self.vp.as_ref().map_or(w, |v| v.paper_to_model(w))
@@ -297,6 +332,34 @@ impl Xf {
         let r = self.rect;
         crate::draft::geom::Bounds2::from_points([r.left_bottom(), r.right_top(), r.left_top(), r.right_bottom()].map(|c| self.to_world(c)))
     }
+}
+
+/// The wheel notches that zoom (a mouse wheel, without Shift) and the distance in points that
+/// pans (a trackpad's two-finger scroll, or Shift + wheel) among this frame's events.
+/// ⌘/Ctrl + scroll is left out: egui turns it into a zoom delta already.
+fn wheel_and_pan(events: &[egui::Event]) -> (f64, egui::Vec2) {
+    let mut notches = 0.0;
+    let mut pan = egui::Vec2::ZERO;
+    for e in events {
+        if let egui::Event::MouseWheel { unit, delta, modifiers } = e {
+            if modifiers.command || modifiers.ctrl {
+                continue;
+            }
+            match unit {
+                egui::MouseWheelUnit::Point => pan += *delta,
+                egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
+                    let lines = if matches!(unit, egui::MouseWheelUnit::Page) { *delta * 3.0 } else { *delta };
+                    if modifiers.shift {
+                        // Shift + wheel pans sideways (macOS already swaps the wheel to x)
+                        pan += egui::vec2(lines.x + lines.y, 0.0) * 40.0;
+                    } else {
+                        notches += f64::from(lines.y);
+                    }
+                }
+            }
+        }
+    }
+    (notches, pan)
 }
 
 fn c32(c: Rgb, alpha: u8) -> Color32 {
@@ -453,7 +516,7 @@ fn tooltip(p: &egui::Painter, at: Pos2, text: &str) {
 }
 
 /// Ribbon icon of an engine command.
-fn cmd_icon(id: &str) -> Icon {
+pub(super) fn cmd_icon(id: &str) -> Icon {
     match id {
         "line" => Icon::SkLine,
         "pline" => Icon::SkLineTangent,
@@ -493,6 +556,144 @@ fn cmd_icon(id: &str) -> Icon {
         "insert" => Icon::InsertHere,
         "dist" => Icon::MeasDistance,
         "area" => Icon::MeasArea,
+        "box" | "wedge" | "pyramid" => Icon::Body,
+        "cylinder" | "cone" | "sphere" | "torus" => Icon::RotBlend,
+        "extrude" => Icon::Extrude,
+        "presspull" => Icon::FlexMove,
+        "revolve" => Icon::Revolve,
+        "sweep" => Icon::Sweep,
+        "loft" => Icon::Blend,
+        "union" => Icon::Merge,
+        "subtract" => Icon::RemoveMaterial,
+        "intersect" => Icon::Intersect,
+        "interfere" => Icon::Interference,
+        "filletedge" => Icon::Round,
+        "chamferedge" => Icon::Chamfer,
+        "slice" => Icon::Cut,
+        "section" => Icon::Section,
+        "convtosolid" => Icon::Solidify,
+        "3dmove" => Icon::FlexMove,
+        "3drotate" | "rotate3d" => Icon::PrRotate,
+        "3dscale" => Icon::PrScale,
+        "mirror3d" => Icon::Mirror,
+        "3darray" => Icon::Pattern,
+        "flatshot" => Icon::GeneralView,
+        "xedges" => Icon::SelEdge,
+        "massprop" => Icon::MassProps,
+        "stlout" => Icon::Export,
+        _ => cmd_icon_family(id),
+    }
+}
+
+/// Icons of the commands not named above, by family.
+fn cmd_icon_family(id: &str) -> Icon {
+    let base = id.trim_start_matches('-');
+    let head = base.split('.').next().unwrap_or(base);
+    match head {
+        "circle" => return if base == "circle.3p" || base == "circle.ttt" { Icon::SkCircle3 } else { Icon::SkCircle },
+        "arc" => return if base.starts_with("arc.c") { Icon::SkArcCenter } else { Icon::SkArc3 },
+        "ellipse" => return Icon::SkEllipse,
+        "spline" | "splinedit" => return Icon::SkSpline,
+        "point" | "divide" | "measure" | "id" => return Icon::SkPoint,
+        "zoom" => {
+            return match base {
+                "zoom.in" => Icon::ZoomIn,
+                "zoom.out" => Icon::ZoomOut,
+                "zoom.window" | "zoom.object" => Icon::ZoomSel,
+                _ => Icon::Refit,
+            }
+        }
+        "pan" => return Icon::Pan,
+        "ucs" => return Icon::Csys,
+        "vports" | "mview" | "vpclip" | "viewport" => return Icon::GeneralView,
+        "layout" => return Icon::NewSheet,
+        "regen" | "regenall" | "redraw" => return Icon::Repaint,
+        "draworder" | "texttofront" | "hatchtoback" => return Icon::Columns,
+        "attdisp" | "annovisible" | "constraintbar" | "dcdisplay" => return Icon::Show,
+        "document" => return Icon::Windows,
+        "revcloud" => return Icon::Note,
+        "mleaderedit" | "mleaderalign" | "mleadercollect" | "leader" | "qleader" => return Icon::Note,
+        "dimtedit" | "dimedit" | "dimstyle" => return Icon::EditDims,
+        "array" | "arrayrect" | "arraypath" | "arrayedit" => return Icon::Pattern,
+        "lay" => return Icon::Layers,
+        "layer" | "layerstate" => return Icon::Layers,
+        "copyclip" | "copybase" | "ncopy" => return Icon::Copy,
+        "cutclip" | "cutbase" => return Icon::Cut,
+        "pasteclip" | "pasteblock" | "pasteorig" => return Icon::Paste,
+        _ => {}
+    }
+    if head.starts_with("lay") {
+        return Icon::Layers;
+    }
+    if head.starts_with("dim") || head == "qdim" {
+        return Icon::DwgDim;
+    }
+    if head.starts_with("gc") {
+        return Icon::ConCoinc;
+    }
+    if head.starts_with("dc") {
+        return Icon::SkDimension;
+    }
+    match head {
+        "dim" => Icon::DwgDim,
+        "rectang" => Icon::SkRect,
+        "pline" | "pedit" | "3dpoly" => Icon::SkLineTangent,
+        "mline" | "mledit" | "mlstyle" => Icon::SkOffset,
+        "ray" | "xline" | "centerline" => Icon::SkCenterline,
+        "centermark" => Icon::SkCircleConc,
+        "helix" => Icon::HelicalSweep,
+        "donut" => Icon::SkCircleConc,
+        "solid" | "wipeout" | "region" | "boundary" => Icon::ShadeLoops,
+        "gradient" | "hatchedit" | "hatch" => Icon::Hatch,
+        "breakline" | "breakatpoint" => Icon::SkDivide,
+        "lengthen" => Icon::Extend,
+        "blend" => Icon::Blend,
+        "align" | "mocoro" | "chspace" => Icon::FlexMove,
+        "flatten" => Icon::AnnotFlat,
+        "union" => Icon::Merge,
+        "subtract" => Icon::RemoveMaterial,
+        "intersect" => Icon::Intersect,
+        "overkill" | "purge" | "audit" | "recover" | "drawingrecovery" => Icon::Cleanup,
+        "erase" => Icon::Delete,
+        "text" | "mtext" | "textedit" | "txt2mtxt" | "style" | "find" => Icon::SkText,
+        "table" | "tablestyle" | "datalink" | "datalinkupdate" | "dataextraction" | "eattext" | "count" | "counttable" => Icon::Bom,
+        "tolerance" => Icon::GeomTol,
+        "block" | "bedit" | "base" | "wblock" | "blockreplace" | "blocks" => Icon::UdfLib,
+        "insert" | "minsert" => Icon::InsertHere,
+        "attdef" | "attedit" | "battman" | "attsync" | "burst" => Icon::Note,
+        "xattach" | "xref" | "xbind" | "xopen" | "refedit" | "refset" | "refclose" | "xclip" => Icon::References,
+        "imageattach" | "image" | "attach" => Icon::ImageEditor,
+        "import" | "pdfimport" => Icon::GetData,
+        "export" | "publish" => Icon::Export,
+        "exportpdf" | "pdfbook" | "plot" | "preview" | "pagesetup" => Icon::Pdf,
+        "plottermanager" | "stylesmanager" | "plotstyle" => Icon::Settings,
+        "group" | "ungroup" | "groupedit" => Icon::CreateComp,
+        "selectall" | "qselect" | "select" | "selectsimilar" => Icon::SelAll,
+        "isolateobjects" | "hideobjects" => Icon::HideOthers,
+        "unisolateobjects" => Icon::ShowAll,
+        "radius" => Icon::MeasDiameter,
+        "angle" => Icon::MeasAngle,
+        "volume" | "massprop" => Icon::MassProps,
+        "cal" | "quickcalc" => Icon::Relations,
+        "list" | "status" | "time" => Icon::ModelInfo,
+        "properties" | "matchprop" | "chprop" | "change" => Icon::EditDef,
+        "color" => Icon::Appearance,
+        "linetype" | "ltscale" => Icon::SkConstruction,
+        "lweight" | "thickness" => Icon::Thickness,
+        "units" | "limits" | "dsettings" | "options" | "setvar" | "ddptype" | "constraintsettings" | "aliasedit" => Icon::Options,
+        "rename" => Icon::EditDef,
+        "objectscale" | "aiobjectscaleadd" | "aiobjectscaleremove" | "annoreset" | "scalelistedit" => Icon::PrScale,
+        "compare" => Icon::Deviation,
+        "appload" | "script" | "lisp" => Icon::Trail,
+        "extrim" => Icon::SkDeleteSeg,
+        "parameters" => Icon::Parameters,
+        "view" => Icon::SavedViews,
+        "new" => Icon::New,
+        "open" => Icon::Open,
+        "qsave" => Icon::Save,
+        "saveas" => Icon::SaveAs,
+        "u" | "undo" => Icon::Undo,
+        "redo" | "mredo" => Icon::Redo,
         _ => Icon::Refit,
     }
 }
@@ -592,8 +793,10 @@ impl App {
     // ------------------------------------------------------------------ opening and closing
 
     pub fn d2_open(&mut self) {
+        if !self.enter_tool(Tab::Draft2d) {
+            return;
+        }
         self.d2.open = true;
-        self.tab = Tab::Draft2d;
         self.d2.focus_cmd = true;
         if self.d2.s.log.is_empty() {
             self.d2.s.echo("2D-Konstruktion bereit. Befehl eingeben (z. B. LINIE, KREIS, STUTZEN oder L, C, TR) oder im Menüband wählen.");
@@ -602,46 +805,53 @@ impl App {
 
     /// A new, empty 2D-Konstruktion.
     pub fn d2_new(&mut self, name: &str) {
-        if self.d2.open && draft::dirty(&self.d2.s) && !self.d2_confirm() {
-            return;
-        }
-        self.leave_home();
-        draft::new_drawing(&mut self.d2.s, name);
-        self.d2.reset();
-        self.d2.path = None;
-        self.d2_open();
-        self.say(format!("Neue 2D-Konstruktion {} erzeugt.", name), MsgKind::Info);
+        // (a drawing stays loaded behind another tab, so it counts there too)
+        let name = name.to_string();
+        self.d2_discard_then(move |app| {
+            app.new_dialog = None;
+            app.leave_home();
+            draft::new_drawing(&mut app.d2.s, &name);
+            app.d2_source = None;
+            app.d2.reset();
+            app.d2.path = None;
+            app.d2_open();
+            app.say(format!("Neue 2D-Konstruktion {} erzeugt.", name), MsgKind::Info);
+        });
     }
 
     pub fn d2_close(&mut self) {
-        if draft::dirty(&self.d2.s) && !self.d2_confirm() {
-            return;
-        }
-        self.d2.open = false;
-        self.d2.ribbon_guard = (0, None);
-        self.d2.s.cancel();
-        self.d2.hot_grips.clear();
-        self.tab = Tab::Apps;
+        self.d2_discard_then(|app| {
+            app.d2.open = false;
+            app.d2.ribbon_guard = (0, None);
+            app.d2.s.cancel();
+            app.d2.hot_grips.clear();
+            app.tab = app.tool_back_tab(Tab::Apps);
+            app.leave_tools();
+        });
     }
 
-    fn d2_confirm(&self) -> bool {
-        if std::env::var_os("FREO_DEMO").is_some() || cfg!(test) {
-            return true;
+    /// `then` when the changes of the 2D-Konstruktion are saved or may go.
+    pub(super) fn d2_discard_then(&mut self, then: impl FnOnce(&mut App) + 'static) {
+        if !draft::dirty(&self.d2.s) || std::env::var_os("FREO_DEMO").is_some() || cfg!(test) {
+            return then(self);
         }
-        rfd::MessageDialog::new()
-            .set_title("2D-Konstruktion")
-            .set_description(format!("Die Änderungen an {} sind nicht gespeichert. Trotzdem fortfahren?", draft::title(&self.d2.s)))
-            .set_buttons(rfd::MessageButtons::YesNo)
-            .show()
-            == rfd::MessageDialogResult::Yes
+        self.ask_save(&draft::title(&self.d2.s), |app, a| match a {
+            SaveAnswer::Save => {
+                app.d2_save(false);
+                // (without a file yet, saving asks for one first: stay here)
+                if !draft::dirty(&app.d2.s) {
+                    then(app);
+                }
+            }
+            SaveAnswer::Discard => then(app),
+            SaveAnswer::Cancel => {}
+        });
     }
 
     pub fn d2_tick(&mut self) {
-        if self.d2.open && self.tab != Tab::Draft2d {
+        if self.tab != Tab::Draft2d {
             // another tab was chosen: the drawing stays loaded but its ribbon goes away
-            self.d2.open = false;
-            self.d2.s.cancel();
-            self.d2.hot_grips.clear();
+            self.leave_tools();
         }
     }
 
@@ -653,6 +863,7 @@ impl App {
             Ok(()) => {
                 self.leave_home();
                 self.d2.reset();
+                self.d2_source = Some(p.to_path_buf());
                 self.d2.path = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dxf")).then(|| p.to_path_buf());
                 self.d2_open();
                 let n = self.d2.s.doc().map(|d| d.model.len()).unwrap_or(0);
@@ -665,26 +876,17 @@ impl App {
     }
 
     pub fn d2_open_dialog(&mut self) {
-        if draft::dirty(&self.d2.s) && !self.d2_confirm() {
-            return;
-        }
-        if let Some(p) = rfd::FileDialog::new().set_title("In 2D-Konstruktion öffnen").add_filter("DXF / SVG", draft::OPEN_EXT).set_directory(&self.work_dir).pick_file() {
-            self.d2_load(&p);
-        }
+        let dir = self.work_dir.clone();
+        self.pick(super::creo::PickMode::Open, "In 2D-Konstruktion öffnen", "DXF / SVG (.dxf, .svg)", draft::OPEN_EXT, Some(dir), "", |app, p| app.open_file(p));
     }
 
     pub fn d2_save(&mut self, save_as: bool) {
-        let path = match (&self.d2.path, save_as) {
-            (Some(p), false) => Some(p.clone()),
-            _ => rfd::FileDialog::new()
-                .set_title("2D-Konstruktion speichern")
-                .add_filter("DXF", &[draft::SAVE_EXT])
-                .set_directory(&self.work_dir)
-                .set_file_name(format!("{}.{}", draft::title(&self.d2.s).to_lowercase(), draft::SAVE_EXT))
-                .save_file(),
-        };
-        let Some(p) = path else { return };
-        self.d2_save_to(&p);
+        if let (Some(p), false) = (self.d2.path.clone(), save_as) {
+            self.d2_save_to(&p);
+            return;
+        }
+        let (dir, name) = (self.work_dir.clone(), format!("{}.{}", draft::title(&self.d2.s).to_lowercase(), draft::SAVE_EXT));
+        self.pick(super::creo::PickMode::Save, "2D-Konstruktion speichern", "DXF (.dxf)", &[draft::SAVE_EXT], Some(dir), &name, |app, p| app.d2_save_to(&p));
     }
 
     pub fn d2_save_to(&mut self, p: &Path) {
@@ -709,15 +911,11 @@ impl App {
 
     fn d2_plot_save(&mut self, output: &str) {
         let Some(d) = self.d2.plot.clone() else { return };
-        let Some(p) = rfd::FileDialog::new()
-            .set_title("Plotten")
-            .add_filter(output.to_uppercase(), &[output])
-            .set_directory(&self.work_dir)
-            .set_file_name(format!("{}.{}", draft::title(&self.d2.s).to_lowercase(), output))
-            .save_file()
-        else {
-            return;
-        };
+        let (dir, name, out) = (self.work_dir.clone(), format!("{}.{}", draft::title(&self.d2.s).to_lowercase(), output), output.to_string());
+        self.pick(super::creo::PickMode::Save, "Plotten", &format!("{} (.{})", output.to_uppercase(), output), &[output], Some(dir), &name, move |app, p| app.d2_plot_write(&d, &out, p));
+    }
+
+    fn d2_plot_write(&mut self, d: &PlotDlg, output: &str, p: std::path::PathBuf) {
         match self.d2_plot_bytes(&d, output).and_then(|b| std::fs::write(&p, b).map_err(|e| e.to_string())) {
             Ok(()) => {
                 self.say(format!("Geplottet: {}", p.display()), MsgKind::Success);
@@ -741,37 +939,17 @@ impl App {
         }
         ui.push_id("d2_ribbon", |ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            if fresh {
-                ui.add_enabled_ui(false, |ui| self.d2_ribbon_body(ui));
-            } else {
-                self.d2_ribbon_body(ui);
-            }
+            // more groups than the window is wide: the ribbon scrolls sideways (mouse wheel)
+            egui::ScrollArea::horizontal().id_salt(("d2_ribbon_scroll", self.d2.page as u8)).auto_shrink([false, true]).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    self.d2_ribbon_body(ui);
+                    if fresh {
+                        super::ribbon::shield(ui);
+                    }
+                });
+            });
         });
-    }
-
-    fn d2_cmd_button(&mut self, ui: &mut egui::Ui, id: &str, label: &str, big: bool) {
-        let on = self.d2.s.running.as_ref().is_some_and(|r| r.id == id);
-        let de_name = de::COMMANDS.iter().find(|c| c.1 == id).map(|c| c.0).unwrap_or("");
-        let tip = if de_name.is_empty() { format!("{label}\n\nBefehl: {}", id.to_uppercase()) } else { format!("{label}\n\nBefehl: {de_name} oder {}", id.to_uppercase()) };
-        let r = if big { large(ui, cmd_icon(id), label, true, on) } else { small(ui, cmd_icon(id), label, true, on) };
-        if r.on_hover_text(tip).clicked() {
-            self.d2.start(id);
-        }
-    }
-
-    /// A group's ▾ overflow menu with more engine commands.
-    fn d2_group_menu(&mut self, ui: &mut egui::Ui, key: &str, title: &egui::Response, items: &[(&str, &str)]) {
-        let mut start = None;
-        group_menu(ui, key, title, |ui| {
-            for (id, label) in items {
-                if menu_item(ui, cmd_icon(id), label, true) {
-                    start = Some(*id);
-                }
-            }
-        });
-        if let Some(id) = start {
-            self.d2.start(id);
-        }
     }
 
     fn d2_ribbon_body(&mut self, ui: &mut egui::Ui) {
@@ -779,6 +957,17 @@ impl App {
             D2Page::Param => return self.d2_ribbon_param(ui),
             D2Page::Blatt => return self.d2_ribbon_sheet(ui),
             D2Page::Start => {}
+            D2Page::Model3d => {
+                self.d2_view3d_group(ui);
+                self.d2_catalog_groups(ui, catalog::groups(D2Page::Model3d));
+                self.d2_all_commands_group(ui);
+                return self.d2_close_group(ui);
+            }
+            page => {
+                self.d2_catalog_groups(ui, catalog::groups(page));
+                self.d2_all_commands_group(ui);
+                return self.d2_close_group(ui);
+            }
         }
         let (_, t) = group_drop(ui, "Datei", |ui| {
             stack(ui, |ui| {
@@ -802,56 +991,8 @@ impl App {
             self.d2_save(true);
         }
         // Rarely used commands sit in each group's ▾ overflow menu, as in Creo, so the ribbon fits.
-        let (_, t) = group_drop(ui, "Zeichnen", |ui| {
-            self.d2_cmd_button(ui, "line", "Linie", true);
-            self.d2_cmd_button(ui, "circle", "Kreis", true);
-            self.d2_cmd_button(ui, "arc", "Bogen", true);
-            stack(ui, |ui| {
-                self.d2_cmd_button(ui, "pline", "Polylinie", false);
-                self.d2_cmd_button(ui, "rectang", "Rechteck", false);
-                self.d2_cmd_button(ui, "polygon", "Polygon", false);
-            });
-            stack(ui, |ui| {
-                self.d2_cmd_button(ui, "ellipse", "Ellipse", false);
-                self.d2_cmd_button(ui, "spline", "Spline", false);
-                self.d2_cmd_button(ui, "text", "Text", false);
-            });
-        });
-        self.d2_group_menu(ui, "d2_draw", &t, &[("xline", "Hilfslinie"), ("point", "Punkt"), ("mtext", "Absatztext")]);
-        let (_, t) = group_drop(ui, "Ändern", |ui| {
-            stack(ui, |ui| {
-                self.d2_cmd_button(ui, "move", "Schieben", false);
-                self.d2_cmd_button(ui, "copy", "Kopieren", false);
-                self.d2_cmd_button(ui, "rotate", "Drehen", false);
-            });
-            stack(ui, |ui| {
-                self.d2_cmd_button(ui, "mirror", "Spiegeln", false);
-                self.d2_cmd_button(ui, "scale", "Skalieren", false);
-                self.d2_cmd_button(ui, "erase", "Löschen", false);
-            });
-            stack(ui, |ui| {
-                self.d2_cmd_button(ui, "trim", "Stutzen", false);
-                self.d2_cmd_button(ui, "extend", "Dehnen", false);
-                self.d2_cmd_button(ui, "offset", "Versetzen", false);
-            });
-            stack(ui, |ui| {
-                self.d2_cmd_button(ui, "fillet", "Abrunden", false);
-                self.d2_cmd_button(ui, "chamfer", "Fase", false);
-                self.d2_cmd_button(ui, "arrayrect", "Reihe", false);
-            });
-        });
-        self.d2_group_menu(ui, "d2_modify", &t, &[("arraypolar", "Polarreihe"), ("stretch", "Strecken"), ("explode", "Zerlegen"), ("join", "Verbinden"), ("break", "Brechen")]);
-        let (_, t) = group_drop(ui, "Beschriften", |ui| {
-            self.d2_cmd_button(ui, "dimlinear", "Linear", true);
-            stack(ui, |ui| {
-                self.d2_cmd_button(ui, "dimaligned", "Ausgerichtet", false);
-                self.d2_cmd_button(ui, "dimradius", "Radius", false);
-                self.d2_cmd_button(ui, "dimdiameter", "Durchmesser", false);
-            });
-            self.d2_cmd_button(ui, "hatch", "Schraffur", true);
-        });
-        self.d2_group_menu(ui, "d2_annot", &t, &[("dimangular", "Winkel"), ("mleader", "Hinweis"), ("block", "Block")]);
-        group(ui, "Layer", |ui| {
+        self.d2_catalog_groups(ui, catalog::START);
+        let (_, t) = group_drop(ui, "Layer", |ui| {
             if large(ui, Icon::Layers, "Layer-\nManager", true, self.d2.layers_open)
                 .on_hover_text("Layer anlegen, ein-/ausschalten, frieren, sperren; Farbe, Linientyp und Linienstärke")
                 .clicked()
@@ -870,6 +1011,17 @@ impl App {
                 }
             });
         });
+        let mut start = None;
+        group_menu(ui, "d2_layer_tools", &t, |ui| {
+            for (id, label) in catalog::LAYER_TOOLS {
+                if menu_item(ui, cmd_icon(id), label, true) {
+                    start = Some(*id);
+                }
+            }
+        });
+        if let Some(id) = start {
+            self.d2_invoke(id);
+        }
         let (_, t) = group_drop(ui, "Fang", |ui| {
             let st = self.d2.s.settings.clone();
             let os_on = st.osmode & snap::mode::OFF == 0 && st.osmode != 0;
@@ -908,12 +1060,7 @@ impl App {
         if lw {
             self.d2.s.settings.lwdisplay = !self.d2.s.settings.lwdisplay;
         }
-        let (_, t) = group_drop(ui, "Ausgabe", |ui| {
-            if large(ui, Icon::Pdf, "Plotten", true, self.d2.plot.is_some()).on_hover_text("Auf ein Blatt plotten: PDF, PNG oder SVG").clicked() {
-                self.d2.plot = if self.d2.plot.is_some() { None } else { Some(PlotDlg::default()) };
-            }
-        });
-        self.d2_group_menu(ui, "d2_out", &t, &[("dist", "Abstand messen"), ("area", "Fläche messen")]);
+        self.d2_all_commands_group(ui);
         group(ui, "Schließen", |ui| {
             if large(ui, Icon::Close, "Schließen", true, false).on_hover_text("Zurück zu Anwendungen").clicked() {
                 self.d2_close();
@@ -925,6 +1072,10 @@ impl App {
     /// 10 polar tracking.
     pub fn d2_toggle(&mut self, key: u8) {
         use snap::mode;
+        if key == 12 {
+            self.d2.dyn_input = !self.d2.dyn_input;
+            return;
+        }
         let s = &mut self.d2.s.settings;
         match key {
             3 => {
@@ -1147,7 +1298,7 @@ impl App {
                         }
                         K::Bool if editable => {
                             let mut b = row.value.as_bool().unwrap_or(false);
-                            if ui.checkbox(&mut b, "").changed() {
+                            if dlgkit::check(ui, &mut b, "").changed() {
                                 set = Some((key, json!(b)));
                             }
                         }
@@ -1194,7 +1345,7 @@ impl App {
             self.d2.cmdline.clear();
             self.d2.press = None;
         }
-        for (k, f) in [(egui::Key::F3, 3), (egui::Key::F7, 7), (egui::Key::F8, 8), (egui::Key::F9, 9), (egui::Key::F10, 10)] {
+        for (k, f) in [(egui::Key::F3, 3), (egui::Key::F7, 7), (egui::Key::F8, 8), (egui::Key::F9, 9), (egui::Key::F10, 10), (egui::Key::F12, 12)] {
             if pressed(k) {
                 self.d2_toggle(f);
             }
@@ -1235,6 +1386,7 @@ impl App {
 
     fn d2_windows(&mut self, ctx: &egui::Context, at: Pos2) {
         self.d2_extra_windows(ctx, at);
+        self.d2_cmd_windows(ctx, at);
         if self.d2.layers_open {
             self.d2_layer_manager(ctx, at);
         }
@@ -1242,7 +1394,8 @@ impl App {
             let mut save = None;
             let list = self.d2.list.as_ref().map(|c| &c.list);
             let ext = self.d2.s.doc().map(|d| d.extents(&Space::Model)).unwrap_or(crate::draft::geom::Bounds2::EMPTY);
-            let keep = dlgkit::cwin(ctx, "d2_plot", "Plotten", false, at + vec2(80.0, 60.0), 360.0, |ui| {
+            let mut close = false;
+            let keep = dlgkit::cwin(ctx, "d2_plot", "Plotten", at + vec2(80.0, 60.0), 450.0, |ui| {
                 dlgkit::pad(ui, 10.0, |ui| {
                     if let Space::Paper(name) = self.d2.s.layout_space() {
                         // a sheet is plotted as it is laid out: its paper, 1:1
@@ -1310,21 +1463,13 @@ impl App {
                         let xf = Xf::new(r, ext.center(), k * f64::from(w) / pw);
                         draw_list(&ui.painter().with_clip_rect(r), &xf, list, Rgb(255, 255, 255), false, None, None);
                     }
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if btn(ui, "PDF …", 96.0, 1) {
-                            save = Some("pdf");
-                        }
-                        if btn(ui, "PNG …", 96.0, 0) {
-                            save = Some("png");
-                        }
-                        if btn(ui, "SVG …", 96.0, 0) {
-                            save = Some("svg");
-                        }
-                    });
+                    match dlgkit::footer(ui, &[], &[("PDF …", true), ("PNG …", true), ("SVG …", true), ("Schließen", true)]) {
+                        Some("Schließen") => close = true,
+                        hit => save = hit.map(|l| ["pdf", "png", "svg"][["PDF …", "PNG …", "SVG …"].iter().position(|x| *x == l).unwrap_or(0)]),
+                    }
                 });
             });
-            self.d2.plot = keep.then_some(d);
+            self.d2.plot = (keep && !close).then_some(d);
             if let Some(o) = save {
                 self.d2_plot_save(o);
             }
@@ -1340,7 +1485,8 @@ impl App {
         let mut make_current = None;
         let mut new_layer = false;
         let mut delete = None;
-        let open = dlgkit::cwin(ctx, "d2_layers", "Layer-Manager", false, at + vec2(40.0, 40.0), 780.0, |ui| {
+        let mut close = false;
+        let open = dlgkit::cwin(ctx, "d2_layers", "Layer-Manager", at + vec2(40.0, 40.0), 780.0, |ui| {
             dlgkit::pad(ui, 10.0, |ui| {
                 egui::Grid::new("d2_layer_tab").num_columns(9).spacing([10.0, 6.0]).striped(true).show(ui, |ui| {
                     for h in ["Akt.", "Name", "Ein", "Frieren", "Sperren", "Drucken", "Farbe", "Linientyp", "Stärke"] {
@@ -1348,13 +1494,13 @@ impl App {
                     }
                     ui.end_row();
                     for (i, l) in layers.iter().enumerate() {
-                        if ui.radio(l.name == cur, "").on_hover_text("Aktueller Layer").clicked() {
+                        if dlgkit::choice(ui, l.name == cur, "").on_hover_text("Aktueller Layer").clicked() {
                             make_current = Some(l.name.clone());
                         }
                         lbl(ui, &l.name);
                         for (key, v) in [("on", l.on), ("frozen", l.frozen), ("locked", l.locked), ("plot", l.plot)] {
                             let mut b = v;
-                            if ui.checkbox(&mut b, "").changed() {
+                            if dlgkit::check(ui, &mut b, "").changed() {
                                 let mut p = json!({});
                                 p[key] = json!(b);
                                 set.push((l.name.clone(), p));
@@ -1387,18 +1533,15 @@ impl App {
                         ui.end_row();
                     }
                 });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if btn(ui, "Neuer Layer", 120.0, 1) {
-                        new_layer = true;
-                    }
-                    if btn(ui, "Aktuellen löschen", 140.0, 0) {
-                        delete = Some(cur.clone());
-                    }
-                });
+                match dlgkit::footer(ui, &[("Neuer Layer", true), ("Aktuellen löschen", true)], &[("Schließen", true)]) {
+                    Some("Neuer Layer") => new_layer = true,
+                    Some("Aktuellen löschen") => delete = Some(cur.clone()),
+                    Some(_) => close = true,
+                    None => {}
+                }
             });
         });
-        self.d2.layers_open &= open;
+        self.d2.layers_open &= open && !close;
         if let Some(n) = make_current {
             self.d2.run("layer.current", json!({ "name": n }));
         }
@@ -1425,6 +1568,13 @@ impl App {
     // ------------------------------------------------------------------ drawing area
 
     pub fn d2_viewport(&mut self, ui: &mut egui::Ui) {
+        if self.d2.view3d.is_some() {
+            if matches!(self.d2.s.layout_space(), Space::Paper(_)) {
+                self.d2.view3d = None;
+            } else {
+                return self.d2_viewport_3d(ui);
+            }
+        }
         let full = ui.available_rect_before_wrap();
         let cmd_h = 96.0;
         let tabs_h = 26.0;
@@ -1437,6 +1587,11 @@ impl App {
         };
         let resp = ui.allocate_rect(rect, Sense::click_and_drag());
         super::ui::no_hand(ui.ctx(), resp.id);
+        if resp.has_focus() || resp.drag_stopped() {
+            // the keyboard belongs to the command line: typed values and coordinates go there
+            resp.surrender_focus();
+            self.d2.focus_cmd = true;
+        }
         let painter = ui.painter().with_clip_rect(rect);
         // background
         let bg = if sheet.is_some() {
@@ -1460,31 +1615,35 @@ impl App {
             self.d2.fit = self.d2.fit.saturating_sub(1);
         }
 
-        // navigation: wheel zooms at the cursor, shift+wheel or middle drag pans
-        let (scroll, zoom, mods, pointer) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers, i.pointer.clone()));
+        // navigation as in AutoCAD: the mouse wheel zooms at the cursor, the middle button pans,
+        // a middle double click zooms to the extents. On a trackpad (no middle button) two fingers
+        // pan and a pinch (or ⌘ + scroll) zooms, as in AutoCAD for Mac.
+        let (zoom, mods, pointer) = ui.input(|i| (i.zoom_delta(), i.modifiers, i.pointer.clone()));
+        let (mut wheel, mut pan) = ui.input(|i| wheel_and_pan(&i.raw.events));
+        navinput::prefs(ui.ctx()).nav.tune_2d(&mut wheel, &mut pan);
         let v = self.d2.view();
         let mut xf = Xf::new(rect, v.center, f64::from(rect.height()) / v.height.max(1e-9));
         let mut moved = false;
         if let Some(hp) = resp.hover_pos() {
             let before = xf.to_world(hp);
             let mut k = f64::from(zoom);
-            if scroll.y != 0.0 && !mods.shift {
-                k *= (f64::from(scroll.y) * 0.0025).exp();
+            if wheel != 0.0 {
+                k *= 1.2_f64.powf(wheel);
             }
             if k != 1.0 {
                 xf.scale = (xf.scale * k).clamp(1e-6, 1e7);
                 let after = xf.to_world(hp);
-                xf.center = xf.center + (before - after);
+                xf.center += before - after;
                 moved = true;
             }
-            if mods.shift && (scroll.x != 0.0 || scroll.y != 0.0) {
-                xf.center = xf.center - Vec2::new(f64::from(scroll.x) / xf.scale, -f64::from(scroll.y) / xf.scale);
+            if pan != egui::Vec2::ZERO {
+                xf.center -= Vec2::new(f64::from(pan.x) / xf.scale, -f64::from(pan.y) / xf.scale);
                 moved = true;
             }
         }
         if resp.dragged_by(egui::PointerButton::Middle) {
             let d = pointer.delta();
-            xf.center = xf.center - Vec2::new(f64::from(d.x) / xf.scale, -f64::from(d.y) / xf.scale);
+            xf.center -= Vec2::new(f64::from(d.x) / xf.scale, -f64::from(d.y) / xf.scale);
             moved = true;
         }
         if moved {
@@ -1664,7 +1823,7 @@ impl App {
         } else if resp.clicked() {
             if let Some(p) = self.d2.cursor {
                 let r = if self.d2.s.prompting() {
-                    match self.d2.snap.clone() {
+                    match self.d2.snap {
                         Some(hit) => self.d2.s.input_snapped(hit),
                         None => self.d2.s.input(Input::Point(p)),
                     }
@@ -1722,9 +1881,11 @@ impl App {
             // objects dragged by MOVE, COPY, ROTATE …: their outlines, transformed
             if let Some((d, extra)) = &drag {
                 if !d.clipboard && xf.vp.is_none() {
-                    let mut moved = DisplayList::default();
-                    moved.prims = c.list.prims.iter().filter(|p| d.handles.contains(&p.handle) && matches!(p.kind, Kind::Polyline | Kind::Point)).cloned().collect();
-                    moved.verts = c.list.verts.iter().map(|v| d.matrix.apply(*v)).collect();
+                    let moved = DisplayList {
+                        prims: c.list.prims.iter().filter(|p| d.handles.contains(&p.handle) && matches!(p.kind, Kind::Polyline | Kind::Point)).cloned().collect(),
+                        verts: c.list.verts.iter().map(|v| d.matrix.apply(*v)).collect(),
+                        ..Default::default()
+                    };
                     draw_list(&painter, &xf, &moved, bg, false, Some((GRIPC, 1.2)), None);
                 }
                 if let Ok(doc) = self.d2.s.doc() {
@@ -1805,14 +1966,13 @@ impl App {
                 let t = format!("{}  <{}°", de::num(d.len(), 3), de::num(d.y.atan2(d.x).to_degrees().rem_euclid(360.0), 1));
                 tooltip(&painter, c + vec2(14.0, -30.0), &t);
             }
+            if self.d2.dyn_input {
+                self.d2_dyn_box(&painter, c + vec2(18.0, 30.0), prompt.as_ref(), rect);
+            }
         }
         // read-out of the coordinates and the drafting aids
         let m = self.d2.cursor.unwrap_or_default();
-        let st = &self.d2.s.settings;
-        let flags =
-            [(st.osmode & snap::mode::OFF == 0 && st.osmode != 0, "OFANG"), (st.orthomode, "ORTHO"), (st.polarmode, "POLAR"), (st.snapmode, "RFANG"), (st.gridmode, "RASTER")];
-        let on: Vec<&str> = flags.iter().filter(|f| f.0).map(|f| f.1).collect();
-        let info = format!("X {}   Y {}      {}", de::num(m.x, 3), de::num(m.y, 3), on.join("  "));
+        let info = format!("X {}   Y {}", de::num(m.x, 3), de::num(m.y, 3));
         let ink = if dark { Color32::WHITE } else { Color32::from_rgb(60, 66, 74) };
         painter.text(pos2(rect.left() + 10.0, rect.bottom() - 14.0), Align2::LEFT_CENTER, &info, FontId::proportional(13.0), ink);
         let ucs = pos2(rect.left() + 26.0, rect.bottom() - 40.0);
@@ -1832,11 +1992,96 @@ impl App {
 
         // ---- the Model tab and the sheets
         self.d2_sheet_tabs(ui, tabs_rect);
+        self.d2_status_toggles(ui, tabs_rect);
 
         // ---- command line
         let crect = Rect::from_min_max(pos2(full.min.x, tabs_rect.max.y), full.max);
         self.d2_cmdline(ui, crect);
         self.d2_windows(ui.ctx(), rect.min);
+    }
+
+    /// AutoCAD's dynamic input: the prompt, its options and what is being typed, beside the cursor.
+    fn d2_dyn_box(&self, p: &egui::Painter, at: Pos2, prompt: Option<&crate::draft::Prompt>, clip: Rect) {
+        let typed = self.d2.cmdline.as_str();
+        let running = self.d2.s.running.is_some();
+        if !running && typed.is_empty() {
+            return;
+        }
+        let mut head = match prompt {
+            Some(pr) => de::prompt(&pr.message).trim_end_matches(':').to_string(),
+            None => "Befehl".to_string(),
+        };
+        if let Some(pr) = prompt {
+            if !pr.keywords.is_empty() {
+                let k: Vec<String> = pr.keywords.iter().map(|k| de::keyword(k)).collect();
+                head = format!("{head}  [{}]", k.join("/"));
+            }
+        }
+        let font = FontId::proportional(12.5);
+        let mono = FontId::monospace(13.0);
+        let g1 = p.layout_no_wrap(head, font, Color32::from_rgb(40, 44, 52));
+        let shown = if typed.is_empty() { " ".to_string() } else { format!("{typed}▏") };
+        let g2 = p.layout_no_wrap(shown, mono, Color32::BLACK);
+        let w = g1.size().x.max(g2.size().x + 10.0).max(60.0) + 12.0;
+        let h = g1.size().y + g2.size().y + 14.0;
+        let mut r = Rect::from_min_size(at, vec2(w, h));
+        // keep the box inside the drawing area
+        if r.right() > clip.right() - 4.0 {
+            r = r.translate(vec2(clip.right() - 4.0 - r.right(), 0.0));
+        }
+        if r.bottom() > clip.bottom() - 4.0 {
+            r = r.translate(vec2(0.0, -(h + 70.0)));
+        }
+        p.rect_filled(r, 3.0, Color32::from_rgba_unmultiplied(250, 251, 253, 235));
+        p.rect_stroke(r, 3.0, Stroke::new(1.0_f32, Color32::from_rgb(150, 160, 175)), egui::StrokeKind::Inside);
+        let y1 = r.top() + 5.0;
+        let h1 = g1.size().y;
+        p.galley(pos2(r.left() + 6.0, y1), g1, Color32::BLACK);
+        let field = Rect::from_min_size(pos2(r.left() + 5.0, y1 + h1 + 2.0), vec2(r.width() - 10.0, g2.size().y + 2.0));
+        p.rect_filled(field, 2.0, Color32::WHITE);
+        p.rect_stroke(field, 2.0, Stroke::new(1.0_f32, Color32::from_rgb(70, 130, 220)), egui::StrokeKind::Inside);
+        p.galley(pos2(field.left() + 4.0, field.top() + 1.0), g2, Color32::BLACK);
+    }
+
+    /// The drafting aids as clickable buttons, right of the layout tabs (AutoCAD's status bar).
+    fn d2_status_toggles(&mut self, ui: &mut egui::Ui, r: Rect) {
+        let st = &self.d2.s.settings;
+        let items: [(u8, &str, bool, &str); 6] = [
+            (9, "FANG", st.snapmode, "Rasterfang (F9)"),
+            (7, "RASTER", st.gridmode, "Raster (F7)"),
+            (8, "ORTHO", st.orthomode, "Orthogonal (F8)"),
+            (10, "POLAR", st.polarmode, "Polarer Spurmodus (F10)"),
+            (3, "OFANG", st.osmode & snap::mode::OFF == 0 && st.osmode != 0, "Objektfang (F3)"),
+            (12, "DYN", self.d2.dyn_input, "Dynamische Eingabe am Fadenkreuz (F12)"),
+        ];
+        let font = FontId::proportional(11.5);
+        let mut x = r.right() - 6.0;
+        let mut hit = None;
+        for (key, label, on, tip) in items.iter().rev() {
+            let w = ui.fonts(|f| f.layout_no_wrap(label.to_string(), font.clone(), TEXT).size().x) + 14.0;
+            let br = Rect::from_min_max(pos2(x - w, r.top() + 3.0), pos2(x, r.bottom() - 3.0));
+            let resp = ui.interact(br, ui.id().with(("d2_aid", *key)), Sense::click()).on_hover_text(*tip);
+            let fill = if *on {
+                Color32::from_rgb(205, 225, 250)
+            } else if resp.hovered() {
+                HOVER_BG
+            } else {
+                PANEL_BG
+            };
+            ui.painter().rect_filled(br, 3.0, fill);
+            if *on {
+                ui.painter().rect_stroke(br, 3.0, Stroke::new(1.0_f32, Color32::from_rgb(90, 140, 210)), egui::StrokeKind::Inside);
+            }
+            ui.painter().text(br.center(), Align2::CENTER_CENTER, *label, font.clone(), if *on { Color32::from_rgb(20, 70, 150) } else { LABEL });
+            if resp.clicked() {
+                hit = Some(*key);
+            }
+            x -= w + 3.0;
+        }
+        if let Some(k) = hit {
+            self.d2_toggle(k);
+            self.d2.focus_cmd = true;
+        }
     }
 
     fn d2_cmdline(&mut self, ui: &mut egui::Ui, r: Rect) {
@@ -1863,10 +2108,10 @@ impl App {
         let mut kw_click: Option<String> = None;
         let mut submit = None;
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("▸").size(14.0).color(ACCENT));
+            ui.label(egui::RichText::new("▸").size(14.0).color(super::themes::accent()));
             if let Some(id) = &running {
                 let label = de::command_label(id).map(str::to_string).unwrap_or_else(|| id.to_uppercase());
-                ui.label(egui::RichText::new(format!("{label}:")).size(13.5).color(ACCENT).strong());
+                ui.label(egui::RichText::new(format!("{label}:")).size(13.5).color(super::themes::accent()).strong());
             }
             let msg = match &prompt {
                 Some(p) => de::prompt(&p.message),
@@ -1895,7 +2140,7 @@ impl App {
             ui.label(egui::RichText::new(":").size(13.5).color(TEXT));
             let id = egui::Id::new("d2_cmdline");
             let w = (ui.available_width() - 8.0).max(120.0);
-            let hint = if running.is_none() { "Befehl eingeben, z. B. LINIE oder L" } else { "Wert, Punkt (10;20, @30;0, @50<45) oder Option" };
+            let hint = if running.is_none() { "Befehl eingeben, z. B. LINIE oder L" } else { if self.d2.dyn_input { "Wert oder Punkt: 30;0 relativ (DYN), #10;20 absolut, 50<45 polar – oder Option" } else { "Wert, Punkt (10;20, @30;0, @50<45) oder Option" } };
             let out = egui::TextEdit::singleline(&mut self.d2.cmdline).id(id).desired_width(w).font(FontId::monospace(13.5)).hint_text(hint).show(ui);
             let r = out.response;
             // keep the keyboard on the command line while nothing else has it
@@ -1904,10 +2149,39 @@ impl App {
                 r.request_focus();
                 self.d2.focus_cmd = false;
             }
-            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            // Enter submits whenever no other text field has the keyboard (the command line may
+            // just have handed its focus back, or a click on the drawing may hold it)
+            let other_field = ui.ctx().memory(|m| m.focused().is_some_and(|f| f != id));
+            let enter = !other_field && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            // Up/Down recall earlier input, as in AutoCAD
+            let (up, down) = ui.input(|i| (i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown)));
+            if (up || down) && !other_field && !self.d2.hist.is_empty() {
+                let n = self.d2.hist.len();
+                let pos = match (self.d2.hist_pos, up) {
+                    (None, true) => Some(n - 1),
+                    (None, false) => None,
+                    (Some(p), true) => Some(p.saturating_sub(1)),
+                    (Some(p), false) => (p + 1 < n).then_some(p + 1),
+                };
+                self.d2.hist_pos = pos;
+                self.d2.cmdline = pos.map(|p| self.d2.hist[p].clone()).unwrap_or_default();
+                if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), id) {
+                    let end = egui::text::CCursor::new(self.d2.cmdline.chars().count());
+                    st.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+                    st.store(ui.ctx(), id);
+                }
+                self.d2.focus_cmd = true;
+            }
             let text = self.d2.cmdline.clone();
             // space works as Enter except where the prompt takes text with spaces
-            let space = text.ends_with(' ') && !self.d2.s.space_is_text(text.trim_end());
+            // … nor in the middle of a coordinate (`10, 20`, `@50 < 45`)
+            let composing = {
+                let t = text.trim_end();
+                running.is_some()
+                    && (t.ends_with([',', ';', '<', '@', '#'])
+                        || (t.starts_with(['@', '#']) && !t.contains([',', ';', '<'])))
+            };
+            let space = text.ends_with(' ') && !composing && !self.d2.s.space_is_text(text.trim_end());
             if enter || space {
                 submit = Some(text.trim().to_string());
                 self.d2.cmdline.clear();
@@ -1945,9 +2219,23 @@ impl App {
             self.d2.focus_cmd = true;
         }
         if let Some(s) = submit {
-            if running.is_none() && (s == "?" || s.eq_ignore_ascii_case("HILFE")) {
-                let names: Vec<String> = de::COMMANDS.iter().filter(|c| c.0.len() > 1).map(|c| c.0.to_string()).collect();
-                self.d2.s.echo(format!("Befehle: {} – außerdem alle englischen Befehlsnamen und Kürzel (L, C, TR, …).", names.join(", ")));
+            self.d2.hist_pos = None;
+            if !s.is_empty() && self.d2.hist.last() != Some(&s) {
+                self.d2.hist.push(s.clone());
+                if self.d2.hist.len() > 200 {
+                    self.d2.hist.remove(0);
+                }
+            }
+            let typed_id = crate::draft::engine::cmd::resolve_alias(&de::command(&s));
+            if running.is_none() && self.d2_view_command(&s) {
+                // a 3D view or visual style
+            } else if running.is_none() && (s == "?" || s.eq_ignore_ascii_case("HILFE")) {
+                self.d2.s.echo("Alle Befehle: im Fenster „Alle Befehle“ suchen – außerdem gelten alle englischen AutoCAD-Befehlsnamen und Kürzel (L, C, TR, …) und die deutschen Kurzformen (K Kreis, B Bogen, RE Rechteck, SU Stutzen, …).");
+                self.d2.browser = Some(String::new());
+            } else if running.is_none() && !s.trim().is_empty() && cmds::needs_window(&typed_id) {
+                // AutoCAD's dialog commands open their window here too
+                self.d2.s.echo(format!("Befehl: {}", s.trim().to_uppercase()));
+                self.d2_invoke(&typed_id);
             } else {
                 self.d2.type_line(&s);
             }

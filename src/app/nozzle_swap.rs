@@ -450,7 +450,7 @@ fn build_rack() -> Vec<f32> {
 fn nozzle_mesh(k: NozzleKind) -> Vec<f32> {
     let Some(mm) = model(k) else { return fallback_nozzle() };
     let mut out = mm.opaque.clone();
-    for v in out.chunks_exact_mut(print_models::STRIDE) {
+    for v in out.as_chunks_mut::<{ print_models::STRIDE }>().0 {
         let (y, z) = (v[1], v[2]);
         v[1] = z;
         v[2] = -y;
@@ -624,92 +624,74 @@ impl App {
         }
         let mut install = None;
         let mut close = false;
-        // dim everything behind it
-        let screen = ctx.screen_rect();
-        egui::Area::new(egui::Id::new("nozzle_dim")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
-            let (_, r) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(110));
-            if r.clicked() {
-                close = true;
-            }
-        });
         let card_w = 158.0;
-        let width = card_w * 5.0 + 4.0 * 12.0 + 40.0;
-        egui::Area::new(egui::Id::new("nozzle_dlg")).order(egui::Order::Foreground).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
-            egui::Frame::new().fill(Color32::from_rgb(248, 249, 251)).stroke(Stroke::new(1.0_f32, Color32::from_rgb(170, 176, 186))).corner_radius(8.0).inner_margin(20.0).shadow(egui::epaint::Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_black_alpha(90) }).show(ui, |ui| {
-                ui.set_width(width - 40.0);
-                ui.label(egui::RichText::new("Nozzle wählen").size(20.0).strong().color(Color32::from_rgb(30, 36, 44)));
-                ui.label(egui::RichText::new(format!("Filament: {}   ·   eingebaut: {}", fil.name, cur.name())).size(13.0).color(Color32::from_rgb(96, 102, 112)));
-                if let Some(w) = &dlg.why {
-                    ui.add_space(8.0);
-                    egui::Frame::new().fill(Color32::from_rgb(253, 234, 232)).stroke(Stroke::new(1.0_f32, Color32::from_rgb(222, 120, 110))).corner_radius(5.0).inner_margin(10.0).show(ui, |ui| {
-                        ui.set_width(width - 62.0);
-                        ui.label(egui::RichText::new(format!("⚠ {}", w)).size(13.5).color(Color32::from_rgb(160, 32, 24)));
-                    });
-                }
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    for k in NozzleKind::ALL {
-                        let (r, resp) = ui.allocate_exact_size(vec2(card_w, 318.0), Sense::click());
-                        let fits = k.fits(&fil);
-                        let sel = dlg.sel == k;
-                        let hover = resp.hovered();
-                        let p = ui.painter();
-                        let bg = if sel { Color32::from_rgb(226, 238, 252) } else if hover { Color32::from_rgb(240, 244, 249) } else { Color32::WHITE };
-                        p.rect_filled(r, 7.0, bg);
-                        let border = if sel { Stroke::new(2.5_f32, Color32::from_rgb(30, 120, 220)) } else { Stroke::new(1.0_f32, Color32::from_rgb(200, 205, 212)) };
-                        p.rect_stroke(r, 7.0, border, StrokeKind::Inside);
-                        let img_r = Rect::from_min_size(r.min + vec2(14.0, 10.0), vec2(card_w - 28.0, (card_w - 28.0) * 620.0 / 400.0));
-                        if let Some((_, t)) = dlg.tex.iter().find(|(x, _)| *x == k) {
-                            p.image(t.id(), img_r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), if fits { Color32::WHITE } else { Color32::from_gray(200) });
-                        } else {
-                            p.rect_filled(img_r, 4.0, Color32::from_rgb(40, 42, 46));
-                        }
-                        let ty = img_r.bottom() + 8.0;
-                        p.text(pos2(r.center().x, ty), Align2::CENTER_TOP, short_name(k), FontId::proportional(14.0), Color32::from_rgb(30, 36, 44));
-                        let (tag, col) = if k == cur {
-                            ("● eingebaut", Color32::from_rgb(90, 96, 106))
-                        } else if !fits {
-                            ("✕ nicht geeignet", Color32::from_rgb(190, 40, 30))
-                        } else if k == recommended(&fil) {
-                            ("★ empfohlen", Color32::from_rgb(20, 140, 60))
-                        } else {
-                            ("✓ geeignet", Color32::from_rgb(40, 130, 70))
-                        };
-                        p.text(pos2(r.center().x, ty + 20.0), Align2::CENTER_TOP, tag, FontId::proportional(12.5), col);
-                        if k == cur && !fits {
-                            p.text(pos2(r.center().x, ty + 36.0), Align2::CENTER_TOP, "✕ nicht geeignet", FontId::proportional(12.0), Color32::from_rgb(190, 40, 30));
-                        }
-                        if resp.clicked() {
-                            dlg.sel = k;
-                        }
-                        if resp.double_clicked() && k != cur {
-                            install = Some(k);
-                        }
+        let width = card_w * 5.0 + 4.0 * 12.0;
+        let open = dlgkit::Dlg::new("nozzle_dlg", "Nozzle wählen").modal().width(width).show(ctx, |ui| {
+            ui.label(egui::RichText::new(format!("Filament: {}   ·   eingebaut: {}", fil.name, cur.name())).size(13.0).color(Color32::from_rgb(96, 102, 112)));
+            if let Some(w) = &dlg.why {
+                ui.add_space(8.0);
+                egui::Frame::new().fill(Color32::from_rgb(253, 234, 232)).stroke(Stroke::new(1.0_f32, Color32::from_rgb(222, 120, 110))).corner_radius(5.0).inner_margin(10.0).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(egui::RichText::new(format!("⚠ {}", w)).size(13.5).color(Color32::from_rgb(160, 32, 24)));
+                });
+            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                for k in NozzleKind::ALL {
+                    let (r, resp) = ui.allocate_exact_size(vec2(card_w, 318.0), Sense::click());
+                    let fits = k.fits(&fil);
+                    let sel = dlg.sel == k;
+                    let hover = resp.hovered();
+                    let p = ui.painter();
+                    let bg = if sel { Color32::from_rgb(226, 238, 252) } else if hover { Color32::from_rgb(240, 244, 249) } else { Color32::WHITE };
+                    p.rect_filled(r, 7.0, bg);
+                    let border = if sel { Stroke::new(2.5_f32, Color32::from_rgb(30, 120, 220)) } else { Stroke::new(1.0_f32, Color32::from_rgb(200, 205, 212)) };
+                    p.rect_stroke(r, 7.0, border, StrokeKind::Inside);
+                    let img_r = Rect::from_min_size(r.min + vec2(14.0, 10.0), vec2(card_w - 28.0, (card_w - 28.0) * 620.0 / 400.0));
+                    if let Some((_, t)) = dlg.tex.iter().find(|(x, _)| *x == k) {
+                        p.image(t.id(), img_r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), if fits { Color32::WHITE } else { Color32::from_gray(200) });
+                    } else {
+                        p.rect_filled(img_r, 4.0, Color32::from_rgb(40, 42, 46));
                     }
-                });
-                ui.add_space(10.0);
-                ui.label(egui::RichText::new(dlg.sel.name()).size(14.0).strong().color(Color32::from_rgb(30, 36, 44)));
-                ui.label(egui::RichText::new(dlg.sel.about()).size(13.0).color(Color32::from_rgb(70, 76, 86)));
-                if !dlg.sel.fits(&fil) {
-                    ui.label(egui::RichText::new(format!("{} – mit dieser Nozzle kann nicht gesliced werden.", NOZZLE_MISMATCH)).size(13.0).color(Color32::from_rgb(190, 40, 30)));
+                    let ty = img_r.bottom() + 8.0;
+                    p.text(pos2(r.center().x, ty), Align2::CENTER_TOP, short_name(k), FontId::proportional(14.0), Color32::from_rgb(30, 36, 44));
+                    let (tag, col) = if k == cur {
+                        ("● eingebaut", Color32::from_rgb(90, 96, 106))
+                    } else if !fits {
+                        ("✕ nicht geeignet", Color32::from_rgb(190, 40, 30))
+                    } else if k == recommended(&fil) {
+                        ("★ empfohlen", Color32::from_rgb(20, 140, 60))
+                    } else {
+                        ("✓ geeignet", Color32::from_rgb(40, 130, 70))
+                    };
+                    p.text(pos2(r.center().x, ty + 20.0), Align2::CENTER_TOP, tag, FontId::proportional(12.5), col);
+                    if k == cur && !fits {
+                        p.text(pos2(r.center().x, ty + 36.0), Align2::CENTER_TOP, "✕ nicht geeignet", FontId::proportional(12.0), Color32::from_rgb(190, 40, 30));
+                    }
+                    if resp.clicked() {
+                        dlg.sel = k;
+                    }
+                    if resp.double_clicked() && k != cur {
+                        install = Some(k);
+                    }
                 }
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let can = dlg.sel != cur;
-                        let label = if can { format!("{} einbauen", short_name(dlg.sel)) } else { "Ist schon eingebaut".to_string() };
-                        if ui.add_enabled(can, egui::Button::new(egui::RichText::new(label).size(14.0).color(if can { Color32::WHITE } else { Color32::GRAY })).fill(Color32::from_rgb(30, 120, 220)).min_size(vec2(170.0, 32.0))).clicked() {
-                            install = Some(dlg.sel);
-                        }
-                        if ui.add(egui::Button::new(egui::RichText::new("Abbrechen").size(14.0)).min_size(vec2(110.0, 32.0))).clicked() {
-                            close = true;
-                        }
-                    });
-                });
             });
+            ui.add_space(10.0);
+            ui.label(egui::RichText::new(dlg.sel.name()).size(14.0).strong().color(Color32::from_rgb(30, 36, 44)));
+            ui.label(egui::RichText::new(dlg.sel.about()).size(13.0).color(Color32::from_rgb(70, 76, 86)));
+            if !dlg.sel.fits(&fil) {
+                ui.label(egui::RichText::new(format!("{} – mit dieser Nozzle kann nicht gesliced werden.", NOZZLE_MISMATCH)).size(13.0).color(Color32::from_rgb(190, 40, 30)));
+            }
+            let can = dlg.sel != cur;
+            let label = if can { format!("{} einbauen", short_name(dlg.sel)) } else { "Ist schon eingebaut".to_string() };
+            let (go, no) = dlgkit::ok_cancel(ui, &label, can);
+            if go {
+                install = Some(dlg.sel);
+            }
+            close |= no;
         });
+        close |= !open;
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             close = true;
         }

@@ -200,7 +200,7 @@ fn residuals(c: &Ctx, x: &[f64], drag: Option<(i64, V2, f64)>) -> Vec<f64> {
             }
             Ordinate if !k.pts.is_empty() => {
                 if let Some(b) = c.sk.constraints.iter().find(|x| x.id == k.base) {
-                    let d = crate::sketch::sketch::ordinate(p(k.pts[0]), b, |id| Some(line(id)), |id| p(id));
+                    let d = crate::sketch::sketch::ordinate(p(k.pts[0]), b, |id| Some(line(id)), p);
                     r.push(d - k.value);
                 }
             }

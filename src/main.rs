@@ -4,27 +4,28 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle};
-use freo::app::App;
+use freo::app::{openfiles, windows::Launch, App};
 use std::sync::Arc;
 
 fn style(ctx: &egui::Context) {
     let mut s = (*ctx.style()).clone();
+    use freo::app::ribbon::theme::{HOVER_BG, HOVER_BORDER, SEL_BG, SEL_BORDER};
     let mut v = egui::Visuals::light();
     v.panel_fill = Color32::from_rgb(244, 246, 248);
     v.window_fill = Color32::WHITE;
     v.extreme_bg_color = Color32::WHITE;
     v.faint_bg_color = Color32::from_rgb(246, 248, 250);
-    v.window_corner_radius = CornerRadius::same(3);
-    v.menu_corner_radius = CornerRadius::same(3);
-    v.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(170, 178, 188));
+    v.window_corner_radius = CornerRadius::same(4);
+    v.menu_corner_radius = CornerRadius::same(2);
+    v.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(170, 176, 184));
     v.selection.bg_fill = Color32::from_rgb(204, 227, 248);
     v.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(30, 80, 160));
-    let border = Color32::from_rgb(196, 203, 211);
+    let border = Color32::from_rgb(196, 200, 206);
     for (w, fill) in [
         (&mut v.widgets.inactive, Color32::from_rgb(248, 249, 250)),
-        (&mut v.widgets.hovered, Color32::from_rgb(228, 240, 252)),
-        (&mut v.widgets.active, Color32::from_rgb(204, 227, 248)),
-        (&mut v.widgets.open, Color32::from_rgb(228, 240, 252)),
+        (&mut v.widgets.hovered, HOVER_BG),
+        (&mut v.widgets.active, SEL_BG),
+        (&mut v.widgets.open, SEL_BG),
     ] {
         w.bg_fill = fill;
         w.weak_bg_fill = fill;
@@ -32,12 +33,18 @@ fn style(ctx: &egui::Context) {
         w.bg_stroke = Stroke::new(1.0_f32, border);
         w.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(30, 35, 41));
     }
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(130, 180, 230));
+    // rail and handle of a slider, as in the dialogs
+    v.widgets.inactive.bg_fill = Color32::from_rgb(208, 213, 218);
+    v.handle_shape = egui::style::HandleShape::Rect { aspect_ratio: 0.4 };
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, HOVER_BORDER);
+    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, SEL_BORDER);
+    v.widgets.open.bg_stroke = Stroke::new(1.0_f32, SEL_BORDER);
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(214, 219, 225));
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(40, 46, 54));
     s.visuals = v;
     s.spacing.item_spacing = egui::vec2(6.0, 4.0);
     s.spacing.button_padding = egui::vec2(6.0, 2.0);
+    s.spacing.slider_rail_height = 4.0;
     s.text_styles = [
         (TextStyle::Heading, FontId::new(15.0, FontFamily::Proportional)),
         (TextStyle::Body, FontId::new(12.5, FontFamily::Proportional)),
@@ -46,6 +53,8 @@ fn style(ctx: &egui::Context) {
         (TextStyle::Monospace, FontId::new(12.0, FontFamily::Monospace)),
     ]
     .into();
+    // menus, dialogs and tooltips fade in; short enough never to wait for them
+    s.animation_time = 0.12;
     ctx.set_style(s);
 
     // Arial reads like Creo's Windows UI font; Apple Symbols / Arial Unicode cover the glyphs.
@@ -117,10 +126,24 @@ fn main() -> eframe::Result<()> {
         eprintln!("Could not import previous settings: {err}");
     }
     freo::macos_open::install();
+    let launch = Launch::parse(std::env::args_os().skip(1));
+    // started for a file that is already open: its window comes to the front instead
+    if let (false, Some(p), Some(dir)) = (launch.extra, &launch.file, openfiles::dir()) {
+        if let Some(pid) = openfiles::find(&dir, std::process::id(), p) {
+            if openfiles::ask(&dir, pid, p).is_ok() {
+                return Ok(());
+            }
+        }
+    }
+    let mut viewport = egui::ViewportBuilder::default().with_inner_size([1440.0, 900.0]);
+    if let Some([x, y, w, h]) = launch.place {
+        viewport = viewport.with_position([x, y]).with_inner_size([w, h]);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
+        // a further window opens beside the one it came from, not where the last session ended
+        persist_window: !launch.extra,
+        viewport: viewport
             .with_title("SolidWork")
-            .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([960.0, 620.0])
             .with_fullsize_content_view(true)
             .with_titlebar_shown(false)
@@ -135,7 +158,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "SolidWork",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             style(&cc.egui_ctx);
             let mut app = App::new(cc.gl.as_deref());
             // long feature previews run on a worker so the window keeps responding (demo
@@ -143,33 +166,17 @@ fn main() -> eframe::Result<()> {
             app.async_preview = std::env::var_os("FREO_DEMO").is_none();
             // Creo-style trail file of this run (Dienstprogramme ▸ Traildatei abspielen)
             app.creo.hm.trail_rec = std::env::var_os("FREO_DEMO").is_none();
-            if let Some(st) = cc.storage {
-                if let Some(d) = st.get_string("work_dir").filter(|s| !s.is_empty()).map(std::path::PathBuf::from).filter(|p| p.is_dir()) {
-                    app.work_dir = d;
-                    app.creo.keep_work_dir = true;
-                }
-                if let Some(bg) = st.get_string("background").and_then(|k| freo::app::creo::Background::from_key(&k)) {
-                    app.creo.bg = bg;
-                }
-                if let Some(s) = st.get_string("home") {
-                    app.creo.hm.load_settings(&s);
-                }
-                if let Some(o) = st.get_string("model_display").and_then(|s| serde_json::from_str::<freo::app::home::DisplayOpts>(&s).ok()) {
-                    app.apply_display_opts(o);
-                }
-                if let Some(s) = st.get_string("print3d") {
-                    app.print.load_json(&s);
-                }
-                if let Some(s) = st.get_string("pcb") {
-                    app.pcb.load_json(&s);
-                }
-                if let Some(s) = st.get_string("cnc") {
-                    app.cnc.load_json(&s);
-                }
-                if let Some(list) = st.get_string("recent_files").and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok()) {
-                    app.recent = list.into_iter().map(std::path::PathBuf::from).filter(|p| p.exists()).collect();
-                }
+            app.extra_window = launch.extra;
+            if let Some([x, y, w, h]) = launch.place {
+                // eframe puts every window where the last session ended, whatever the builder says
+                cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
+                cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
             }
+            app.load_prefs(|k| cc.storage.and_then(|st| st.get_string(k)));
+            freo::app::print_models::preload(&app.print.settings.printer);
+            // ⌘Q asks before it closes the window
+            let ctx = cc.egui_ctx.clone();
+            freo::macos_open::on_quit(move || ctx.request_repaint());
             // like Creo, start on the Startseite in the Arbeitsverzeichnis unless a demo runs
             if std::env::var("FREO_DEMO").is_err() {
                 let _ = std::fs::create_dir_all(&app.work_dir);
@@ -177,11 +184,26 @@ fn main() -> eframe::Result<()> {
                 app.go_home();
                 app.say(format!("Arbeitsverzeichnis: {}", app.work_dir.display()), freo::app::MsgKind::Info);
             }
-            if let Some(path) = std::env::args().nth(1).map(std::path::PathBuf::from) {
-                if path.exists() {
-                    app.load(path);
+            // the windows tell each other which files they have open
+            app.can_spawn = true;
+            if let Some(dir) = openfiles::dir() {
+                let ctx = cc.egui_ctx.clone();
+                let started = openfiles::Registry::start(dir, std::process::id(), move |p| {
+                    freo::macos_open::push(p);
+                    freo::macos_open::front();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    ctx.request_repaint();
+                });
+                match started {
+                    Ok(r) => app.registry = Some(r),
+                    Err(e) => eprintln!("Offene Fenster nicht erkennbar: {e}"),
                 }
             }
+            if launch.extra {
+                freo::macos_open::front();
+            }
+            app.launch(launch);
             Ok(Box::new(app))
         }),
     )

@@ -83,7 +83,7 @@ fn block_with_hole(app: &mut App, ty: HoleType) {
         }
     });
     app.finish_feature();
-    assert!(app.editor.is_none(), "{:?}", msgs(&app));
+    assert!(app.editor.is_none(), "{:?}", msgs(app));
     app.handle_pick(None, false);
 }
 

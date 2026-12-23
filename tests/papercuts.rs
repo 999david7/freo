@@ -19,7 +19,7 @@ fn block_with_hole() -> App {
     e.depth = Dim::v(10.0);
     m.features.push(feat(10, FeatureKind::Extrude(e)));
     let FeatureKind::Hole(mut h) = FeatureKind::new_hole() else { unreachable!() };
-    h.plane = Some(PlaneRef::Face(FaceRef { point: V3::new(0.0, 10.0, 0.0), normal: V3::Y }));
+    h.plane = Some(PlaneRef::Face(FaceRef { point: V3::new(0.0, 10.0, 0.0), normal: V3::Y, owner: None, key: None }));
     h.through_all = true;
     m.features.push(feat(11, FeatureKind::Hole(h)));
     m.next_id = 12;

@@ -1,7 +1,7 @@
 //! Modellraster (Anmerkungen erstellen ▸ Kombinations-Zustände ▾): a labelled grid laid over the
 //! model in the current view, set up in Creo's two-tab dialog (Raster / Einstellungen).
 
-use super::creo::{check_box, creo_check, dialog_header, fieldset};
+use super::creo::{check_box, creo_check, fieldset};
 use super::icons::{self, Icon};
 use super::ribbon::theme::*;
 use super::*;
@@ -97,7 +97,7 @@ fn parse(t: &str) -> Option<f64> {
 
 /// Text field the size of Creo's (a white box about 120 × 46 px).
 fn field(ui: &mut egui::Ui, text: &mut String, enabled: bool, hint: &str) -> egui::Response {
-    ui.add_enabled_ui(enabled, |ui| ui.add_sized(vec2(110.0, 34.0), egui::TextEdit::singleline(text).margin(vec2(8.0, 8.0)).hint_text(hint))).inner
+    ui.add_enabled_ui(enabled, |ui| ui.add_sized(vec2(110.0, 28.0), dlgkit::edit(text).hint_text(hint))).inner
 }
 
 /// Grey check box with a label, as Creo shows options that cannot be changed.
@@ -111,7 +111,7 @@ fn fixed_check(ui: &mut egui::Ui, on: bool, label: &str) {
 
 /// Square button with only an icon (Ursprung, Anzeigen).
 fn icon_box(ui: &mut egui::Ui, icon: Icon, enabled: bool, tip: &str) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(vec2(44.0, 34.0), if enabled { Sense::click() } else { Sense::hover() });
+    let (r, resp) = ui.allocate_exact_size(vec2(44.0, dlgkit::CTL_H), if enabled { Sense::click() } else { Sense::hover() });
     let p = ui.painter();
     p.rect_filled(
         r,
@@ -130,7 +130,7 @@ fn icon_box(ui: &mut egui::Ui, icon: Icon, enabled: bool, tip: &str) -> egui::Re
 }
 
 fn button(ui: &mut egui::Ui, t: &str, w: f32) -> egui::Response {
-    ui.add(egui::Button::new(RichText::new(t).size(14.0)).min_size(vec2(w, 32.0)))
+    ui.add(egui::Button::new(RichText::new(t).size(14.0)).min_size(vec2(w, dlgkit::CTL_H)))
 }
 
 impl App {
@@ -161,12 +161,7 @@ impl App {
     pub fn model_grid_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.creo.grid_dialog.take() else { return };
         let (mut open, mut ok, mut cancel, mut pick_origin) = (true, false, false, false);
-        egui::Window::new("Modellraster").id(egui::Id::new("model_grid")).title_bar(false).collapsible(false).resizable(false).default_pos(pos2(460.0, 110.0)).show(ctx, |ui| {
-            if dialog_header(ui, "Modellraster") {
-                open = false;
-            }
-            ui.set_width(340.0);
-            ui.add_space(10.0);
+        open &= dlgkit::Dlg::new("model_grid", "Modellraster").at(pos2(460.0, 110.0)).width(340.0).show(ctx, |ui| {
             // tab headers
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
@@ -193,18 +188,9 @@ impl App {
                     grid_settings_tab(ui, &mut d);
                 }
             });
-            ui.add_space(12.0);
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if button(ui, "Abbrechen", 110.0).clicked() {
-                        cancel = true;
-                    }
-                    if button(ui, "OK", 110.0).clicked() {
-                        ok = true;
-                    }
-                });
-            });
+            let (o, c) = dlgkit::ok_cancel(ui, "OK", true);
+            ok |= o;
+            cancel |= c;
         });
         if pick_origin {
             match self.grid_origin_from_selection() {
@@ -247,7 +233,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.add_space(16.0);
                     for (i, t) in ["Ansicht", "Linie", "Blatt"].into_iter().enumerate() {
-                        let _ = ui.radio(i == 0, RichText::new(t).size(14.0));
+                        let _ = dlgkit::choice(ui, i == 0, RichText::new(t).size(14.0));
                         ui.add_space(8.0);
                     }
                 });
@@ -255,11 +241,11 @@ impl App {
         });
         fieldset(ui, "Abstand", |ui| {
             ui.horizontal(|ui| {
-                if ui.radio(!d.draft.per_axis, RichText::new("Alle").size(14.0)).clicked() {
+                if dlgkit::choice(ui, !d.draft.per_axis, RichText::new("Alle").size(14.0)).clicked() {
                     d.draft.per_axis = false;
                 }
                 ui.add_space(40.0);
-                if ui.radio(d.draft.per_axis, RichText::new("Nach Achse").size(14.0)).clicked() {
+                if dlgkit::choice(ui, d.draft.per_axis, RichText::new("Nach Achse").size(14.0)).clicked() {
                     d.draft.per_axis = true;
                 }
             });
@@ -401,12 +387,12 @@ fn grid_settings_tab(ui: &mut egui::Ui, d: &mut GridDialog) {
             for (t, v) in [("Textorientierung:", "Horizontal"), ("Textposition:", "Zentriert")] {
                 lab(ui, t, false);
                 ui.add_enabled_ui(false, |ui| {
-                    egui::ComboBox::from_id_salt(t).width(110.0).selected_text(v).show_ui(ui, |_| {});
+                    dlgkit::list(t).width(110.0).selected_text(v).show_ui(ui, |_| {});
                 });
                 ui.end_row();
             }
             lab(ui, "Ballon anzeigen:", true);
-            egui::ComboBox::from_id_salt("grid_balloon").width(110.0).selected_text(if d.draft.balloon { "Ja" } else { "Nein" }).show_ui(ui, |ui| {
+            dlgkit::list("grid_balloon").width(110.0).selected_text(if d.draft.balloon { "Ja" } else { "Nein" }).show_ui(ui, |ui| {
                 ui.selectable_value(&mut d.draft.balloon, true, "Ja");
                 ui.selectable_value(&mut d.draft.balloon, false, "Nein");
             });

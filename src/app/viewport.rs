@@ -8,7 +8,8 @@ use super::*;
 use crate::model::regen::RegenResult;
 use eframe::egui::{self, Color32, Pos2, Sense, Stroke};
 
-const SEL: [f32; 4] = [0.10, 0.80, 0.30, 0.50];
+/// selection tint (drawn shaded, see the renderer's mode 4)
+const SEL: [f32; 4] = [0.20, 0.82, 0.36, 0.88];
 const SEL32: Color32 = Color32::from_rgb(20, 200, 70);
 const PRE32: Color32 = Color32::from_rgb(40, 175, 255);
 const DATUM_FRONT: [f32; 4] = [0.667, 0.506, 0.216, 0.95];
@@ -96,9 +97,9 @@ impl App {
             match &ed.feature.kind {
                 FeatureKind::Round(d) => edges.extend(d.sets.iter().flat_map(|s| s.edges.iter()).filter_map(|e| t.match_chain(e))),
                 FeatureKind::Chamfer(d) => edges.extend(d.sets().flat_map(|s| s.edges.iter()).filter_map(|e| t.match_chain(e))),
-                FeatureKind::Shell(d) => faces.extend(d.faces.iter().filter_map(|f| t.match_face(f.point, f.normal))),
+                FeatureKind::Shell(d) => faces.extend(d.faces.iter().filter_map(|f| t.match_ref(&f))),
                 FeatureKind::Draft(d) => {
-                    faces.extend(d.faces.iter().filter_map(|f| t.match_face(f.point, f.normal)));
+                    faces.extend(d.faces.iter().filter_map(|f| t.match_ref(&f)));
                     refs.push(d.hinge);
                 }
                 FeatureKind::Hole(d) => refs.extend([d.plane, d.offset_x, d.offset_y]),
@@ -115,7 +116,7 @@ impl App {
                     match p {
                         Some(PlaneRef::Datum(id)) => planes.push(id),
                         Some(PlaneRef::Face(fr)) => {
-                            if let Some(f) = t.match_face(fr.point, fr.normal) {
+                            if let Some(f) = t.match_ref(&fr) {
                                 faces.push(f)
                             }
                         }
@@ -159,24 +160,12 @@ impl App {
             self.camera.depth = b.diagonal() * 10.0 + 1000.0;
         }
 
-        // ---- navigation (middle = spin, ⇧ middle = pan, wheel = zoom, as in Creo) ----
-        let (scroll, zoom, mods, pointer) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers, i.pointer.clone()));
+        // ---- navigation (as set in Einstellungen ▸ Maus / Trackpad) ----
+        let (mods, pointer) = ui.input(|i| (i.modifiers, i.pointer.clone()));
         let hover_pos = resp.hover_pos();
         let local = |p: Pos2| (p.x - rect.min.x, p.y - rect.min.y);
-        if let Some(hp) = hover_pos {
-            if zoom != 1.0 {
-                self.camera.zoom_at(1.0 / zoom as f64, local(hp), size);
-            }
-            if scroll.y != 0.0 || scroll.x != 0.0 {
-                if mods.shift {
-                    self.camera.pan(-scroll.x, -scroll.y, size.1);
-                } else if mods.alt {
-                    self.camera.orbit(-scroll.x, -scroll.y);
-                } else {
-                    self.camera.zoom_at((-scroll.y as f64 * 0.0025).exp(), local(hp), size);
-                }
-            }
-        }
+        let nav = navinput::read(ui, &resp, navinput::View::Space { left: false }, true);
+        nav.apply(&mut self.camera, rect);
         let simple = self.assembler_workspace();
         let markers = self.hole_markers();
         let target_hole = hover_pos.and_then(|p| {
@@ -185,17 +174,7 @@ impl App {
                 .min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
         });
         let delta = pointer.delta();
-        let orbit_btn = pointer.middle_down() || pointer.secondary_down() || (pointer.primary_down() && mods.alt);
-        if resp.dragged() && orbit_btn && (delta.x != 0.0 || delta.y != 0.0) {
-            if mods.shift {
-                self.camera.pan(delta.x, delta.y, size.1);
-            } else if mods.ctrl {
-                self.camera.zoom_at((delta.y as f64 * 0.01).exp(), (size.0 / 2.0, size.1 / 2.0), size);
-            } else {
-                self.camera.orbit(delta.x, delta.y);
-            }
-        }
-        let dragging = resp.dragged() && orbit_btn;
+        let dragging = nav.dragging;
         // Component Placement: the move gizmo's arrows move along one axis, its centre in the
         // screen plane; elsewhere a drag moves the component being placed, ⇧ drag rotates it
         let gizmo = self.gizmo_layout();
@@ -280,7 +259,7 @@ impl App {
                 let p0 = hover_pos.and_then(|hp| self.pick_at(local(hp)));
                 let consumed = hover_pos.is_some_and(|hp| self.annot_click(ui.ctx(), hp, local(hp), p0, mods.shift || mods.command))
                     || hover_pos.map(|hp| self.dims_click(hp)).unwrap_or(false)
-                    || self.sim_click(hover_pos.map(|hp| local(hp)))
+                    || self.sim_click(hover_pos.map(&local))
                     || hover_pos.is_some_and(|hp| self.circuit_click(local(hp)))
                     || (self.weld.edit.is_some() && self.weld_click(p0));
                 if !consumed {
@@ -311,7 +290,11 @@ impl App {
             }
             if resp.secondary_clicked() {
                 let p = hover_pos.and_then(|hp| self.pick_at(local(hp)));
-                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("ctx_pick"), p));
+                let busy = self.busy();
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(egui::Id::new("ctx_pick"), p);
+                    d.insert_temp(egui::Id::new("ctx_busy"), busy);
+                });
                 if let Some(p) = p {
                     if !self.selection.contains(&p) && self.editor.is_none() && !self.placing() {
                         self.selection = vec![p];
@@ -573,6 +556,13 @@ impl App {
         self.draw_weld_symbols(&painter, &to_screen);
         self.draw_circuit(&painter, &to_screen);
         self.mech_overlay(&painter, rect);
+        // exact curves where interfering components cross (solved positions: not when exploded)
+        if let Some(a) = self.asm.as_ref().filter(|a| a.interference.is_some() && !a.exploded) {
+            for c in &a.interference_curves {
+                let pts: Vec<Pos2> = c.pts.iter().filter_map(|p| to_screen(*p)).collect();
+                painter.add(egui::Shape::line(pts, Stroke::new(3.0_f32, Color32::from_rgb(230, 30, 30))));
+            }
+        }
         if self.show_tags && !simple {
             if self.show_planes {
                 for p in &r.planes {
@@ -660,11 +650,96 @@ impl App {
         self.sim_overlay(ui.ctx(), &painter, rect, &|p: V3| cam.project(p, size).map(|s| Pos2::new(rect.min.x + s.0, rect.min.y + s.1)));
     }
 
+    /// Right click while Profil or Drehen is being defined: its most used options.
+    fn feature_menu(&mut self, ui: &mut egui::Ui) {
+        use super::icons::Icon;
+        use super::keymap::Act;
+        use super::ribbon::menu_row;
+        let Some(ed) = &self.editor else { return };
+        let mut change: Option<fn(&mut FeatureKind)> = None;
+        let mut sketch = false;
+        let mut axis = false;
+        let e = |ui: &mut egui::Ui, icon, label: &str, sel: bool, act: Option<Act>| {
+            let key = act.map_or(String::new(), |a| navinput::hint(ui.ctx(), a));
+            let c = menu_row(ui, Some(icon), label, &key, true, sel).clicked();
+            if c {
+                ui.close_menu();
+            }
+            c
+        };
+        match &ed.feature.kind {
+            FeatureKind::Revolve(d) => {
+                sketch = e(ui, Icon::Sketch, if d.sketch.is_empty() { "Kontur skizzieren" } else { "Kontur bearbeiten" }, false, Some(Act::InSketch));
+                axis = e(ui, Icon::Axis, "Andere Drehachse wählen", false, Some(Act::InAxis));
+                ui.separator();
+                let full = d.to_ref.is_none() && d.to_point.is_none();
+                let angles: [(f64, &str, Act, fn(&mut FeatureKind)); 3] = [
+                    (360.0, "Volle Drehung (360°)", Act::InTurn360, |k| turn_to(k, 360.0)),
+                    (180.0, "Halbe Drehung (180°)", Act::InTurn180, |k| turn_to(k, 180.0)),
+                    (90.0, "Vierteldrehung (90°)", Act::InTurn90, |k| turn_to(k, 90.0)),
+                ];
+                for (a, label, act, f) in angles {
+                    if e(ui, Icon::MoRevolve, label, full && d.angle == Dim::v(a), Some(act)) {
+                        change = Some(f);
+                    }
+                }
+                if e(ui, Icon::DepthSymmetric, "Symmetrisch", d.symmetric, Some(Act::InSymmetric)) {
+                    change = Some(|k| if let FeatureKind::Revolve(d) = k { d.symmetric = !d.symmetric });
+                }
+                if e(ui, Icon::Flip, "Drehrichtung umkehren", d.flip, Some(Act::InFlip)) {
+                    change = Some(|k| if let FeatureKind::Revolve(d) = k { d.flip = !d.flip });
+                }
+                ui.separator();
+                if e(ui, Icon::RemoveMaterial, "Material entfernen", d.remove, Some(Act::InRemove)) {
+                    change = Some(|k| if let FeatureKind::Revolve(d) = k { d.remove = !d.remove });
+                }
+                if !d.surface && e(ui, Icon::Thicken, "Dünn", d.thin, Some(Act::InThin)) {
+                    change = Some(|k| if let FeatureKind::Revolve(d) = k { d.thin = !d.thin });
+                }
+                ui.separator();
+            }
+            FeatureKind::Extrude(d) => {
+                sketch = e(ui, Icon::Sketch, if d.sketch.is_empty() { "Querschnitt skizzieren" } else { "Querschnitt bearbeiten" }, false, Some(Act::InSketch));
+                if e(ui, Icon::Flip, "Richtung umkehren", d.flip, Some(Act::InFlip)) {
+                    change = Some(|k| if let FeatureKind::Extrude(d) = k { d.flip = !d.flip });
+                }
+                if e(ui, Icon::RemoveMaterial, "Material entfernen", d.remove, Some(Act::InRemove)) {
+                    change = Some(|k| if let FeatureKind::Extrude(d) = k { d.remove = !d.remove });
+                }
+                if e(ui, Icon::Thicken, "Dünn", d.thin, Some(Act::InThin)) {
+                    change = Some(|k| if let FeatureKind::Extrude(d) = k { d.thin = !d.thin });
+                }
+                ui.separator();
+            }
+            _ => {}
+        }
+        if let Some(f) = change {
+            self.update_editor(|x| f(&mut x.kind));
+        }
+        if axis {
+            self.set_pick_target(Some(PickTarget::RevolveAxis));
+        }
+        if sketch {
+            let plane = self.editor.as_ref().is_some_and(|e| e.feature.kind.sketch_plane().is_some());
+            if plane {
+                self.begin_sketch(Slot::Main);
+            } else {
+                self.open_sketch_dialog();
+            }
+        }
+    }
+
     fn context_menu(&mut self, ui: &mut egui::Ui) {
         menu_spacing(ui);
         use super::icons::Icon;
-        use super::ribbon::{menu_entry, menu_spacing};
+        use super::keymap::Act;
+        use super::ribbon::{menu_entry, menu_key, menu_spacing};
         let p: Option<Pick> = ui.ctx().data(|d| d.get_temp(egui::Id::new("ctx_pick"))).flatten();
+        // a key shown in the menu started its feature while the menu was open
+        if self.busy() && !ui.ctx().data(|d| d.get_temp(egui::Id::new("ctx_busy"))).unwrap_or(false) {
+            ui.close_menu();
+            return;
+        }
         if self.in_asm() {
             if self.placing() {
                 if menu_entry(ui, Icon::Ok, if self.placement_guide().is_some() { "Einbauen" } else { "OK" }, self.can_finish_guided(), false).clicked() {
@@ -703,34 +778,34 @@ impl App {
         if self.editor.is_none() {
             let planar = self.plane_ref(&p.into_iter().collect::<Vec<_>>()).is_some();
             if planar {
-                if menu_entry(ui, Icon::Sketch, "Skizze", true, false).clicked() {
+                if menu_key(ui, Icon::Sketch, "Skizze", Act::Sketch, true) {
                     self.start_feature(FeatureKind::new_sketch());
                     ui.close_menu();
                 }
-                if menu_entry(ui, Icon::Extrude, "Profil", true, false).clicked() {
+                if menu_key(ui, Icon::Extrude, "Profil", Act::Extrude, true) {
                     self.start_feature(FeatureKind::new_extrude());
                     ui.close_menu();
                 }
-                if menu_entry(ui, Icon::Revolve, "Drehen", true, false).clicked() {
+                if menu_key(ui, Icon::Revolve, "Drehen", Act::Revolve, true) {
                     self.start_feature(FeatureKind::new_revolve());
                     ui.close_menu();
                 }
-                if menu_entry(ui, Icon::Hole, "Bohrung", true, false).clicked() {
+                if menu_key(ui, Icon::Hole, "Bohrung", Act::Hole, true) {
                     self.start_feature(FeatureKind::new_hole());
                     ui.close_menu();
                 }
-                if menu_entry(ui, Icon::Plane, "Versatzebene", true, false).clicked() {
+                if menu_key(ui, Icon::Plane, "Versatzebene", Act::Plane, true) {
                     self.start_feature(FeatureKind::new_plane());
                     ui.close_menu();
                 }
                 ui.separator();
             }
             if matches!(p, Some(Pick::Edge(_))) {
-                if menu_entry(ui, Icon::Round, "Rundung", true, false).clicked() {
+                if menu_key(ui, Icon::Round, "Rundung", Act::Round, true) {
                     self.start_feature(FeatureKind::new_round());
                     ui.close_menu();
                 }
-                if menu_entry(ui, Icon::Chamfer, "Fase", true, false).clicked() {
+                if menu_key(ui, Icon::Chamfer, "Fase", Act::Chamfer, true) {
                     self.start_feature(FeatureKind::new_chamfer());
                     ui.close_menu();
                 }
@@ -759,9 +834,34 @@ impl App {
                 }
                 ui.separator();
             }
-        } else if menu_entry(ui, Icon::Ok, "OK", true, false).clicked() {
-            self.finish_feature();
-            ui.close_menu();
+            if p.is_none() {
+                for (icon, label, act, kind) in [
+                    (Icon::Sketch, "Skizze", Act::Sketch, FeatureKind::new_sketch as fn() -> FeatureKind),
+                    (Icon::Extrude, "Profil", Act::Extrude, FeatureKind::new_extrude),
+                    (Icon::MoRevolve, "Drehen", Act::Revolve, FeatureKind::new_revolve),
+                    (Icon::Hole, "Bohrung", Act::Hole, FeatureKind::new_hole),
+                    (Icon::Plane, "Ebene", Act::Plane, FeatureKind::new_plane),
+                ] {
+                    if menu_key(ui, icon, label, act, true) {
+                        self.start_feature(kind());
+                        ui.close_menu();
+                    }
+                }
+                ui.separator();
+            }
+        } else {
+            if menu_entry(ui, Icon::Ok, "OK", true, false).clicked() {
+                self.finish_feature();
+                ui.close_menu();
+                return;
+            }
+            if menu_entry(ui, Icon::Cancel, "Abbrechen", true, false).clicked() {
+                self.cancel_feature();
+                ui.close_menu();
+                return;
+            }
+            ui.separator();
+            self.feature_menu(ui);
         }
         if menu_entry(ui, Icon::SavedViews, "Standardausrichtung", true, false).clicked() {
             self.camera.rot = camera::StdView::Standard.rotation();
@@ -772,5 +872,15 @@ impl App {
             self.fit_pending = true;
             ui.close_menu();
         }
+    }
+}
+
+/// Drehen by a fixed angle, without an end reference.
+pub(super) fn turn_to(k: &mut FeatureKind, angle: f64) {
+    if let FeatureKind::Revolve(d) = k {
+        d.angle = Dim::v(angle);
+        d.angle2 = None;
+        d.to_ref = None;
+        d.to_point = None;
     }
 }

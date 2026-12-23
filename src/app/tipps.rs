@@ -212,6 +212,7 @@ pub fn card(ui: &egui::Ui, rect: Rect, key: &str, tips: &Tips, lift: f32) -> Opt
                     }
                 });
         });
+    super::dlgkit::behind_dialogs(ctx, id);
     ctx.data_mut(|d| d.insert_persisted(id, open));
     clicked
 }
@@ -255,8 +256,7 @@ impl super::App {
     /// Mechanismus); nothing in plain part and assembly modelling.
     pub(super) fn workspace_tips(&self, ui: &egui::Ui, rect: Rect) {
         use super::tipps_rules as r;
-        let (key, tips) = if self.mech.active && self.asm.is_some() {
-            let a = self.asm.as_ref().unwrap();
+        let (key, tips) = if let Some(a) = self.asm.as_ref().filter(|_| self.mech.active) {
             ("mech", r::mechanism(&r::MechState { mech: &a.data.mechanism, dof: self.mech.dof, running: self.mech.job.is_some(), dragging: self.mech.dragging }))
         } else if self.weld.active && self.asm.is_some() {
             let comps = self.asm.as_ref().map(|a| a.data.components.iter().filter(|c| !c.suppressed).count()).unwrap_or(0);

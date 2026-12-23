@@ -348,7 +348,7 @@ impl Mesh {
                             o * o
                         })
                         .sum();
-                    if best.map_or(true, |b| d < b.0) {
+                    if best.is_none_or(|b| d < b.0) {
                         best = Some((d, c));
                     }
                 }

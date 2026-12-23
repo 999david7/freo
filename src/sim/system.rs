@@ -79,6 +79,10 @@ pub fn dot(x: &[f64], y: &[f64]) -> f64 {
 
 impl System {
     pub fn assemble(mesh: &Mesh, space: &[NodeSpace], k: &Blocks, film: &Film, ctl: &Ctl) -> Result<Self, String> {
+        Self::assemble_by_element(mesh, space, |_| k, film, ctl)
+    }
+
+    pub(super) fn assemble_by_element<'a>(mesh: &Mesh, space: &[NodeSpace], block: impl Fn(usize) -> &'a Blocks, film: &Film, ctl: &Ctl) -> Result<Self, String> {
         let n = space.last().map_or(0, |s| s.start + s.dim);
         let mut ptr = vec![0];
         let mut rows = Vec::new();
@@ -108,6 +112,7 @@ impl System {
                 }
             };
             for &(e, b) in &mesh.incident[j] {
+                let k = block(e);
                 for (a, &i) in mesh.elems[e].iter().enumerate() {
                     add(i as usize, k[a][b])
                 }
@@ -233,8 +238,13 @@ impl System {
 }
 
 pub fn apply_elements(mesh: &Mesh, k: &Blocks, x: &[V3]) -> Vec<V3> {
+    apply_by_element(mesh, |_| k, x)
+}
+
+pub(super) fn apply_by_element<'a>(mesh: &Mesh, block: impl Fn(usize) -> &'a Blocks, x: &[V3]) -> Vec<V3> {
     let mut out = vec![V3::ZERO; x.len()];
-    for en in &mesh.elems {
+    for (e, en) in mesh.elems.iter().enumerate() {
+        let k = block(e);
         for (a, &i) in en.iter().enumerate() {
             for (b, &j) in en.iter().enumerate() {
                 out[i as usize] += k[a][b] * x[j as usize]

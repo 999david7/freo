@@ -11,6 +11,10 @@ use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, RichText, St
 
 impl App {
     fn shortcuts(&mut self, ctx: &egui::Context) {
+        // Neu works in every tool, the other keys belong to the tool shown
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::N)) {
+            self.confirm_new();
+        }
         if self.tab == Tab::Pcb {
             return self.pcb_shortcuts(ctx);
         }
@@ -41,9 +45,6 @@ impl App {
         }
         if cmd && pressed(egui::Key::O) {
             self.open();
-        }
-        if cmd && pressed(egui::Key::N) {
-            self.confirm_new();
         }
         // ⌘, opens the settings like every Mac app
         if cmd && pressed(egui::Key::Comma) {
@@ -182,6 +183,14 @@ impl App {
                 // Creo's message area: the last two messages, newest at the bottom with a bullet
                 let msgs: Vec<&Message> = self.messages.iter().rev().take(2).collect::<Vec<_>>().into_iter().rev().collect();
                 let w = (ui.available_width() - 330.0).max(160.0);
+                // a new message lights up for a moment, so it is noticed without looking for it
+                let key = {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    (self.messages.len(), self.messages.last().map(|m| m.text.as_str())).hash(&mut h);
+                    h.finish()
+                };
+                let shown = super::anim::since_change(ui.ctx(), egui::Id::new("status_msg"), key, 0.7);
                 let resp = ui
                     .allocate_ui(vec2(w, 40.0), |ui| {
                         ui.vertical(|ui| {
@@ -198,7 +207,11 @@ impl App {
                                     MsgKind::Error => ("⚠", Color32::from_rgb(200, 36, 28)),
                                     MsgKind::Prompt => ("➤", Color32::from_rgb(40, 110, 200)),
                                 };
-                                ui.horizontal(|ui| {
+                                let glow = ui.painter().add(egui::Shape::Noop);
+                                let row = ui.horizontal(|ui| {
+                                    if newest {
+                                        ui.multiply_opacity((shown * 5.0).min(1.0));
+                                    }
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     ui.label(RichText::new(if newest { icon } else { " " }).color(c).size(12.5));
                                     let tc = match m.kind {
@@ -208,6 +221,9 @@ impl App {
                                     };
                                     ui.add(egui::Label::new(RichText::new(&m.text).color(tc).size(12.5)).truncate());
                                 });
+                                if newest && shown < 1.0 {
+                                    ui.painter().set(glow, egui::Shape::rect_filled(row.response.rect.expand2(vec2(3.0, 0.0)), 3.0, c.gamma_multiply(0.22 * (1.0 - shown))));
+                                }
                             }
                         })
                         .response
@@ -221,7 +237,7 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let label = self.filter_label();
                     egui::Frame::NONE.fill(Color32::WHITE).stroke(Stroke::new(1.0_f32, BORDER)).show(ui, |ui| {
-                        let cb = egui::ComboBox::from_id_salt("filter").width(150.0).height(300.0).selected_text(RichText::new(label).size(13.0));
+                        let cb = dlgkit::list("filter").width(150.0).height(300.0).selected_text(RichText::new(label).size(13.0));
                         super::ribbon::demo_popup(ui, ui.make_persistent_id(egui::Id::new("filter")).with("popup"), "filter");
                         if let Some(s) = &mut self.sketch {
                             cb.show_ui(ui, |ui| {
@@ -300,7 +316,7 @@ impl App {
     pub(super) fn style_menu(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing.y = 0.0;
         for s in Style::ALL {
-            if menu_row(ui, Some(style_icon(s)), s.name(), s.shortcut(), true, self.style == s).clicked() {
+            if menu_row(ui, Some(style_icon(s)), s.name(), &navinput::hint(ui.ctx(), s.act()), true, self.style == s).clicked() {
                 self.style = s;
             }
         }
@@ -351,16 +367,11 @@ impl App {
     pub(super) fn reorient_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut ro) = self.reorient.clone() else { return };
         let (mut ok, mut cancel, mut save, mut open) = (false, false, false, true);
-        egui::Window::new("Ansicht").id(egui::Id::new("reorient")).title_bar(false).collapsible(false).resizable(false).default_pos(pos2(420.0, 200.0)).show(ctx, |ui| {
-            if super::creo::dialog_header(ui, "Ansicht") {
-                open = false;
-            }
-            ui.set_width(330.0);
-            ui.add_space(4.0);
+        open &= dlgkit::Dlg::new("reorient", "Ansicht").at(pos2(420.0, 200.0)).width(330.0).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Typ");
                 ui.add_enabled_ui(false, |ui| {
-                    egui::ComboBox::from_id_salt("ro_type").width(200.0).selected_text("Dynamische Orientierung").show_ui(ui, |_| {});
+                    dlgkit::list("ro_type").width(200.0).selected_text("Dynamische Orientierung").show_ui(ui, |_| {});
                 });
             });
             ui.label(RichText::new("Drehen").strong());
@@ -375,22 +386,14 @@ impl App {
             ui.label(RichText::new("Gespeicherte Orientierungen").strong());
             ui.horizontal(|ui| {
                 ui.label("Name");
-                ui.add(egui::TextEdit::singleline(&mut ro.name).desired_width(170.0));
+                ui.add(dlgkit::edit(&mut ro.name).desired_width(170.0));
                 if ui.add_enabled(!ro.name.trim().is_empty(), egui::Button::new("Speichern")).clicked() {
                     save = true;
                 }
             });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(egui::Button::new("Abbrechen").min_size(vec2(90.0, 26.0))).clicked() {
-                        cancel = true;
-                    }
-                    if ui.add(egui::Button::new("OK").min_size(vec2(70.0, 26.0))).clicked() {
-                        ok = true;
-                    }
-                });
-            });
+            let (o, c) = dlgkit::ok_cancel(ui, "OK", true);
+            ok |= o;
+            cancel |= c;
         });
         let q = ro.base * glam::DQuat::from_rotation_y(ro.h.to_radians()) * glam::DQuat::from_rotation_x(-ro.v.to_radians()) * glam::DQuat::from_rotation_z(ro.z.to_radians());
         self.camera.rot = q;
@@ -415,7 +418,7 @@ impl App {
     /// Startseite: Creo's window before any model is opened.
     fn home_frame(&mut self, ctx: &egui::Context) {
         if let Some(p) = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone())) {
-            self.load(p);
+            self.open_file(p);
             return;
         }
         let (cmd, _) = ctx.input(|i| (i.modifiers.command, i.modifiers.shift));
@@ -459,7 +462,58 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        super::demo::right_click(raw);
+        self.input_hook(ctx, raw);
+    }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // Tabs and tools change in the middle of a pass (a click on a tab or in a ribbon), when
+        // part of the window is already laid out for the old one. Such a pass is never shown:
+        // egui runs another one right away, so the new tool appears complete.
+        let before = self.screen();
+        self.close_question_keys(ctx);
+        self.question_keys(ctx);
+        self.run_acts(ctx);
+        dlgkit::begin_frame(ctx);
+        self.frame(ctx, frame);
+        self.settings_window(ctx);
+        self.question_ui(ctx);
+        self.close_question_ui(ctx);
+        if self.screen() != before {
+            ctx.request_discard("Werkzeug gewechselt");
+        }
+    }
+
+    fn save(&mut self, _: &mut dyn eframe::Storage) {
+        // demo scenes and screenshots never overwrite the user's settings
+        if std::env::var_os("FREO_DEMO").is_none() {
+            self.save_prefs();
+        }
+    }
+
+    /// Place and panel sizes are remembered from the first window.
+    fn persist_egui_memory(&self) -> bool {
+        !self.extra_window
+    }
+}
+
+impl App {
+    /// Name of the document shown, for the title (several windows are told apart by it).
+    pub(super) fn shown_name(&self) -> String {
+        match self.tab {
+            Tab::Pcb => self.pcb.project.name.clone(),
+            Tab::Draft2d => crate::draft::title(&self.d2.s),
+            _ => self.data.name.clone(),
+        }
+    }
+
+    /// What fills the window: another value means another ribbon, panel and viewport.
+    fn screen(&self) -> (Tab, bool, bool, bool) {
+        (self.tab, self.creo.home, self.drawing_active(), self.page_open())
+    }
+
+    fn frame(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if std::env::var("FREO_DEMO").as_deref() == Ok("icons") {
             super::demo::icon_sheet(ctx);
             self.demo_tick(ctx);
@@ -467,16 +521,11 @@ impl eframe::App for App {
         }
         // Printables over the 3D-Druck viewport (placed where last frame's layout put it)
         self.print_web_sync(ctx, frame);
-        // closing the window (File ▸ Exit, the close button, ⌘Q) asks before discarding work
-        if ctx.input(|i| i.viewport().close_requested()) && std::env::var("FREO_EXIT").is_err() && !self.confirm_discard() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        }
-        // files opened from Finder (double-click, "Öffnen mit", Dock)
+        self.window_shortcuts(ctx);
+        self.close_tick(ctx);
+        // files opened from Finder (double-click, "Öffnen mit", Dock) or sent by another window
         for p in crate::macos_open::take() {
-            let n = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-            if super::creo::is_creo_file(&n) || self.creo.home || self.confirm_discard() {
-                self.load(p);
-            }
+            self.open_file(p);
         }
         // a part still being read on its worker: polled before the Startseite, drawing and
         // idea screens return, or a part opened from there (taking > 50 ms) never shows up
@@ -486,7 +535,7 @@ impl eframe::App for App {
             if job.started.elapsed() > std::time::Duration::from_millis(150) {
                 let name = job.path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                 egui::Area::new(egui::Id::new("open_job")).order(egui::Order::Foreground).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).interactable(false).show(ctx, |ui| {
-                    egui::Frame::popup(ui.style()).inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
+                    dlgkit::frame(ctx).inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spinner();
                             ui.label(format!("{} wird geöffnet …", name));
@@ -496,16 +545,26 @@ impl eframe::App for App {
             }
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        // also before the Startseite, drawing and idea screens, which return early
+        self.leave_tools();
         self.trail_tick(ctx);
         if self.idea.is_some() {
             if let Some(path) = ctx.input(|input| input.raw.dropped_files.first().and_then(|file| file.path.clone())) {
                 let ext = path.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
                 if matches!(ext.as_str(), "png" | "jpeg" | "jpg") {
                     self.idea.as_mut().unwrap().import_picture(ctx, &path);
-                } else if self.confirm_discard() { self.load(path); }
+                } else { self.open_file(path); }
             }
             if self.idea.is_some() { self.idea_frame(ctx); }
-            self.demo_tick(ctx);
+            self.page_dialogs(ctx);
+            return;
+        }
+        if self.format.is_some() {
+            if let Some(p) = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone())) {
+                self.open_file(p);
+            }
+            self.format_frame(ctx);
+            self.page_dialogs(ctx);
             return;
         }
         if self.creo.home {
@@ -516,9 +575,7 @@ impl eframe::App for App {
         }
         if self.drawing_active() {
             if let Some(p) = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone())) {
-                if self.confirm_discard() {
-                    self.load(p);
-                }
+                self.open_file(p);
             }
             self.drawing_frame(ctx);
             self.open_dialog_ui(ctx);
@@ -530,18 +587,18 @@ impl eframe::App for App {
             return;
         }
         self.shortcuts(ctx);
-        self.set_title(ctx, format!("{} (Aktiv) - SolidWork", self.data.name));
+        self.set_title(ctx, format!("{} (Aktiv) - SolidWork", self.shown_name()));
         let dropped: Vec<_> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         if !dropped.is_empty() && self.assembler_workspace() {
             self.queue_assembler_files(dropped);
         } else if let Some(p) = dropped.into_iter().next() {
             // a part dropped on an assembly is assembled, like dragging from Creo's browser
-            if self.in_asm() && p.extension().map(|e| e == "pfprt").unwrap_or(false) {
+            if self.in_asm() && crate::filetypes::path_ext(&p) == Some(crate::filetypes::PART) {
                 if !self.placing() {
                     self.assemble_path(p);
                 }
-            } else if self.confirm_discard() {
-                self.load(p);
+            } else {
+                self.open_file(p);
             }
         }
 
@@ -554,6 +611,8 @@ impl eframe::App for App {
         self.d2_tick();
         self.title_bar(ctx);
         self.tab_strip(ctx);
+        // a tab clicked just now: its tool's state is right for the rest of this pass
+        self.leave_tools();
         let mut outcome = Outcome::None;
         // a minimised ribbon still shows feature dashboards (they are the only way to finish them)
         let show_ribbon = !self.creo.ribbon_min_hidden() || self.tab == Tab::Context || self.assembler_workspace();
@@ -605,6 +664,14 @@ impl eframe::App for App {
                 self.messages.push(Message { text: t, kind: k, failed: None });
             }
         }
+        // chosen in the right-click menu of the sketch
+        if let Some((r, sk)) = self.sketch.as_mut().and_then(|s| s.request.take().map(|r| (r, s.sketch.clone()))) {
+            match r {
+                super::sketcher::SkRequest::Finish => outcome = Outcome::Done(sk),
+                super::sketcher::SkRequest::Cancel => outcome = Outcome::Cancel,
+                super::sketcher::SkRequest::View => self.sketch_view(),
+            }
+        }
         match outcome {
             Outcome::Done(sk) => {
                 let slot = self.sketch.as_ref().map(|s| s.slot).unwrap_or(Slot::Main);
@@ -631,6 +698,7 @@ impl eframe::App for App {
         self.sketch_resetup_dialog(ctx);
         self.dialogs(ctx);
         self.asm_windows(ctx);
+        self.project_windows(ctx);
         self.assembler_windows(ctx);
         self.new_dialogs(ctx);
         self.tool_windows(ctx);
@@ -650,29 +718,9 @@ impl eframe::App for App {
         self.name_dialog_ui(ctx);
         self.mini_toolbar(ctx);
         self.suppress_dialog(ctx);
+        self.replace_refs_dialog(ctx);
         hand_cursor(ctx);
         self.demo_tick(ctx);
-    }
-
-    fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        // demo scenes and screenshots never overwrite the user's settings
-        if std::env::var_os("FREO_DEMO").is_some() {
-            return;
-        }
-        let list: Vec<String> = self.recent.iter().map(|p| p.display().to_string()).collect();
-        if let Ok(s) = serde_json::to_string(&list) {
-            storage.set_string("recent_files", s);
-        }
-        storage.set_string("browser_dir", self.browser_dir.display().to_string());
-        storage.set_string("background", self.creo.bg.key());
-        storage.set_string("home", self.creo.hm.settings_json());
-        if let Ok(s) = serde_json::to_string(&self.display_opts()) {
-            storage.set_string("model_display", s);
-        }
-        storage.set_string("print3d", self.print.to_json());
-        storage.set_string("cnc", self.cnc.to_json());
-        storage.set_string("pcb", self.pcb.to_json());
-        storage.set_string("work_dir", if self.creo.keep_work_dir { self.work_dir.display().to_string() } else { String::new() });
     }
 }
 

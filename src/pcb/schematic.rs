@@ -532,7 +532,7 @@ impl Schematic {
             }
             nets.push(Net { name, pins, labels });
         }
-        nets.sort_by(|a, b| natural(&a.name).cmp(&natural(&b.name)));
+        nets.sort_by_key(|a| natural(&a.name));
         Netlist { nets }
     }
 

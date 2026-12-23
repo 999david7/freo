@@ -1,0 +1,4 @@
+# The crates deny unwrap/expect/panic in library code (see each lib.rs); tests may use them.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true

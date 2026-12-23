@@ -104,7 +104,7 @@ impl App {
                         footprint.add(t.positions[v]);
                     }
                 }
-                FaceRef { point: footprint.center(), normal: face.normal }
+                FaceRef { point: footprint.center(), normal: face.normal, owner: None, key: None }
             })
     }
 

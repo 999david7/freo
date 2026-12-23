@@ -13,6 +13,67 @@ use std::collections::{HashMap, HashSet};
 pub struct TagAllocator {
     pub counter: u32,
     pub owner: HashMap<u32, u64>,
+    /// the exact surface of every tag whose faces came from the B-rep builders (for exact
+    /// export); polygons may have moved since (patterns, mirrors), so users check before use
+    pub exact: HashMap<u32, super::brep::Surface>,
+    /// the exact body of the solid being built and of the last tool the B-rep builders made,
+    /// each with the fingerprint of its polygons (so a user can tell they still belong together)
+    pub solid: Option<std::sync::Arc<(u64, super::brep::Body)>>,
+    pub last_tool: Option<std::sync::Arc<(u64, super::brep::Body)>>,
+    /// the exact tool body of each feature that had one (for patterns)
+    pub tool_bodies: HashMap<u64, std::sync::Arc<(u64, super::brep::Body)>>,
+    /// What made each tag inside its feature (`key_entity`, `KEY_CAP_*`): stable across
+    /// regenerations as long as the sketch entity exists, so two faces of one feature that face
+    /// the same way can be told apart (topological naming)
+    pub key: HashMap<u32, u64>,
+}
+
+/// Generator key of the start cap of an extrusion.
+pub const KEY_CAP_START: u64 = 1;
+/// Generator key of the end cap of an extrusion.
+pub const KEY_CAP_END: u64 = 2;
+/// Generator key of the faces a sketch entity sweeps out.
+pub fn key_entity(ent: i64) -> u64 {
+    (1u64 << 48) | (ent as u64 & 0xFFFF_FFFF_FFFF)
+}
+
+/// Key family of the faces a round makes along an edge (identified by the edge's two faces).
+pub const KEY_ROUND: u64 = 2 << 48;
+/// Key family of the faces a shell offsets from a face of the part.
+pub const KEY_SHELL: u64 = 3 << 48;
+/// Key family of the faces a chamfer makes along an edge.
+pub const KEY_CHAMFER: u64 = 4 << 48;
+
+/// A generator key of `family` made from the generators it derives from (FNV hash, 48 bits).
+pub fn key_hash(family: u64, parts: &[u64]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for p in parts {
+        for b in p.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    family | (h & 0xFFFF_FFFF_FFFF)
+}
+
+/// A fingerprint of a polygon list (tags and every vertex), to tell whether an exact body
+/// still describes it.
+pub fn fingerprint(polys: &[CPolygon]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |x: u64| {
+        h ^= x;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    mix(polys.len() as u64);
+    for p in polys {
+        mix(p.tag as u64);
+        for v in &p.v {
+            mix(v.p.x.to_bits());
+            mix(v.p.y.to_bits());
+            mix(v.p.z.to_bits());
+        }
+    }
+    h
 }
 
 impl TagAllocator {
@@ -20,6 +81,19 @@ impl TagAllocator {
         self.counter += 1;
         self.owner.insert(self.counter, feature);
         self.counter
+    }
+    /// Gives every tag made after `from` (a former `counter`) the key `key` (replacing the keys
+    /// the tool's own builders gave them).
+    pub fn key_since(&mut self, from: u32, key: u64) {
+        for t in from + 1..=self.counter {
+            self.key.insert(t, key);
+        }
+    }
+    /// A new tag with its generator key.
+    pub fn next_keyed(&mut self, feature: u64, key: u64) -> u32 {
+        let t = self.next(feature);
+        self.key.insert(t, key);
+        t
     }
 }
 
@@ -57,8 +131,13 @@ fn exact(tags: &mut TagAllocator, build: impl FnOnce(&mut TagAllocator) -> Optio
     if polys.is_empty() || signed_volume(&polys).abs() < 1e-12 {
         return None;
     }
+    for f in &body.faces {
+        t.exact.insert(f.tag, f.surface.clone());
+    }
+    let polys = orient_outward(polys);
+    t.last_tool = Some(std::sync::Arc::new((fingerprint(&polys), body)));
     *tags = t;
-    Some(orient_outward(polys))
+    Some(polys)
 }
 
 /// Extrude from z0 (sketch side, original profile) to z1 (far side, tapered profile): exact
@@ -77,8 +156,8 @@ pub fn extrude_polygons(regions: &[ProfileRegion], frame: &Frame, z0: f64, z1: f
     let mut polys = Vec::new();
     let (lo, hi) = (z0.min(z1), z0.max(z1));
     let grow = (z1 - z0).abs() * taper.to_radians().tan();
-    let cap_lo = tags.next(owner);
-    let cap_hi = tags.next(owner);
+    let cap_lo = tags.next_keyed(owner, KEY_CAP_START);
+    let cap_hi = tags.next_keyed(owner, KEY_CAP_END);
     for region in regions {
         let loops: Vec<&ProfileLoop> = std::iter::once(&region.outer).chain(region.holes.iter()).collect();
         let orig: Vec<Vec<V2>> = loops.iter().map(|l| l.pts.clone()).collect();
@@ -102,7 +181,8 @@ pub fn extrude_polygons(regions: &[ProfileRegion], frame: &Frame, z0: f64, z1: f
             let mut ent_tag: HashMap<i64, u32> = HashMap::new();
             for i in 0..n {
                 let curve = lp.seg_rad[i].is_some();
-                let tag = if curve { *ent_tag.entry(lp.seg_ent[i]).or_insert_with(|| tags.next(owner)) } else { tags.next(owner) };
+                let key = key_entity(lp.seg_ent[i]);
+                let tag = if curve { *ent_tag.entry(lp.seg_ent[i]).or_insert_with(|| tags.next_keyed(owner, key)) } else { tags.next_keyed(owner, key) };
                 let (a, b) = (lo_l[li][i], lo_l[li][(i + 1) % n]);
                 let (ta, tb) = (hi_l[li][i], hi_l[li][(i + 1) % n]);
                 let (na, nb) = lp.normals(i);
@@ -145,7 +225,8 @@ pub fn revolve_polygons(regions: &[ProfileRegion], frame: &Frame, axis_p: V2, ax
             let n = lp.pts.len();
             let mut ent_tag: HashMap<i64, u32> = HashMap::new();
             for i in 0..n {
-                let tag = *ent_tag.entry(lp.seg_ent[i]).or_insert_with(|| tags.next(owner));
+                let key = key_entity(lp.seg_ent[i]);
+                let tag = *ent_tag.entry(lp.seg_ent[i]).or_insert_with(|| tags.next_keyed(owner, key));
                 let (pa, pb) = (frame.to_world(lp.pts[i]), frame.to_world(lp.pts[(i + 1) % n]));
                 let (na2, nb2) = lp.normals(i);
                 let (na, nb) = (frame.dir_to_world(na2), frame.dir_to_world(nb2));
@@ -516,12 +597,19 @@ fn slerp_arc(c: V3, u1: V3, u2: V3, r: f64, segments: usize) -> Vec<V3> {
 
 /// Arc steps of a round section: about 6° each on a right-angled edge, so the outline of the
 /// round stays smooth. Fixed, as every ring of one swept tool needs the same vertex count.
-const ROUND_SEGMENTS: usize = 15;
+pub const ROUND_SEGMENTS: usize = 15;
+/// Segments of a quarter round with Feine Rundungen.
+pub const ROUND_SEGMENTS_FINE: usize = 48;
 
 /// Round cutter/filler section; the radius varies linearly from `r0` to `r1` along the edge.
 /// The arc carries its exact surface normals, so the round shades smoothly and runs into both
 /// faces without a visible seam.
 pub fn round_section(r0: f64, r1: f64, convex: bool) -> Section {
+    round_section_n(r0, r1, convex, ROUND_SEGMENTS)
+}
+
+/// `round_section` with `segments` facets along the arc.
+pub fn round_section_n(r0: f64, r1: f64, convex: bool, segments: usize) -> Section {
     Box::new(move |p, n1, n2, _, _, frac| {
         let r = r0 + (r1 - r0) * frac;
         let k = n1.dot(n2).clamp(-0.999, 0.999);
@@ -530,10 +618,38 @@ pub fn round_section(r0: f64, r1: f64, convex: bool) -> Section {
         let (t1, t2) = (c - s * n1 * r, c - s * n2 * r);
         let corner = p - s * safe_norm(n1 + n2, n1) * r * 0.05;
         let mut ring = vec![(corner, V3::ZERO), (t1, n1)];
-        ring.extend(slerp_arc(c, -s * n1, -s * n2, r, ROUND_SEGMENTS).into_iter().map(|q| (q, (c - q) / r * s)));
+        ring.extend(slerp_arc(c, -s * n1, -s * n2, r, segments).into_iter().map(|q| (q, (c - q) / r * s)));
         ring.push((t2, n2));
         ring
     })
+}
+
+/// The part of `tool` on the side of the plane through `o` that `n` points to (a mitre cut).
+/// The cut face gets `tag`.
+pub fn clip_halfspace(tool: &[CPolygon], o: V3, n: V3, tag: u32) -> Vec<CPolygon> {
+    let bb = super::csg::bbox(tool);
+    let l = bb.diagonal() * 2.0 + (bb.center() - o).length() * 2.0 + 1.0;
+    let z = safe_norm(n, V3::Z);
+    let x = safe_norm(z.any_orthonormal_vector(), V3::X);
+    let y = z.cross(x);
+    let at = |u: f64, v: f64, w: f64| o + x * u + y * v + z * w;
+    let quad = |a: V3, b: V3, c: V3, d: V3| {
+        let nn = (b - a).cross(c - a).normalize();
+        CPolygon::new([a, b, c, d].iter().map(|p| CVertex { p: *p, n: nn }).collect(), tag)
+    };
+    let (lo, hi) = (-l, l);
+    let boxp: Vec<CPolygon> = [
+        quad(at(lo, lo, 0.0), at(lo, hi, 0.0), at(hi, hi, 0.0), at(hi, lo, 0.0)),
+        quad(at(lo, lo, l), at(hi, lo, l), at(hi, hi, l), at(lo, hi, l)),
+        quad(at(lo, lo, 0.0), at(hi, lo, 0.0), at(hi, lo, l), at(lo, lo, l)),
+        quad(at(hi, lo, 0.0), at(hi, hi, 0.0), at(hi, hi, l), at(hi, lo, l)),
+        quad(at(hi, hi, 0.0), at(lo, hi, 0.0), at(lo, hi, l), at(hi, hi, l)),
+        quad(at(lo, hi, 0.0), at(lo, lo, 0.0), at(lo, lo, l), at(lo, hi, l)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    super::csg::intersect(tool, &boxp)
 }
 
 /// Variable round made by a rolling ball (Abrollkugel): the ball's radius changes along the
@@ -857,6 +973,21 @@ pub fn chamfer_section(d1: f64, d2: f64, convex: bool) -> Section {
 /// Moves each planar patch onto a target plane and rebuilds it from its boundary loops.
 /// `target(face, normal, offset)` returns the patch's new (normal, offset).
 pub fn move_planes(topo: &Topology, target: &dyn Fn(usize, V3, f64) -> (V3, f64)) -> Vec<CPolygon> {
+    move_planes_inner(topo, target).0
+}
+
+/// As [`move_planes`], but refuses when some vertex cannot sit on all its moved planes at once
+/// (e.g. two coincident faces with opposite normals meeting at a corner, which a pure plane
+/// offset cannot separate): the result would hold polygons off their own planes.
+pub fn move_planes_checked(topo: &Topology, target: &dyn Fn(usize, V3, f64) -> (V3, f64)) -> Result<Vec<CPolygon>, V3> {
+    let (out, worst) = move_planes_inner(topo, target);
+    match worst {
+        Some(p) => Err(p),
+        None => Ok(out),
+    }
+}
+
+fn move_planes_inner(topo: &Topology, target: &dyn Fn(usize, V3, f64) -> (V3, f64)) -> (Vec<CPolygon>, Option<V3>) {
     let polys = &topo.polys;
     let pos = &topo.positions;
     let mut edge_polys: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
@@ -867,7 +998,7 @@ pub fn move_planes(topo: &Topology, target: &dyn Fn(usize, V3, f64) -> (V3, f64)
         }
     }
     let mut parent: Vec<usize> = (0..polys.len()).collect();
-    fn find(p: &mut Vec<usize>, mut x: usize) -> usize {
+    fn find(p: &mut [usize], mut x: usize) -> usize {
         while p[x] != x {
             p[x] = p[p[x]];
             x = p[x];
@@ -906,6 +1037,7 @@ pub fn move_planes(topo: &Topology, target: &dyn Fn(usize, V3, f64) -> (V3, f64)
         }
     }
     let mut new_pos = pos.clone();
+    let mut bad_vertex: Option<V3> = None;
     for vi in 0..pos.len() {
         let rows = &rows_at[vi];
         let k = rows.len();
@@ -927,6 +1059,11 @@ pub fn move_planes(topo: &Topology, target: &dyn Fn(usize, V3, f64) -> (V3, f64)
                 new_pos[vi] = p + d;
             }
         }
+        // every moved plane through this vertex must still pass through it
+        let tol = 1e-6 * (1.0 + p.length());
+        if bad_vertex.is_none() && rows.iter().any(|r| (r.0.dot(new_pos[vi]) - r.1).abs() > tol.max(1e-5)) {
+            bad_vertex = Some(p);
+        }
     }
     let mut out = Vec::new();
     for (root, members) in &patches {
@@ -946,8 +1083,7 @@ pub fn move_planes(topo: &Topology, target: &dyn Fn(usize, V3, f64) -> (V3, f64)
         }
         let mut loops: Vec<Vec<usize>> = Vec::new();
         let mut guard = 0;
-        loop {
-            let Some(start) = next.iter().find(|(_, v)| !v.is_empty()).map(|(k, _)| *k) else { break };
+        while let Some(start) = next.iter().find(|(_, v)| !v.is_empty()).map(|(k, _)| *k) {
             let mut lp = vec![start];
             let mut cur = start;
             while guard < 200000 {
@@ -1003,5 +1139,365 @@ pub fn move_planes(topo: &Topology, target: &dyn Fn(usize, V3, f64) -> (V3, f64)
             }
         }
     }
-    out
+    (out, bad_vertex)
+}
+
+/// Distance from `p` to the segment a–b.
+fn seg_dist(p: V3, a: V3, b: V3) -> f64 {
+    let ab = b - a;
+    let l = ab.length_squared();
+    let t = if l > 0.0 { ((p - a).dot(ab) / l).clamp(0.0, 1.0) } else { 0.0 };
+    (a + ab * t - p).length()
+}
+
+/// The convex hull of `pts` as outward polygons (None when the points span no volume).
+fn hull_polys(pts: &[V3], tag: u32) -> Option<Vec<CPolygon>> {
+    // merge points closer than a small fraction of the piece's size (near duplicates make the
+    // incremental hull unreliable)
+    let mut lo = V3::splat(f64::INFINITY);
+    let mut hi = V3::splat(f64::NEG_INFINITY);
+    for p in pts {
+        lo = lo.min(*p);
+        hi = hi.max(*p);
+    }
+    let size = (hi - lo).length();
+    if !(size > 0.0) || !size.is_finite() {
+        return None;
+    }
+    let merge = size * 1e-6;
+    let mut uniq: Vec<V3> = vec![];
+    for p in pts {
+        if !uniq.iter().any(|q| (*q - *p).length() < merge) {
+            uniq.push(*p);
+        }
+    }
+    let h = super::hull::hull3(&uniq)?;
+    // a valid piece: positive volume, closed (every edge used twice in opposite directions),
+    // every input point inside
+    if !(h.volume() > size * size * size * 1e-9) {
+        return None;
+    }
+    let mut edges: HashMap<(usize, usize), i32> = HashMap::new();
+    for t in &h.tris {
+        for k in 0..3 {
+            *edges.entry((t[k], t[(k + 1) % 3])).or_default() += 1;
+        }
+    }
+    if edges.iter().any(|(&(a, b), &c)| c != 1 || edges.get(&(b, a)) != Some(&1)) {
+        return None;
+    }
+    let normals = h.face_normals();
+    for (t, n) in h.tris.iter().zip(&normals) {
+        let a = h.points[t[0]];
+        if uniq.iter().any(|q| (*q - a).dot(*n) > size * 1e-7) {
+            return None;
+        }
+    }
+    let out: Vec<CPolygon> = h.tris.iter().filter_map(|t| CPolygon::flat(&[h.points[t[0]], h.points[t[1]], h.points[t[2]]], tag)).collect();
+    (out.len() == h.tris.len() && out.len() >= 4).then_some(out)
+}
+
+/// Balanced union of many bodies (keeps the BSP trees small).
+fn union_all(mut parts: Vec<Vec<CPolygon>>) -> Vec<CPolygon> {
+    while parts.len() > 1 {
+        let mut next = Vec::with_capacity(parts.len() / 2 + 1);
+        let mut it = parts.into_iter();
+        while let Some(a) = it.next() {
+            match it.next() {
+                Some(b) => next.push(csg::union(&a, &b)),
+                None => next.push(a),
+            }
+        }
+        parts = next;
+    }
+    parts.pop().unwrap_or_default()
+}
+
+/// The wall region of a shell as a union of convex pieces, for parts where a pure plane offset
+/// cannot work (see [`move_planes_checked`]): the region within each kept face's thickness of
+/// its surface, measured like a plane offset (mitred at edges and corners). `thick(face)` gives
+/// a face's thickness, None for a removed (open) face. Inward walls lie inside the part
+/// (intersect them with it); outward walls lie outside (subtract the part from them).
+///
+/// Pieces: a column under every surface polygon; at every edge between two faces the region
+/// between the surfaces and the point where both offset planes meet (or, next to an open face,
+/// where the offset plane meets the open face's plane); at every vertex the hull of the vertex,
+/// its offset points and these meeting points.
+pub fn shell_walls(topo: &Topology, thick: &dyn Fn(usize) -> Option<f64>, outward: bool) -> Vec<CPolygon> {
+    let s = if outward { -1.0 } else { 1.0 };
+    let tag = topo.tags.first().copied().unwrap_or(0);
+    let tol = (topo.bbox.diagonal() * 1e-7).max(1e-7);
+    let n_of = |pi: usize| topo.planes[pi].n * s;
+    let th_of = |pi: usize| thick(topo.poly_face[pi]);
+    let mut parts: Vec<Vec<CPolygon>> = vec![];
+    // columns (reaching a little past the surface so the wall shares no face with the part)
+    for (pi, p) in topo.polys.iter().enumerate() {
+        let Some(th) = th_of(pi) else { continue };
+        let n = n_of(pi);
+        let eps = th * 0.01;
+        let mut pts: Vec<V3> = vec![];
+        for &v in p {
+            let q = topo.positions[v];
+            pts.push(q + n * eps);
+            pts.push(q - n * th);
+        }
+        if let Some(h) = hull_polys(&pts, tag) {
+            parts.push(h);
+        }
+    }
+    // meeting point of two offset planes through an edge point e (in the plane across the edge)
+    let meet = |e: V3, na: V3, ta: f64, nb: V3, tb: f64| -> Option<V3> {
+        let c = na.dot(nb);
+        let det = 1.0 - c * c;
+        if det < 1e-6 {
+            return None;
+        }
+        let m = e - na * ((ta - c * tb) / det) - nb * ((tb - c * ta) / det);
+        ((m - e).length() <= 3.0 * ta.max(tb)).then_some(m)
+    };
+    // where the offset plane of a (thickness ta) meets the open face plane b, across the edge d
+    let reach = |e: V3, d: V3, na: V3, ta: f64, nb: V3| -> Option<V3> {
+        let ua = d.cross(na);
+        let k = nb.dot(ua);
+        if k.abs() < 1e-6 {
+            return None;
+        }
+        let m = e - na * ta + ua * (ta * na.dot(nb) / k);
+        ((m - e).length() <= 3.0 * ta).then_some(m)
+    };
+    // edges: every polygon edge against every polygon of another plane that holds it
+    let mut corner_pts: HashMap<usize, Vec<V3>> = HashMap::new();
+    for (pi, p) in topo.polys.iter().enumerate() {
+        for i in 0..p.len() {
+            let (iu, iv) = (p[i], p[(i + 1) % p.len()]);
+            let (u, v) = (topo.positions[iu], topo.positions[iv]);
+            let d = v - u;
+            if d.length() < tol {
+                continue;
+            }
+            let d = d.normalize();
+            let mid = (u + v) * 0.5;
+            for (qi, q) in topo.polys.iter().enumerate() {
+                if qi <= pi && th_of(qi).is_some() && th_of(pi).is_some() {
+                    // both kept: each pair once
+                    if qi == pi {
+                        continue;
+                    }
+                }
+                if qi == pi {
+                    continue;
+                }
+                let (a, b) = (topo.planes[pi], topo.planes[qi]);
+                if a.n.dot(b.n) > 1.0 - 1e-9 {
+                    continue;
+                }
+                if (b.n.dot(u) - b.w).abs() > tol * 10.0 || (b.n.dot(v) - b.w).abs() > tol * 10.0 {
+                    continue;
+                }
+                if !(0..q.len()).any(|k| seg_dist(mid, topo.positions[q[k]], topo.positions[q[(k + 1) % q.len()]]) < tol * 10.0) {
+                    continue;
+                }
+                let (na, nb) = (n_of(pi), n_of(qi));
+                let mut pts: Vec<V3> = vec![];
+                let mut extra: Vec<V3> = vec![];
+                match (th_of(pi), th_of(qi)) {
+                    (Some(ta), Some(tb)) => {
+                        if qi < pi {
+                            continue;
+                        }
+                        for e in [u, v] {
+                            pts.extend([e + (na + nb) * (ta.min(tb) * 0.01), e - na * ta, e - nb * tb]);
+                            if let Some(m) = meet(e, na, ta, nb, tb) {
+                                pts.push(m);
+                                extra.push(m);
+                            }
+                        }
+                    }
+                    (Some(ta), None) => {
+                        for e in [u, v] {
+                            pts.extend([e + na * (ta * 0.01), e - na * ta]);
+                            if let Some(m) = reach(e, d, na, ta, nb) {
+                                pts.push(m);
+                                extra.push(m);
+                            }
+                        }
+                    }
+                    _ => continue,
+                }
+                for (k, iw) in [iu, iv].into_iter().enumerate() {
+                    let c = corner_pts.entry(iw).or_default();
+                    c.extend(extra.iter().skip(k).step_by(2).copied());
+                }
+                if let Some(h) = hull_polys(&pts, tag) {
+                    parts.push(h);
+                }
+            }
+        }
+    }
+    // corners
+    let mut incident: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (pi, p) in topo.polys.iter().enumerate() {
+        for &v in p {
+            incident.entry(v).or_default().push(pi);
+        }
+    }
+    for (vi, ps) in &incident {
+        let q = topo.positions[*vi];
+        let mut pts = vec![q];
+        let mut planes: Vec<(V3, f64)> = vec![];
+        for &pi in ps {
+            let Some(th) = th_of(pi) else { continue };
+            let n = n_of(pi);
+            if !planes.iter().any(|(m, t)| m.dot(n) > 1.0 - 1e-9 && (t - th).abs() < 1e-12) {
+                planes.push((n, th));
+                pts.push(q - n * th);
+                pts.push(q + n * (th * 0.01));
+            }
+        }
+        if planes.len() < 2 {
+            continue;
+        }
+        for i in 0..planes.len() {
+            for j in i + 1..planes.len() {
+                if let Some(m) = meet(q, planes[i].0, planes[i].1, planes[j].0, planes[j].1) {
+                    pts.push(m);
+                }
+                // where three offset planes meet (the mitred corner)
+                for k in j + 1..planes.len() {
+                    let ((n1, t1), (n2, t2), (n3, t3)) = (planes[i], planes[j], planes[k]);
+                    let det = n1.dot(n2.cross(n3));
+                    if det.abs() < 1e-6 {
+                        continue;
+                    }
+                    let (b1, b2, b3) = (n1.dot(q) - t1, n2.dot(q) - t2, n3.dot(q) - t3);
+                    let x = (n2.cross(n3) * b1 + n3.cross(n1) * b2 + n1.cross(n2) * b3) / det;
+                    if (x - q).length() <= 3.0 * t1.max(t2).max(t3) {
+                        pts.push(x);
+                    }
+                }
+            }
+        }
+        if let Some(c) = corner_pts.get(vi) {
+            pts.extend(c.iter().copied());
+        }
+        if let Some(h) = hull_polys(&pts, tag) {
+            parts.push(h);
+        }
+    }
+    union_all(parts)
+}
+
+/// Like [`loft`], but with its own section at every station (variable section sweep): station k
+/// maps `sections[k]` through `rings[k]`. All sections must have the same loops with the same
+/// point counts (the caller checks).
+pub fn loft_varying(sections: &[Vec<ProfileRegion>], rings: &[Box<dyn Fn(V2) -> V3>], closed: bool, tags: &mut TagAllocator, owner: u64) -> Vec<CPolygon> {
+    let n = rings.len();
+    if n < 2 || sections.len() != n || sections[0].is_empty() {
+        return vec![];
+    }
+    let mut polys = Vec::new();
+    for (ri, region) in sections[0].iter().enumerate() {
+        let loop_at = |k: usize, li: usize| -> &ProfileLoop {
+            let r = &sections[k][ri];
+            if li == 0 {
+                &r.outer
+            } else {
+                &r.holes[li - 1]
+            }
+        };
+        for li in 0..=region.holes.len() {
+            let m = loop_at(0, li).pts.len();
+            let tag = tags.next(owner);
+            let vert = |k: usize, i: usize| -> CVertex {
+                let lp = loop_at(k, li);
+                let (na, _) = lp.normals(i);
+                let p = rings[k](lp.pts[i]);
+                CVertex { p, n: safe_norm(rings[k](lp.pts[i] + na) - p, V3::Z) }
+            };
+            let ring_count = if closed { n } else { n - 1 };
+            for k in 0..ring_count {
+                let k2 = (k + 1) % n;
+                for i in 0..m {
+                    let i2 = (i + 1) % m;
+                    polys.extend(csg::quad(vert(k, i), vert(k, i2), vert(k2, i2), vert(k2, i), tag));
+                }
+            }
+        }
+        if !closed {
+            let (c0, c1) = (tags.next(owner), tags.next(owner));
+            for (k, c, flip) in [(0usize, c0, true), (n - 1, c1, false)] {
+                let r = &sections[k][ri];
+                let holes: Vec<Vec<V2>> = r.holes.iter().map(|h| h.pts.clone()).collect();
+                let tri = triangulate(&r.outer.pts, &holes);
+                let flat: Vec<V2> = std::iter::once(&r.outer).chain(r.holes.iter()).flat_map(|l| l.pts.iter().copied()).collect();
+                for [a, b, cc] in tri {
+                    let pts = if flip { [rings[k](flat[a]), rings[k](flat[cc]), rings[k](flat[b])] } else { [rings[k](flat[a]), rings[k](flat[b]), rings[k](flat[cc])] };
+                    if let Some(q) = CPolygon::flat(&pts, c) {
+                        polys.push(q);
+                    }
+                }
+            }
+        }
+    }
+    orient_outward(polys)
+}
+
+/// The region a convex tool passes through while it moves through `poses` (rigid motions,
+/// close together): the union of the hulls of the tool at consecutive poses. `tool` are the
+/// tool's vertices. Exact for the polyhedral tool when it only translates between poses; when
+/// it turns, a hull differs from the true swept region by at most the chord sagitta of the
+/// tool's points. None when a hull cannot be built.
+pub fn convex_sweep(tool: &[V3], poses: &[Xform], tags: &mut TagAllocator, owner: u64) -> Option<Vec<CPolygon>> {
+    if poses.len() < 2 || tool.len() < 4 {
+        return None;
+    }
+    let tag = tags.next(owner);
+    let placed: Vec<Vec<V3>> = poses.iter().map(|x| tool.iter().map(|p| x.point(*p)).collect()).collect();
+    let mut parts = Vec::with_capacity(poses.len() - 1);
+    for w in placed.windows(2) {
+        let pts: Vec<V3> = w[0].iter().chain(w[1].iter()).copied().collect();
+        parts.push(hull_polys(&pts, tag)?);
+    }
+    Some(union_all(parts))
+}
+
+/// Section placements for a sweep whose section plane at segment j is spanned by `x[j]`, `y[j]`
+/// (normal n = x × y, not parallel to the segment): at a vertex the section is projected along
+/// the segment's direction onto the plane bisecting the neighbouring section planes, so the
+/// walls of neighbouring segments meet. For a constant section plane this is a pure translation.
+pub fn sweep_rings_framed(path: &[V3], closed: bool, x: &[V3], y: &[V3]) -> Vec<Box<dyn Fn(V2) -> V3>> {
+    let n = path.len();
+    let s = if closed { n } else { n - 1 };
+    let dseg: Vec<V3> = (0..s).map(|j| safe_norm(path[(j + 1) % n] - path[j], V3::Z)).collect();
+    let nseg: Vec<V3> = (0..s).map(|j| safe_norm(x[j].cross(y[j]), dseg[j])).collect();
+    let mut rings: Vec<Box<dyn Fn(V2) -> V3>> = Vec::new();
+    for k in 0..n {
+        let seg_in = if closed { Some((k + s - 1) % s) } else if k > 0 { Some(k - 1) } else { None };
+        let seg_out = if closed { Some(k % s) } else if k < s { Some(k) } else { None };
+        let base = seg_in.or(seg_out).unwrap();
+        let (d, xx, yy, origin) = (dseg[base], x[base], y[base], path[k]);
+        let m = match (seg_in, seg_out) {
+            (Some(i), Some(o)) => {
+                // orient both normals along travel before bisecting
+                let (a, b) = (nseg[i] * nseg[i].dot(dseg[i]).signum(), nseg[o] * nseg[o].dot(dseg[o]).signum());
+                Some(safe_norm(a + b, b))
+            }
+            _ => None,
+        };
+        rings.push(Box::new(move |q: V2| {
+            let p = origin + xx * q.x + yy * q.y;
+            match m {
+                Some(m) => {
+                    let den = d.dot(m);
+                    if den.abs() < 1e-9 {
+                        p
+                    } else {
+                        p + d * (-(p - origin).dot(m) / den)
+                    }
+                }
+                None => p,
+            }
+        }));
+    }
+    rings
 }

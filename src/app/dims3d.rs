@@ -214,9 +214,9 @@ impl App {
             FeatureKind::Sweep(d) => {
                 if let Some(fr) = d.plane.and_then(|p| ctx.frame_for(&p)) {
                     let t = prepared(&d.trajectory, vars);
-                    if let Ok((pts, _)) = t.trajectory() {
+                    if let Ok((pts, closed)) = t.trajectory() {
                         let path: Vec<V3> = pts.iter().map(|p| fr.to_world(*p)).collect();
-                        out.push((1, prepared(&d.section, vars), regen::sweep_section_frame(&path)));
+                        out.push((1, prepared(&d.section, vars), ctx.sweep_section_plane(d, &path, closed)));
                     }
                     out.push((0, t, fr));
                 }
@@ -421,7 +421,7 @@ impl App {
             FeatureKind::Pattern(d) => {
                 let src = d.features.first().and_then(|s| self.result.tools.get(s)).map(|t| crate::kernel::csg::bbox(&t.polys).center()).unwrap_or(V3::ZERO);
                 match d.kind {
-                    PatternKind::Table => {}
+                    PatternKind::Table | PatternKind::Dimension | PatternKind::Point | PatternKind::Reference => {}
                     PatternKind::Direction => {
                         let dir = match d.dir1 {
                             AxisRef::WorldX => V3::X,
@@ -504,7 +504,7 @@ impl App {
             }
             FeatureKind::Blend(d) if d.rotational => {
                 if let (Some(fr), Some((ap, au))) = (d.plane.and_then(|p| ctx.frame_for(&p)), d.sections.first().and_then(|s| s.centerline_axis())) {
-                    let offs: Vec<f64> = d.offsets.iter().map(|o| v(o)).collect();
+                    let offs: Vec<f64> = d.offsets.iter().map(&v).collect();
                     let frames = regen::rotational_blend_frames(&fr, ap, au, &offs, d.flip).0;
                     let keys: [&'static str; 6] = ["offset0", "offset1", "offset2", "offset3", "offset4", "offset5"];
                     for (i, o) in d.offsets.iter().enumerate().take(d.sections.len().saturating_sub(1)).take(6) {
@@ -553,7 +553,7 @@ impl App {
         for p in &self.selection {
             if let Pick::Feature(id) = p {
                 if let Some(f) = self.data.feature(*id) {
-                    if editing.as_ref().map_or(true, |e| e.id != f.id) && !f.suppressed {
+                    if editing.as_ref().is_none_or(|e| e.id != f.id) && !f.suppressed {
                         holes.push(f.clone());
                     }
                 }

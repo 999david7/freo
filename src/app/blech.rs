@@ -2,7 +2,7 @@
 //! the dashboards of the sheet metal features, the Abwicklungsvorschau window, the DXF export of
 //! the flat pattern and the demo scenes. The geometry lives in `model::sheet`.
 
-use super::dlgkit::{btn, cwin, lbl, pad};
+use super::dlgkit::{cwin, lbl, pad};
 use super::featuretab::{collector, dim_field, group as dgroup, labeled};
 use super::icons::Icon;
 use super::ribbon::{drop_menu, group, large, menu_item, rich_tip, split, stack};
@@ -102,6 +102,37 @@ impl App {
         self.blech_start(def);
     }
 
+    /// Saum on the picked edge (else the first free edge).
+    pub fn blech_hem(&mut self) {
+        let Some(body) = self.result.sheet.clone() else {
+            self.blech_start(SheetDef::hem(0, 0));
+            return;
+        };
+        let picked = self.selection.iter().find_map(|p| if let Pick::Edge(e) = p { self.displayed().topo.chains.get(*e).map(|c| c.mid()) } else { None });
+        let e = picked.and_then(|p| body.nearest_edge(p, true)).or_else(|| body.edges().into_iter().find(|e| e.free));
+        let Some(e) = e else {
+            self.say("Keine freie Kante für einen Saum.", MsgKind::Warning);
+            return;
+        };
+        let mut def = SheetDef::hem(e.wall, e.edge);
+        if let SheetOp::Hem(h) = &mut def.op {
+            h.length = Dim::v(((4.0 * body.t + body.t) * 100.0).round() / 100.0);
+        }
+        self.selection.clear();
+        self.blech_start(def);
+    }
+
+    pub fn blech_jog(&mut self) {
+        let c = self.blech_center(0);
+        let mut def = SheetDef::jog(0);
+        if let (SheetOp::Jog(j), Some(b)) = (&mut def.op, &self.result.sheet) {
+            j.x = Dim::v((c.x * 100.0).round() / 100.0);
+            j.y = Dim::v((c.y * 100.0).round() / 100.0);
+            j.offset = Dim::v((3.0 * b.t * 100.0).round() / 100.0 + 2.0 * b.r);
+        }
+        self.blech_start(def);
+    }
+
     fn blech_center(&self, wall: usize) -> V2 {
         self.result.sheet.as_ref().and_then(|b| b.regions.get(wall)).map(|r| r.outline.iter().copied().sum::<V2>() / r.outline.len().max(1) as f64).unwrap_or(V2::ZERO)
     }
@@ -172,10 +203,30 @@ impl App {
             {
                 self.blech_flange();
             }
+            if rich_tip(
+                large(ui, Icon::SmFlange, "Saum", free && has, false),
+                Icon::SmFlange,
+                "Saum",
+                "Kante um 180° auf die Wand zurückfalten: geschlossen (Spalt 0) oder offen mit Spalt. Länge vom Außenradius bis zum Schenkelende.",
+            )
+            .clicked()
+            {
+                self.blech_hem();
+            }
         });
         group(ui, "Biegungen", |ui| {
             if rich_tip(large(ui, Icon::SmBend, "Biegung", free && has, false), Icon::SmBend, "Biegung", "Eine ebene Wand entlang einer Linie biegen.").clicked() {
                 self.blech_bend();
+            }
+            if rich_tip(
+                large(ui, Icon::SmBend, "Absatz", free && has, false),
+                Icon::SmBend,
+                "Absatz",
+                "Zwei gegenläufige Biegungen: der Rest der Wand wird parallel um den Versatz verschoben.",
+            )
+            .clicked()
+            {
+                self.blech_jog();
             }
             let (main, arrow) = split(ui, Icon::SmUnbend, "Abwickeln", free && n_bends > 0, false);
             if rich_tip(main, Icon::SmUnbend, "Abwickeln", "Biegungen in die Ebene abwickeln (alle oder gewählte).").clicked() {
@@ -275,7 +326,7 @@ impl App {
         let walls = body.map(|b| b.regions.len()).unwrap_or(0);
         let wall_combo = |ui: &mut egui::Ui, id: &str, wall: &mut usize| -> bool {
             let mut c = false;
-            egui::ComboBox::from_id_salt(id).width(90.0).selected_text(format!("Wand {}", *wall + 1)).show_ui(ui, |ui| {
+            dlgkit::list(id).width(90.0).selected_text(format!("Wand {}", *wall + 1)).show_ui(ui, |ui| {
                 for i in 0..walls {
                     if ui.selectable_label(*wall == i, format!("Wand {}", i + 1)).clicked() && *wall != i {
                         *wall = i;
@@ -296,7 +347,7 @@ impl App {
                             None => format!("Rechteck auf {}", self.plane_name(&w.plane)),
                         };
                         labeled(ui, "Kontur", |ui| {
-                            egui::ComboBox::from_id_salt("blech_wall_src").width(190.0).selected_text(cur).show_ui(ui, |ui| {
+                            dlgkit::list("blech_wall_src").width(190.0).selected_text(cur).show_ui(ui, |ui| {
                                 for p in &ctx.planes {
                                     let on = w.sketch_ref.is_none() && w.plane == Some(PlaneRef::Datum(p.id));
                                     if ui.selectable_label(on, format!("Rechteck auf {}", p.name)).clicked() && !on {
@@ -334,7 +385,7 @@ impl App {
                     });
                     stack(ui, |ui| {
                         ch |= field(ui, "K-Faktor", &mut w.k_factor, 50.0);
-                        ch |= ui.checkbox(&mut w.flip, RichText::new("Dicke umkehren").size(11.5)).changed();
+                        ch |= dlgkit::check(ui, &mut w.flip, RichText::new("Dicke umkehren").size(11.5)).changed();
                     });
                 });
             }
@@ -346,7 +397,7 @@ impl App {
                         if collector(ui, &text, pick == Some(PickTarget::Edges), 140.0).on_hover_text("Klicken, dann eine Kante der Wand im Modell anklicken").clicked() {
                             act = Some(if pick == Some(PickTarget::Edges) { None } else { Some(PickTarget::Edges) });
                         }
-                        egui::ComboBox::from_id_salt("blech_edges").width(140.0).selected_text("Freie Kanten").show_ui(ui, |ui| {
+                        dlgkit::list("blech_edges").width(140.0).selected_text("Freie Kanten").show_ui(ui, |ui| {
                             for e in edges.iter().filter(|e| e.free) {
                                 let on = e.wall == f.wall && e.edge == f.edge;
                                 if ui.selectable_label(on, format!("Wand {} · Kante {} ({} mm)", e.wall + 1, e.edge + 1, de((e.b - e.a).length()))).clicked() && !on {
@@ -365,7 +416,7 @@ impl App {
                     });
                     stack(ui, |ui| {
                         labeled(ui, "Maß", |ui| {
-                            egui::ComboBox::from_id_salt("blech_lref").width(100.0).selected_text(f.length_ref.name()).show_ui(ui, |ui| {
+                            dlgkit::list("blech_lref").width(100.0).selected_text(f.length_ref.name()).show_ui(ui, |ui| {
                                 for k in LengthRef::ALL {
                                     if ui.selectable_label(f.length_ref == k, k.name()).clicked() && f.length_ref != k {
                                         f.length_ref = k;
@@ -375,7 +426,7 @@ impl App {
                             });
                         });
                         ui.horizontal(|ui| {
-                            ch |= ui.checkbox(&mut f.own_radius, RichText::new("Radius").size(11.5)).changed();
+                            ch |= dlgkit::check(ui, &mut f.own_radius, RichText::new("Radius").size(11.5)).changed();
                             ui.add_enabled_ui(f.own_radius, |ui| ch |= dim_field(ui, &mut f.radius, vars, 45.0));
                         });
                     });
@@ -388,7 +439,7 @@ impl App {
                 });
                 dgroup(ui, "Freistich", |ui| {
                     stack(ui, |ui| {
-                        egui::ComboBox::from_id_salt("blech_relief").width(100.0).selected_text(f.relief.name()).show_ui(ui, |ui| {
+                        dlgkit::list("blech_relief").width(100.0).selected_text(f.relief.name()).show_ui(ui, |ui| {
                             for k in ReliefKind::ALL {
                                 if ui.selectable_label(f.relief == k, k.name()).clicked() && f.relief != k {
                                     f.relief = k;
@@ -414,6 +465,83 @@ impl App {
                     });
                 }
             }
+            SheetOp::Hem(h) => {
+                let edges: Vec<sheet::EdgeInfo> = body.map(|b| b.edges()).unwrap_or_default();
+                dgroup(ui, "Kante", |ui| {
+                    stack(ui, |ui| {
+                        let text = format!("Wand {} · Kante {}", h.wall + 1, h.edge + 1);
+                        if collector(ui, &text, pick == Some(PickTarget::Edges), 140.0).on_hover_text("Klicken, dann eine Kante der Wand im Modell anklicken").clicked() {
+                            act = Some(if pick == Some(PickTarget::Edges) { None } else { Some(PickTarget::Edges) });
+                        }
+                        dlgkit::list("blech_hem_edges").width(140.0).selected_text("Freie Kanten").show_ui(ui, |ui| {
+                            for e in edges.iter().filter(|e| e.free) {
+                                let on = e.wall == h.wall && e.edge == h.edge;
+                                if ui.selectable_label(on, format!("Wand {} · Kante {} ({} mm)", e.wall + 1, e.edge + 1, de((e.b - e.a).length()))).clicked() && !on {
+                                    h.wall = e.wall;
+                                    h.edge = e.edge;
+                                    ch = true;
+                                }
+                            }
+                        });
+                    });
+                });
+                dgroup(ui, "Saum", |ui| {
+                    stack(ui, |ui| {
+                        ch |= field(ui, "Länge", &mut h.length, 55.0);
+                        ch |= field(ui, "Spalt", &mut h.gap, 55.0);
+                    });
+                    stack(ui, |ui| {
+                        ch |= field(ui, "Einzug Anfang", &mut h.inset1, 45.0);
+                        ch |= field(ui, "Einzug Ende", &mut h.inset2, 45.0);
+                    });
+                });
+                if let (Some(b), Ok(len), Ok(gap)) = (body, h.length.eval(vars), h.gap.eval(vars)) {
+                    let r = gap / 2.0;
+                    dgroup(ui, "Abwicklung", |ui| {
+                        stack(ui, |ui| {
+                            ui.label(RichText::new(format!("Biegezugabe {} mm", de(sheet::bend_allowance(180.0, r, b.k, b.t)))).size(11.5));
+                            ui.label(RichText::new(format!("Gerader Schenkel {} mm", de(len - r - b.t))).size(11.5));
+                        });
+                    });
+                }
+            }
+            SheetOp::Jog(j) => {
+                dgroup(ui, "Biegelinie", |ui| {
+                    stack(ui, |ui| {
+                        labeled(ui, "Wand", |ui| ch |= wall_combo(ui, "blech_jog_wall", &mut j.wall));
+                        ch |= field(ui, "Richtung °", &mut j.direction, 50.0);
+                    });
+                    stack(ui, |ui| {
+                        ch |= field(ui, "X", &mut j.x, 55.0);
+                        ch |= field(ui, "Y", &mut j.y, 55.0);
+                    });
+                });
+                dgroup(ui, "Absatz", |ui| {
+                    stack(ui, |ui| {
+                        ch |= field(ui, "Versatz", &mut j.offset, 55.0);
+                        ch |= field(ui, "Winkel", &mut j.angle, 55.0);
+                    });
+                    stack(ui, |ui| {
+                        ch |= dlgkit::check(ui, &mut j.down, RichText::new("Nach unten").size(11.5)).changed();
+                        ch |= dlgkit::check(ui, &mut j.flip, RichText::new("Andere Seite").size(11.5)).changed();
+                    });
+                    stack(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ch |= dlgkit::check(ui, &mut j.own_radius, RichText::new("Radius").size(11.5)).changed();
+                            ui.add_enabled_ui(j.own_radius, |ui| ch |= dim_field(ui, &mut j.radius, vars, 45.0));
+                        });
+                    });
+                });
+                if let (Some(b), Ok(off), Ok(ang)) = (body, j.offset.eval(vars), j.angle.eval(vars)) {
+                    let r = if j.own_radius { j.radius.value(vars, b.r) } else { b.r };
+                    dgroup(ui, "Abwicklung", |ui| {
+                        stack(ui, |ui| {
+                            ui.label(RichText::new(format!("Gerade zwischen den Biegungen {} mm", de(sheet::jog_run(off, ang, r, b.t)))).size(11.5));
+                            ui.label(RichText::new(format!("Biegezugabe je {} mm", de(sheet::bend_allowance(ang, r, b.k, b.t)))).size(11.5));
+                        });
+                    });
+                }
+            }
             SheetOp::Bend(bd) => {
                 dgroup(ui, "Biegelinie", |ui| {
                     stack(ui, |ui| {
@@ -428,11 +556,11 @@ impl App {
                 dgroup(ui, "Biegung", |ui| {
                     stack(ui, |ui| {
                         ch |= field(ui, "Winkel", &mut bd.angle, 55.0);
-                        ch |= ui.checkbox(&mut bd.flip, RichText::new("Andere Seite biegen").size(11.5)).changed();
+                        ch |= dlgkit::check(ui, &mut bd.flip, RichText::new("Andere Seite biegen").size(11.5)).changed();
                     });
                     stack(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ch |= ui.checkbox(&mut bd.own_radius, RichText::new("Radius").size(11.5)).changed();
+                            ch |= dlgkit::check(ui, &mut bd.own_radius, RichText::new("Radius").size(11.5)).changed();
                             ui.add_enabled_ui(bd.own_radius, |ui| ch |= dim_field(ui, &mut bd.radius, vars, 45.0));
                         });
                     });
@@ -443,7 +571,7 @@ impl App {
                 dgroup(ui, "Biegungen", |ui| {
                     let mut all = list.is_empty();
                     stack(ui, |ui| {
-                        if ui.checkbox(&mut all, RichText::new("Alle Biegungen").size(11.5)).changed() {
+                        if dlgkit::check(ui, &mut all, RichText::new("Alle Biegungen").size(11.5)).changed() {
                             *list = if all { vec![] } else { vec![1] };
                             ch = true;
                         }
@@ -454,7 +582,7 @@ impl App {
                                 for &i in col {
                                     let mut on = list.contains(&i);
                                     let ang = body.map(|b| b.bends[i - 1].angle).unwrap_or(0.0);
-                                    if ui.checkbox(&mut on, RichText::new(format!("Biegung {} ({}°)", i, de(ang))).size(11.5)).changed() {
+                                    if dlgkit::check(ui, &mut on, RichText::new(format!("Biegung {} ({}°)", i, de(ang))).size(11.5)).changed() {
                                         if on {
                                             list.push(i);
                                             list.sort();
@@ -472,7 +600,7 @@ impl App {
             SheetOp::Punch(p) => {
                 dgroup(ui, "Stanzung", |ui| {
                     stack(ui, |ui| {
-                        egui::ComboBox::from_id_salt("blech_punch").width(100.0).selected_text(p.shape.name()).show_ui(ui, |ui| {
+                        dlgkit::list("blech_punch").width(100.0).selected_text(p.shape.name()).show_ui(ui, |ui| {
                             for k in PunchShape::ALL {
                                 if ui.selectable_label(p.shape == k, k.name()).clicked() && p.shape != k {
                                     p.shape = k;
@@ -499,7 +627,7 @@ impl App {
             SheetOp::Form(fm) => {
                 dgroup(ui, "Prägung", |ui| {
                     stack(ui, |ui| {
-                        egui::ComboBox::from_id_salt("blech_form").width(100.0).selected_text(fm.shape.name()).show_ui(ui, |ui| {
+                        dlgkit::list("blech_form").width(100.0).selected_text(fm.shape.name()).show_ui(ui, |ui| {
                             for k in FormShape::ALL {
                                 if ui.selectable_label(fm.shape == k, k.name()).clicked() && fm.shape != k {
                                     fm.shape = k;
@@ -507,7 +635,7 @@ impl App {
                                 }
                             }
                         });
-                        ch |= ui.checkbox(&mut fm.down, RichText::new("Nach unten").size(11.5)).changed();
+                        ch |= dlgkit::check(ui, &mut fm.down, RichText::new("Nach unten").size(11.5)).changed();
                     });
                     stack(ui, |ui| {
                         ch |= field(ui, if fm.shape == FormShape::Dimple { "Durchmesser" } else { "Breite" }, &mut fm.width, 50.0);
@@ -544,7 +672,7 @@ impl App {
 
     /// Flansch: an edge clicked in the graphics window becomes the flange's edge.
     pub(crate) fn blech_route_pick(&mut self, item: Pick, target: PickTarget) -> bool {
-        let is_flange = matches!(self.editor.as_ref().map(|e| &e.feature.kind), Some(FeatureKind::Sheet(SheetDef { op: SheetOp::Flange(_) })));
+        let is_flange = matches!(self.editor.as_ref().map(|e| &e.feature.kind), Some(FeatureKind::Sheet(SheetDef { op: SheetOp::Flange(_) | SheetOp::Hem(_) })));
         if !is_flange || target != PickTarget::Edges {
             return false;
         }
@@ -557,13 +685,20 @@ impl App {
             (Some(p), Some(b)) => match b.nearest_edge(p, true) {
                 Some(e) => {
                     self.update_editor(|f| {
-                        if let FeatureKind::Sheet(SheetDef { op: SheetOp::Flange(fd) }) = &mut f.kind {
-                            fd.wall = e.wall;
-                            fd.edge = e.edge;
+                        match &mut f.kind {
+                            FeatureKind::Sheet(SheetDef { op: SheetOp::Flange(fd) }) => {
+                                fd.wall = e.wall;
+                                fd.edge = e.edge;
+                            }
+                            FeatureKind::Sheet(SheetDef { op: SheetOp::Hem(h) }) => {
+                                h.wall = e.wall;
+                                h.edge = e.edge;
+                            }
+                            _ => {}
                         }
                     });
                     self.set_pick_target(None);
-                    self.say(format!("Flansch an Wand {}, Kante {}.", e.wall + 1, e.edge + 1), MsgKind::Info);
+                    self.say(format!("Kante {} der Wand {} gewählt.", e.edge + 1, e.wall + 1), MsgKind::Info);
                 }
                 None => self.say("Keine freie Kante gefunden.", MsgKind::Warning),
             },
@@ -583,7 +718,7 @@ impl App {
         };
         let fp = body.flat_pattern();
         let (mut export, mut close) = (false, false);
-        let open = cwin(ctx, "blech_flat", "Abwicklungsvorschau", false, pos2(330.0, 150.0), 600.0, |ui| {
+        let open = cwin(ctx, "blech_flat", "Abwicklungsvorschau", pos2(330.0, 150.0), 600.0, |ui| {
             pad(ui, 10.0, |ui| {
                 let size = fp.max - fp.min;
                 lbl(ui, &format!("Zuschnitt {} × {} mm · Dicke {} mm · Fläche {} mm²", de(size.x), de(size.y), de(body.t), de(fp.area())));
@@ -625,7 +760,7 @@ impl App {
                     p.text(m + vec2(4.0, -4.0), egui::Align2::LEFT_BOTTOM, format!("B{}", bl.index), egui::FontId::proportional(11.0), Color32::from_rgb(170, 30, 20));
                 }
                 ui.add_space(6.0);
-                egui::Grid::new("blech_bend_table").num_columns(5).striped(true).spacing([18.0, 3.0]).show(ui, |ui| {
+                egui::Grid::new("blech_bend_table").min_row_height(20.0).num_columns(5).striped(true).spacing([18.0, 3.0]).show(ui, |ui| {
                     for h in ["Biegung", "Richtung", "Winkel", "Radius", "Biegezugabe"] {
                         ui.label(RichText::new(h).strong());
                     }
@@ -639,15 +774,11 @@ impl App {
                         ui.end_row();
                     }
                 });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if btn(ui, "DXF exportieren…", 140.0, 1) {
-                        export = true;
-                    }
-                    if btn(ui, "Schließen", 90.0, 0) {
-                        close = true;
-                    }
-                });
+                match super::dlgkit::footer(ui, &[], &[("DXF exportieren…", true), ("Schließen", true)]) {
+                    Some("DXF exportieren…") => export = true,
+                    Some("Schließen") => close = true,
+                    _ => {}
+                }
             });
         });
         self.blech.flat_window = open && !close;

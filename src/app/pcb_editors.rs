@@ -174,18 +174,14 @@ pub fn fp_preview(ui: &mut egui::Ui, f: &Footprint, h: f32) {
     }
 }
 
-fn buttons(ui: &mut egui::Ui, labels: &[&str]) -> Option<usize> {
-    let mut hit = None;
-    dlgkit::pad(ui, 10.0, |ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            for (i, l) in labels.iter().enumerate().rev() {
-                if dlgkit::btn(ui, l, 96.0, if i == 0 { 1 } else { 0 }) {
-                    hit = Some(i);
-                }
-            }
-        });
-    });
-    hit
+/// The footer of both editors: 0 Übernehmen, 1 export, 2 Abbrechen.
+fn buttons(ui: &mut egui::Ui, export: &str) -> Option<usize> {
+    let hit = dlgkit::footer(ui, &[(export, true)], &[("Übernehmen", true), ("Abbrechen", true)])?;
+    Some(match hit {
+        "Übernehmen" => 0,
+        "Abbrechen" => 2,
+        _ => 1,
+    })
 }
 
 impl App {
@@ -212,7 +208,11 @@ impl App {
 
     /// Saves the project's own symbols and footprints as KiCad libraries.
     pub fn pcb_export_libraries(&mut self) {
-        let Some(dir) = rfd::FileDialog::new().set_title("Ordner für die Projektbibliotheken").set_directory(self.pcb.dir.clone().unwrap_or_else(|| self.work_dir())).pick_folder() else { return };
+        let start = self.pcb.dir.clone().unwrap_or_else(|| self.work_dir());
+        self.pick(super::creo::PickMode::Folder, "Ordner für die Projektbibliotheken", "Ordner", &[], Some(start), "", |app, d| app.pcb_export_libraries_to(d));
+    }
+
+    fn pcb_export_libraries_to(&mut self, dir: std::path::PathBuf) {
         let name = if self.pcb.project.name.is_empty() { "Projekt".to_string() } else { self.pcb.project.name.clone() };
         // every symbol and footprint the project uses
         let mut syms: Vec<Symbol> = vec![];
@@ -250,7 +250,7 @@ impl App {
         // ---------------------------------------------------------------- symbol editor
         if let Some(mut ed) = self.pcb.sym_ed.clone() {
             let mut hit = None;
-            let open = dlgkit::cwin(ctx, "pcb_sym_ed", "Symbol-Editor", true, anchor, 660.0, |ui| {
+            let open = dlgkit::cwin(ctx, "pcb_sym_ed", "Symbol-Editor", anchor, 660.0, |ui| {
                 dlgkit::pad(ui, 12.0, |ui| {
                     egui::Grid::new("sym_ed_fields").num_columns(4).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
                         dlgkit::lbl(ui, "Name");
@@ -276,7 +276,7 @@ impl App {
                             ui.set_width(380.0);
                             dlgkit::lbl_bold(ui, "Pins");
                             let mut del = None;
-                            egui::ScrollArea::vertical().id_salt("sym_ed_pins").max_height(300.0).show(ui, |ui| {
+                            egui::ScrollArea::vertical().id_salt("sym_ed_pins").max_height(264.0).min_scrolled_height(264.0).show(ui, |ui| {
                                 egui::Grid::new("sym_ed_pin_grid").num_columns(5).spacing(vec2(6.0, 4.0)).show(ui, |ui| {
                                     dlgkit::lbl_dim(ui, "Nr.");
                                     dlgkit::lbl_dim(ui, "Name");
@@ -284,14 +284,14 @@ impl App {
                                     dlgkit::lbl_dim(ui, "Seite");
                                     ui.end_row();
                                     for (k, r) in ed.rows.iter_mut().enumerate() {
-                                        ui.add_sized(vec2(44.0, 24.0), egui::TextEdit::singleline(&mut r.num));
-                                        ui.add_sized(vec2(100.0, 24.0), egui::TextEdit::singleline(&mut r.name));
-                                        egui::ComboBox::from_id_salt(("pt", k)).width(110.0).selected_text(r.kind.name()).show_ui(ui, |ui| {
+                                        ui.add_sized(vec2(44.0, 28.0), dlgkit::edit(&mut r.num));
+                                        ui.add_sized(vec2(100.0, 28.0), dlgkit::edit(&mut r.name));
+                                        dlgkit::list(("pt", k)).width(110.0).selected_text(r.kind.name()).show_ui(ui, |ui| {
                                             for t in PIN_TYPES {
                                                 ui.selectable_value(&mut r.kind, t, t.name());
                                             }
                                         });
-                                        egui::ComboBox::from_id_salt(("ps", k)).width(70.0).selected_text(r.side.name()).show_ui(ui, |ui| {
+                                        dlgkit::list(("ps", k)).width(70.0).selected_text(r.side.name()).show_ui(ui, |ui| {
                                             for s in Side::ALL {
                                                 ui.selectable_value(&mut r.side, s, s.name());
                                             }
@@ -336,8 +336,7 @@ impl App {
                         super::pcb::draw_symbol_pub(&ui.painter().with_clip_rect(r), &cam, r, &sym);
                     });
                 });
-                dlgkit::hline(ui);
-                hit = buttons(ui, &["Übernehmen", "Als .kicad_sym …", "Abbrechen"]);
+                hit = buttons(ui, "Als .kicad_sym …");
             });
             let dup = ed.rows.iter().enumerate().any(|(i, r)| ed.rows[..i].iter().any(|o| o.num == r.num));
             match hit {
@@ -349,7 +348,8 @@ impl App {
                     let sym = ed.build();
                     let id = sym.id.clone();
                     self.pcb_push();
-                    for sch in [&mut self.pcb.project.schematic] {
+                    {
+                        let sch = &mut self.pcb.project.schematic;
                         sch.local_lib.retain(|x| x.id != id);
                         sch.local_lib.push(sym.clone());
                     }
@@ -363,12 +363,11 @@ impl App {
                 }
                 Some(1) => {
                     let sym = ed.build();
-                    if let Some(path) = rfd::FileDialog::new().set_title("Symbol als KiCad-Bibliothek speichern").set_file_name(format!("{}.kicad_sym", ed.name.trim())).add_filter("KiCad-Symbole", &["kicad_sym"]).save_file() {
-                        match std::fs::write(&path, kicad::write_symbol_lib(&[sym])) {
-                            Ok(()) => self.say(format!("Gespeichert: {}", path.display()), MsgKind::Success),
-                            Err(e) => self.say(format!("Speichern fehlgeschlagen: {}", e), MsgKind::Error),
-                        }
-                    }
+                    let text = kicad::write_symbol_lib(&[sym]);
+                    self.pick(super::creo::PickMode::Save, "Symbol als KiCad-Bibliothek speichern", "KiCad-Symbole (.kicad_sym)", &["kicad_sym"], None, &format!("{}.kicad_sym", ed.name.trim()), move |app, path| match std::fs::write(&path, text) {
+                        Ok(()) => app.say(format!("Gespeichert: {}", path.display()), MsgKind::Success),
+                        Err(e) => app.say(format!("Speichern fehlgeschlagen: {}", e), MsgKind::Error),
+                    });
                     self.pcb.sym_ed = Some(ed);
                 }
                 Some(_) => self.pcb.sym_ed = None,
@@ -379,7 +378,7 @@ impl App {
         // ---------------------------------------------------------------- footprint editor
         if let Some(mut ed) = self.pcb.fp_ed.clone() {
             let mut hit = None;
-            let open = dlgkit::cwin(ctx, "pcb_fp_ed", "Footprint-Editor", true, anchor + vec2(20.0, 20.0), 700.0, |ui| {
+            let open = dlgkit::cwin(ctx, "pcb_fp_ed", "Footprint-Editor", anchor + vec2(20.0, 20.0), 700.0, |ui| {
                 dlgkit::pad(ui, 12.0, |ui| {
                     egui::Grid::new("fp_ed_fields").num_columns(4).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
                         dlgkit::lbl(ui, "Name");
@@ -472,14 +471,14 @@ impl App {
                                         }
                                         ui.end_row();
                                         for (k, q) in ed.pads.iter_mut().enumerate() {
-                                            ui.add_sized(vec2(34.0, 22.0), egui::TextEdit::singleline(&mut q.num));
+                                            ui.add_sized(vec2(34.0, 28.0), dlgkit::edit(&mut q.num));
                                             ui.add(egui::DragValue::new(&mut q.pos.x).speed(0.01).fixed_decimals(3));
                                             ui.add(egui::DragValue::new(&mut q.pos.y).speed(0.01).fixed_decimals(3));
                                             ui.add(egui::DragValue::new(&mut q.size.x).speed(0.01).range(0.05..=50.0).fixed_decimals(2));
                                             ui.add(egui::DragValue::new(&mut q.size.y).speed(0.01).range(0.05..=50.0).fixed_decimals(2));
                                             let shapes = [("Rund", PadShape::Circle), ("Rechteck", PadShape::Rect), ("Oval", PadShape::Oval), ("Abgerundet", PadShape::RoundRect(0.25))];
                                             let cur = shapes.iter().find(|s| std::mem::discriminant(&s.1) == std::mem::discriminant(&q.shape)).map(|s| s.0).unwrap_or("?");
-                                            egui::ComboBox::from_id_salt(("pshape", k)).width(80.0).selected_text(cur).show_ui(ui, |ui| {
+                                            dlgkit::list(("pshape", k)).width(80.0).selected_text(cur).show_ui(ui, |ui| {
                                                 for (n, s) in shapes {
                                                     if ui.selectable_label(cur == n, n).clicked() {
                                                         q.shape = s;
@@ -512,8 +511,7 @@ impl App {
                         });
                     });
                 });
-                dlgkit::hline(ui);
-                hit = buttons(ui, &["Übernehmen", "Als .kicad_mod …", "Abbrechen"]);
+                hit = buttons(ui, "Als .kicad_mod …");
             });
             match hit {
                 Some(0) | Some(1) if ed.name.trim().is_empty() => {
@@ -532,12 +530,11 @@ impl App {
                 }
                 Some(1) => {
                     let f = ed.build();
-                    if let Some(path) = rfd::FileDialog::new().set_title("Footprint speichern").set_file_name(format!("{}.kicad_mod", ed.name.trim())).add_filter("KiCad-Footprint", &["kicad_mod"]).save_file() {
-                        match std::fs::write(&path, kicad::write_footprint_file(&f)) {
-                            Ok(()) => self.say(format!("Gespeichert: {}", path.display()), MsgKind::Success),
-                            Err(e) => self.say(format!("Speichern fehlgeschlagen: {}", e), MsgKind::Error),
-                        }
-                    }
+                    let text = kicad::write_footprint_file(&f);
+                    self.pick(super::creo::PickMode::Save, "Footprint speichern", "KiCad-Footprint (.kicad_mod)", &["kicad_mod"], None, &format!("{}.kicad_mod", ed.name.trim()), move |app, path| match std::fs::write(&path, text) {
+                        Ok(()) => app.say(format!("Gespeichert: {}", path.display()), MsgKind::Success),
+                        Err(e) => app.say(format!("Speichern fehlgeschlagen: {}", e), MsgKind::Error),
+                    });
                     self.pcb.fp_ed = Some(ed);
                 }
                 Some(_) => self.pcb.fp_ed = None,

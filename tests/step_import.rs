@@ -199,7 +199,7 @@ fn opening_a_step_file_creates_a_part_with_an_import_feature() {
 #[test]
 fn creo_files_are_recognised() {
     use freo::app::creo::{is_creo_file, read_creo_header};
-    assert!(is_creo_file("bad-organizer-1.prt") && is_creo_file("x.prt.12") && is_creo_file("TOP.ASM.3") && !is_creo_file("x.pfprt"));
+    assert!(is_creo_file("bad-organizer-1.prt") && is_creo_file("x.prt.12") && is_creo_file("TOP.ASM.3") && !is_creo_file("x.swprt"));
     let dir = std::env::temp_dir().join("freo_step_import");
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join("halter.prt.2");
@@ -218,7 +218,7 @@ fn creo_files_are_recognised() {
 fn creo_files_show_up_where_parts_are_opened() {
     use freo::app::creo::{is_creo_kind, OpenKind};
     // Oeffnen Part / Importieren list Creo files too (with version numbers)
-    for n in ["halter.prt", "HALTER.PRT.3", "x.pfprt"] {
+    for n in ["halter.prt", "HALTER.PRT.3", "x.swprt"] {
         assert!(OpenKind::Part.accepts(n), "{}", n);
     }
     assert!(!OpenKind::Part.accepts("baugruppe.asm"));

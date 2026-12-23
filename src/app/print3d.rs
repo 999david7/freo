@@ -20,6 +20,9 @@ use glam::{DMat3, DVec3};
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 
+#[path = "print_advanced.rs"]
+mod print_advanced;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ColorMode {
     Realistic,
@@ -31,10 +34,14 @@ pub enum ColorMode {
     Fan,
     Temp,
     LayerTime,
+    /// nozzle height of the move's end (non-planar paths)
+    NozzleZ,
+    /// extruder (multi-material)
+    Tool,
 }
 
 impl ColorMode {
-    pub const ALL: [ColorMode; 9] = [
+    pub const ALL: [ColorMode; 11] = [
         ColorMode::Realistic,
         ColorMode::Feature,
         ColorMode::Speed,
@@ -44,6 +51,8 @@ impl ColorMode {
         ColorMode::Fan,
         ColorMode::Temp,
         ColorMode::LayerTime,
+        ColorMode::NozzleZ,
+        ColorMode::Tool,
     ];
     pub fn name(&self) -> &'static str {
         match self {
@@ -56,6 +65,8 @@ impl ColorMode {
             ColorMode::Fan => "Lüfter",
             ColorMode::Temp => "Temperatur",
             ColorMode::LayerTime => "Schichtzeit",
+            ColorMode::NozzleZ => "Düsenhöhe",
+            ColorMode::Tool => "Werkzeug",
         }
     }
     fn unit(&self) -> &'static str {
@@ -66,6 +77,7 @@ impl ColorMode {
             ColorMode::Fan => "%",
             ColorMode::Temp => "°C",
             ColorMode::LayerTime => "s",
+            ColorMode::NozzleZ => "mm",
             _ => "",
         }
     }
@@ -142,6 +154,8 @@ pub struct PrintUi {
     pub settings: Settings,
     pub quality: usize,
     pub placement: Placement,
+    /// Neu ▸ Slicer: name of the print project and the part it is for
+    pub project: Option<(String, String)>,
     /// further parts printed together with the open one
     pub plate: Vec<PlateItem>,
     /// a calibration print replaces everything on the plate while it is chosen
@@ -164,8 +178,7 @@ pub struct PrintUi {
     pub in_printer: bool,
     pub hidden: HashSet<Role>,
     pub camera: Camera,
-    cam_init: bool,
-    active: bool,
+    pub(super) cam_init: bool,
     pub panel_tab: usize,
     pub printer_dlg: Option<PrinterDlg>,
     pub stats_open: bool,
@@ -228,6 +241,7 @@ impl Default for PrintUi {
             settings,
             quality: 3,
             placement: Placement::default(),
+            project: None,
             plate: vec![],
             calib_item: None,
             calib_pick: 0,
@@ -247,7 +261,6 @@ impl Default for PrintUi {
             hidden: HashSet::new(),
             camera: Camera::default(),
             cam_init: false,
-            active: false,
             panel_tab: 0,
             printer_dlg: None,
             stats_open: false,
@@ -359,11 +372,11 @@ fn push_model(out: &mut Vec<f32>, src: &[f32], at: [f64; 2], k: f64, no_top: boo
     const S: usize = print_models::STRIDE;
     out.reserve(src.len());
     let (ox, oy, k) = (at[0] as f32, at[1] as f32, k as f32);
-    for t in src.chunks_exact(3 * S) {
+    for t in src.as_chunks::<{ 3 * S }>().0 {
         if no_top && (0..3).all(|i| t[i * S + 2] > -0.03) {
             continue;
         }
-        for v in t.chunks_exact(S) {
+        for v in t.as_chunks::<S>().0 {
             let (x, y, z) = (v[0] * k + ox, v[1] * k + oy, v[2]);
             let (mut nx, mut ny, nz) = (v[3], v[4], v[5]);
             if k != 1.0 {
@@ -594,6 +607,8 @@ fn value(mode: ColorMode, m: &gcode::Move, r: &Ready) -> f32 {
         ColorMode::Fan => m.fan * 100.0,
         ColorMode::Temp => m.temp,
         ColorMode::LayerTime => r.sliced.out.stats.layer_time.get(m.layer as usize).copied().unwrap_or(0.0) as f32,
+        ColorMode::NozzleZ => m.b[2],
+        ColorMode::Tool => m.tool as f32,
         _ => 0.0,
     }
 }
@@ -833,7 +848,7 @@ fn flag(ui: &mut egui::Ui, label: &str, v: &mut bool) -> bool {
         ui.add_space(42.0);
         let (r, resp) = ui.allocate_exact_size(vec2(36.0, 20.0), Sense::click());
         let t = ui.ctx().animate_bool(resp.id, *v);
-        let on = Color32::from_rgb(70, 150, 40);
+        let on = super::themes::accent();
         let off = Color32::from_rgb(196, 201, 206);
         let col = Color32::from_rgb(
             (off.r() as f32 + (on.r() as f32 - off.r() as f32) * t) as u8,
@@ -1001,7 +1016,12 @@ impl App {
 
     /// Adds parts (SolidWork parts or STL) to the print plate and arranges everything.
     pub fn print_plate_add(&mut self) {
-        let Some(paths) = rfd::FileDialog::new().set_title("Teile zum Druckbett hinzufügen").set_directory(self.work_dir()).add_filter("Teile", &["pfprt", "stl"]).pick_files() else { return };
+        let dir = self.work_dir();
+        self.pick(super::creo::PickMode::Open, "Teil zum Druckbett hinzufügen", "Teile (.swprt, .pfprt, .stl)", &["swprt", "pfprt", "stl"], Some(dir), "", |app, p| app.print_plate_add_paths(vec![p]));
+    }
+
+    /// Adds these parts to the print plate and arranges everything.
+    pub fn print_plate_add_paths(&mut self, paths: Vec<std::path::PathBuf>) {
         let mut added = 0;
         for path in paths {
             let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
@@ -1245,28 +1265,10 @@ impl App {
         }
     }
 
-    /// Every frame: camera swap when entering/leaving the tab, collecting a finished job.
+    /// Every frame: collecting a finished job (also while another tab is shown).
     pub fn print_tick(&mut self, ctx: &egui::Context) {
-        // choosing any tab leaves the slicer
-        if self.print.open && self.tab != Tab::Print {
-            self.print_cancel();
-            self.print.open = false;
-            self.print.lay_flat_pick = false;
-        }
-        let here = self.tab == Tab::Print;
-        if here && !self.print.active {
-            std::mem::swap(&mut self.camera, &mut self.print.camera);
-            self.print.active = true;
-            if !self.print.cam_init {
-                self.camera = Camera::default();
-                self.fit_pending = true;
-                self.print.cam_init = true;
-            }
-        } else if !here && self.print.active {
-            std::mem::swap(&mut self.camera, &mut self.print.camera);
-            self.print.active = false;
-            self.fit_pending = false;
-        }
+        // choosing any tab leaves the slicer (see appswitch)
+        self.leave_tools();
         let done = self.print.job.as_ref().and_then(|j| j.out.lock().ok().and_then(|mut g| g.take()));
         if let Some(res) = done {
             let key = self.print.job.take().map(|j| j.key).unwrap_or(0);
@@ -1454,7 +1456,7 @@ impl App {
     pub fn manufacture_group(&mut self, ui: &mut egui::Ui) {
         let free = self.editor.is_none() && self.sketch.is_none() && !self.placing();
         group(ui, "Fertigung", |ui| {
-            if large(ui, Icon::FabAssembler, "Assembler", !self.busy() && self.drw.is_none() && self.idea.is_none(), false)
+            if large(ui, Icon::FabAssembler, "Assembler", !self.busy() && self.drw.is_none() && !self.page_open(), false)
                 .on_hover_text("Baugruppe mit Teilen, Schrauben und bestückten Leiterplatten zusammenbauen")
                 .clicked()
             {
@@ -1488,8 +1490,29 @@ impl App {
     }
 
     pub fn print_open(&mut self) {
+        if !self.enter_tool(Tab::Print) {
+            return;
+        }
         self.print.open = true;
-        self.tab = Tab::Print;
+    }
+
+    /// Neu ▸ Slicer: an empty plate with only the open part. Printer, filament and quality stay.
+    pub fn print_new_project(&mut self, name: &str) {
+        self.print_cancel();
+        self.print.job = None;
+        self.print.placement = Placement::default();
+        self.print.plate.clear();
+        self.print.calib_item = None;
+        self.print.settings.calibration = None;
+        self.print.settings.events.clear();
+        self.print.settings.process.paint.clear();
+        self.print.ready = None;
+        self.print.preview = false;
+        self.print.error = None;
+        self.print.colors = None;
+        self.print.scene = None;
+        self.print.cam_init = false;
+        self.print.project = Some((name.to_string(), self.data.name.clone()));
     }
 
     pub fn print_close(&mut self) {
@@ -1497,7 +1520,8 @@ impl App {
         self.print.open = false;
         self.print.lay_flat_pick = false;
         self.print.paint_tool = None;
-        self.tab = Tab::Tools;
+        self.tab = self.tool_back_tab(Tab::Tools);
+        self.leave_tools();
     }
 
     pub fn print_ribbon(&mut self, ui: &mut egui::Ui) {
@@ -1668,9 +1692,22 @@ impl App {
                 self.print.settings.process.support = on;
             }
             stack(ui, |ui| {
-                let mut tree = self.print.settings.process.support_style == SupportStyle::Tree;
-                if super::dlgkit::chk(ui, &mut tree, "Baumstützen", !busy && on) {
-                    self.print.settings.process.support_style = if tree { SupportStyle::Tree } else { SupportStyle::Grid };
+                let cur = self.print.settings.process.support_style;
+                let mut style = cur;
+                ui.add_enabled_ui(!busy && on, |ui| {
+                    dlgkit::list("pr_rib_sstyle")
+                        .width(130.0)
+                        .selected_text(cur.name())
+                        .show_ui(ui, |ui| {
+                            for st in SupportStyle::ALL {
+                                ui.selectable_value(&mut style, st, st.name()).on_hover_text(st.hint());
+                            }
+                        })
+                        .response
+                        .on_hover_text(cur.hint());
+                });
+                if style != cur {
+                    self.print.settings.process.support_style = style;
                 }
                 let mut bp = self.print.settings.process.support_build_plate_only;
                 if super::dlgkit::chk(ui, &mut bp, "Nur auf dem Druckbett", !busy && on) {
@@ -1736,7 +1773,7 @@ impl App {
             if let Some(c) = &calib {
                 stack(ui, |ui| {
                     let mut pick = self.print.calib_pick.min(c.bands as usize - 1);
-                    egui::ComboBox::from_id_salt("calib_band").width(130.0).selected_text(format!("Band {}: {}", pick + 1, c.label(pick))).show_ui(ui, |ui| {
+                    dlgkit::list("calib_band").width(130.0).selected_text(format!("Band {}: {}", pick + 1, c.label(pick))).show_ui(ui, |ui| {
                         for b in 0..c.bands as usize {
                             ui.selectable_value(&mut pick, b, format!("Band {} (von unten): {}", b + 1, c.label(b)));
                         }
@@ -1842,6 +1879,8 @@ impl App {
             });
         });
 
+        let can_save = !self.print.busy();
+        self.tool_file_group(ui, crate::filetypes::SLICE, can_save);
         // ---- Schließen
         group(ui, "Schließen", |ui| {
             if large(ui, Icon::Close, "Slicer
@@ -1859,11 +1898,11 @@ schließen", true, false).on_hover_text("Zurück zu Werkzeuge").clicked() {
         }
         let s = &r.settings;
         let name = self.print_file_name(s);
-        let Some(path) = rfd::FileDialog::new().set_title("G-Code exportieren").set_directory(self.work_dir()).set_file_name(&name).add_filter("G-Code", &["gcode"]).save_file() else { return };
-        match std::fs::write(&path, r.sliced.out.gcode.as_bytes()) {
-            Ok(()) => self.say(format!("G-Code gespeichert: {}", path.display()), MsgKind::Success),
-            Err(e) => self.say(format!("G-Code konnte nicht gespeichert werden: {}", e), MsgKind::Error),
-        }
+        let dir = self.work_dir();
+        self.pick(super::creo::PickMode::Save, "G-Code exportieren", "G-Code (.gcode)", &["gcode"], Some(dir), &name, move |app, path| match std::fs::write(&path, r.sliced.out.gcode.as_bytes()) {
+            Ok(()) => app.say(format!("G-Code gespeichert: {}", path.display()), MsgKind::Success),
+            Err(e) => app.say(format!("G-Code konnte nicht gespeichert werden: {}", e), MsgKind::Error),
+        });
     }
 
     // ------------------------------------------------------------------ settings panel
@@ -1921,7 +1960,7 @@ schließen", true, false).on_hover_text("Zurück zu Werkzeuge").clicked() {
         }
         search_group("Filament");
         self.print_temps(ui);
-        for (k, name) in TAB_NAMES.iter().enumerate().take(7) {
+        for (k, name) in TAB_NAMES.iter().enumerate().take(EVENTS_TAB) {
             search_group(name);
             self.print_tab(ui, k);
         }
@@ -1935,7 +1974,7 @@ schließen", true, false).on_hover_text("Zurück zu Werkzeuge").clicked() {
                 ui.add_space(ROW_PAD);
                 if ui.link("Pausen und Filamentwechsel an Schichten einfügen …").clicked() {
                     self.print.search.clear();
-                    self.print.panel_tab = 7;
+                    self.print.panel_tab = EVENTS_TAB;
                 }
             });
         }
@@ -2061,12 +2100,14 @@ schließen", true, false).on_hover_text("Zurück zu Werkzeuge").clicked() {
         // tabs: a segmented control, two even rows
         ui.horizontal(|ui| {
             indent(ui);
-            let (area, _) = ui.allocate_exact_size(vec2(full + 12.0 - 12.0, 60.0), Sense::hover());
+            let cols = 3;
+            let rows = TAB_NAMES.len().div_ceil(cols);
+            let (area, _) = ui.allocate_exact_size(vec2(full + 12.0 - 12.0, 30.0 * rows as f32), Sense::hover());
             let p = ui.painter().clone();
             p.rect_filled(area, 6.0, Color32::from_rgb(234, 237, 240));
-            let cw = area.width() / 4.0;
+            let cw = area.width() / cols as f32;
             for (k, t) in TAB_NAMES.iter().enumerate() {
-                let (row_i, col) = (k / 4, k % 4);
+                let (row_i, col) = (k / cols, k % cols);
                 let cell = Rect::from_min_size(pos2(area.left() + col as f32 * cw, area.top() + row_i as f32 * 30.0), vec2(cw, 30.0)).shrink(2.0);
                 let resp = ui.interact(cell, ui.id().with(("pr_tab", k)), Sense::click());
                 let sel = self.print.panel_tab == k;
@@ -2080,7 +2121,7 @@ schließen", true, false).on_hover_text("Zurück zu Werkzeuge").clicked() {
                 let tw = g.size().x;
                 p.with_clip_rect(cell.shrink(2.0)).galley(pos2(cell.center().x - tw.min(cell.width() - 4.0) / 2.0, cell.center().y - g.size().y / 2.0), g, TEXT);
                 if sel {
-                    p.line_segment([pos2(cell.center().x - 10.0, cell.bottom() - 2.0), pos2(cell.center().x + 10.0, cell.bottom() - 2.0)], Stroke::new(2.0_f32, ACCENT));
+                    p.line_segment([pos2(cell.center().x - 10.0, cell.bottom() - 2.0), pos2(cell.center().x + 10.0, cell.bottom() - 2.0)], Stroke::new(2.0_f32, super::themes::accent()));
                 }
                 if resp.clicked() {
                     self.print.panel_tab = k;
@@ -2206,10 +2247,17 @@ schließen", true, false).on_hover_text("Zurück zu Werkzeuge").clicked() {
                 num(ui, "Schnittstellen-Abstand", &mut q.interface_spacing, 0.1, 5.0, "mm", 2);
                 flag(ui, "Kleine Überhänge weglassen", &mut q.support_remove_small);
                 pick(ui, "pr_sstyle", "Art", &mut q.support_style, &SupportStyle::ALL, |x| x.name());
+                note(ui, q.support_style.hint());
+                if !q.support_style.branched() {
+                    pick(ui, "pr_spattern", "Muster", &mut q.support_pattern, &SupportPattern::ALL, |x| x.name());
+                }
+                if q.support_style == SupportStyle::Pillars {
+                    num(ui, "Säulenbreite", &mut q.support_pillar_size, 1.0, 15.0, "mm", 1);
+                }
                 section(ui, "Intelligente Stützen");
                 flag(ui, "Brücken ohne Stützen drucken", &mut q.support_smart_bridges);
                 num(ui, "Längste Brücke", &mut q.bridge_max, 0.0, 100.0, "mm", 1);
-                if q.support_style == SupportStyle::Tree {
+                if q.support_style.is_tree() {
                     section(ui, "Baumstützen");
                     num(ui, "Astneigung", &mut q.tree_angle, 5.0, 75.0, "°", 0);
                     num(ui, "Spitzendurchmesser", &mut q.tree_tip_diameter, 0.4, 5.0, "mm", 2);
@@ -2250,7 +2298,11 @@ schließen", true, false).on_hover_text("Zurück zu Werkzeuge").clicked() {
                 num(ui, "Preis", &mut f.cost, 0.0, 1000.0, "€/kg", 2);
                 num(ui, "Durchmesser", &mut f.diameter, 1.0, 3.5, "mm", 2);
             }
-            7 => self.print_events_panel(ui),
+            7 => {
+                self.print_advanced_tab(ui);
+                self.print_advanced_report(ui);
+            }
+            8 => self.print_events_panel(ui),
             _ => {
                 section(ui, "Brücken");
                 pct(ui, "Brückenfluss", &mut q.bridge_flow, 0.5, 1.5);
@@ -2318,7 +2370,7 @@ schließen", true, false).on_hover_text("Zurück zu Werkzeuge").clicked() {
             // downloaded models, newest first
             for f in self.print.web_files.iter().rev().take(4) {
                 let n = f.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                let b = egui::Button::new(egui::RichText::new(format!("⬇ {}", short(&n, 22))).size(12.5)).fill(Color32::from_rgb(222, 240, 214));
+                let b = egui::Button::new(egui::RichText::new(format!("⬇ {}", short(&n, 22))).size(12.5)).fill(super::themes::tint(Color32::from_rgb(222, 240, 214)));
                 if ui.add(b).on_hover_text(format!("{} laden und slicen", n)).clicked() {
                     import = Some(f.clone());
                 }
@@ -2339,7 +2391,7 @@ schließen", true, false).on_hover_text("Zurück zu Werkzeuge").clicked() {
     /// Every frame (from `update`, which has the window): creates, places or hides the web view
     /// and picks up finished downloads.
     pub fn print_web_sync(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        let want = self.print.web_open && self.tab == Tab::Print && !self.creo.home && self.idea.is_none() && !self.drawing_active();
+        let want = self.print.web_open && self.tab == Tab::Print && !self.creo.home && !self.page_open() && !self.drawing_active();
         if want && self.print.web.is_none() {
             let dir = self.work_dir.join("Printables");
             // FREO_WEB_URL: another start page (tests of the download path)
@@ -2393,9 +2445,11 @@ schließen", true, false).on_hover_text("Zurück zu Werkzeuge").clicked() {
 
     /// Opens a downloaded model as the part, back on the build plate, and slices it.
     pub fn print_import_model(&mut self, path: &std::path::Path) {
-        if !self.confirm_discard() {
-            return;
-        }
+        let path = path.to_path_buf();
+        self.discard_then(move |app| app.print_take_model(&path));
+    }
+
+    fn print_take_model(&mut self, path: &std::path::Path) {
         self.open_neutral(path);
         if self.data.features.is_empty() {
             return;
@@ -2841,35 +2895,11 @@ schließen", true, false).on_hover_text("Zurück zu Werkzeuge").clicked() {
         }
         self.camera.depth = bb.diagonal() * 10.0 + 1000.0;
         // ---- navigation, as in the model window ----
-        let (scroll, zoom, mods, pointer) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers, i.pointer.clone()));
+        let (mods, pointer) = ui.input(|i| (i.modifiers, i.pointer.clone()));
         let hover = resp.hover_pos();
         let local = |p: Pos2| (p.x - rect.min.x, p.y - rect.min.y);
         let over_slider = hover.is_some_and(|h| h.x > rect.right() - 90.0 || h.y > rect.bottom() - 70.0) && self.print.preview;
-        if let Some(hp) = hover {
-            if zoom != 1.0 {
-                self.camera.zoom_at(1.0 / zoom as f64, local(hp), size);
-            }
-            if (scroll.y != 0.0 || scroll.x != 0.0) && !over_slider {
-                if mods.shift {
-                    self.camera.pan(-scroll.x, -scroll.y, size.1);
-                } else if mods.alt {
-                    self.camera.orbit(-scroll.x, -scroll.y);
-                } else {
-                    self.camera.zoom_at((-scroll.y as f64 * 0.0025).exp(), local(hp), size);
-                }
-            }
-        }
-        let delta = pointer.delta();
-        let orbit_btn = pointer.middle_down() || pointer.secondary_down() || (pointer.primary_down() && mods.alt);
-        if resp.dragged() && orbit_btn && (delta.x != 0.0 || delta.y != 0.0) {
-            if mods.shift {
-                self.camera.pan(delta.x, delta.y, size.1);
-            } else if mods.ctrl {
-                self.camera.zoom_at((delta.y as f64 * 0.01).exp(), (size.0 / 2.0, size.1 / 2.0), size);
-            } else {
-                self.camera.orbit(delta.x, delta.y);
-            }
-        }
+        navinput::read(ui, &resp, navinput::View::Space { left: false }, !over_slider).apply(&mut self.camera, rect);
         // ---- the part: pick, drag over the bed, lay flat on a face ----
         let preview = self.print.preview && self.print.ready.is_some();
         let busy = self.print.busy();
@@ -3078,7 +3108,7 @@ schließen", true, false).on_hover_text("Zurück zu Werkzeuge").clicked() {
             painter.rect_stroke(r, 3.0, Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
             let bar = Rect::from_min_size(r.min + vec2(10.0, 22.0), vec2(340.0, 5.0));
             painter.rect_filled(bar, 2.0, Color32::from_rgb(220, 224, 228));
-            painter.rect_filled(Rect::from_min_size(bar.min, vec2(340.0 * k, 5.0)), 2.0, FILE_GREEN);
+            painter.rect_filled(Rect::from_min_size(bar.min, vec2(340.0 * k, 5.0)), 2.0, super::themes::file_tab());
             painter.text(r.min + vec2(10.0, 4.0), Align2::LEFT_TOP, format!("Slicen … {} ({:.0} %)", stage, k * 100.0), FontId::proportional(12.5), TEXT);
         }
         if !self.print_fresh() && self.print.ready.is_some() && preview {
@@ -3139,7 +3169,7 @@ schließen", true, false).on_hover_text("Zurück zu Werkzeuge").clicked() {
         let p = ui.painter_at(rect);
         let ly = |l: usize| y1 - (y1 - y0) * if nl > 1 { l as f32 / (nl - 1) as f32 } else { 1.0 };
         p.rect_filled(track, 3.0, Color32::from_rgb(214, 218, 222));
-        p.rect_filled(Rect::from_min_max(pos2(x - 3.0, ly(self.print.layer_hi)), pos2(x + 3.0, ly(self.print.layer_lo))), 3.0, ACCENT);
+        p.rect_filled(Rect::from_min_max(pos2(x - 3.0, ly(self.print.layer_hi)), pos2(x + 3.0, ly(self.print.layer_lo))), 3.0, super::themes::accent());
         // pauses and filament changes beside the track
         for e in &self.print.settings.events {
             if e.layer < nl {
@@ -3181,7 +3211,7 @@ schließen", true, false).on_hover_text("Zurück zu Werkzeuge").clicked() {
             }
             ui.separator();
             if ui.button("Pausen & Filamentwechsel verwalten …").clicked() {
-                self.print.panel_tab = 7;
+                self.print.panel_tab = EVENTS_TAB;
                 if self.print.ev_layers.trim().is_empty() && hi_now > 0 {
                     self.print.ev_layers = (hi_now + 1).to_string();
                 }
@@ -3221,7 +3251,7 @@ schließen", true, false).on_hover_text("Zurück zu Werkzeuge").clicked() {
         for (l, top) in [(self.print.layer_hi, true), (self.print.layer_lo, false)] {
             let y = ly(l);
             let c = pos2(x, y);
-            p.circle(c, 7.0, Color32::WHITE, Stroke::new(2.0_f32, ACCENT));
+            p.circle(c, 7.0, Color32::WHITE, Stroke::new(2.0_f32, super::themes::accent()));
             let z = plan.layers[l].z;
             let label = format!("{}\n{:.2}", l + 1, z);
             let g = p.layout(label, FontId::proportional(11.5), TEXT, 60.0);
@@ -3242,7 +3272,7 @@ schließen", true, false).on_hover_text("Zurück zu Werkzeuge").clicked() {
         p.rect_filled(Rect::from_min_max(pos2(x0, y - 3.0), pos2(x1, y + 3.0)), 3.0, Color32::from_rgb(214, 218, 222));
         let cut = self.print.cut.min(n);
         let cx = x0 + (x1 - x0) * cut as f32 / n as f32;
-        p.rect_filled(Rect::from_min_max(pos2(x0, y - 3.0), pos2(cx, y + 3.0)), 3.0, ACCENT);
+        p.rect_filled(Rect::from_min_max(pos2(x0, y - 3.0), pos2(cx, y + 3.0)), 3.0, super::themes::accent());
         let id = ui.id().with("pr_move_slider");
         let mr = ui.interact(Rect::from_min_max(pos2(x0 - 10.0, y - 14.0), pos2(x1 + 10.0, y + 14.0)), id, Sense::click_and_drag());
         if mr.dragged() || mr.clicked() {
@@ -3251,7 +3281,7 @@ schließen", true, false).on_hover_text("Zurück zu Werkzeuge").clicked() {
                 self.print.cut = if k >= n { usize::MAX } else { k };
             }
         }
-        p.circle(pos2(cx, y), 7.0, Color32::WHITE, Stroke::new(2.0_f32, ACCENT));
+        p.circle(pos2(cx, y), 7.0, Color32::WHITE, Stroke::new(2.0_f32, super::themes::accent()));
         // what the slider stands on
         let out = &r.sliced.out;
         let hi = self.print.layer_hi.min(nl - 1);
@@ -3398,9 +3428,9 @@ schließen", true, false).on_hover_text("Zurück zu Werkzeuge").clicked() {
         };
         let st = &r.sliced.out.stats;
         let f = &r.settings.filament;
-        let open = super::dlgkit::cwin(ctx, "pr_stats", "Druckstatistik", false, pos2(420.0, 200.0), 460.0, |ui| {
+        let open = super::dlgkit::cwin(ctx, "pr_stats", "Druckstatistik", pos2(420.0, 200.0), 460.0, |ui| {
             super::dlgkit::pad(ui, 10.0, |ui| {
-                egui::Grid::new("pr_stats_grid").striped(true).num_columns(4).spacing(vec2(18.0, 6.0)).show(ui, |ui| {
+                egui::Grid::new("pr_stats_grid").min_row_height(20.0).striped(true).num_columns(4).spacing(vec2(18.0, 6.0)).show(ui, |ui| {
                     for h in ["Linientyp", "Zeit", "Anteil", "Filament"] {
                         ui.label(egui::RichText::new(h).size(12.5).color(DIM_TEXT));
                     }
@@ -3452,7 +3482,7 @@ schließen", true, false).on_hover_text("Zurück zu Werkzeuge").clicked() {
         let mut apply = false;
         let mut save_own = false;
         let all: Vec<Printer> = self.print.user_printers.iter().cloned().chain(printers::all_printers()).collect();
-        let open = super::dlgkit::cwin(ctx, "pr_printer_dlg", "Drucker", false, pos2(300.0, 140.0), 860.0, |ui| {
+        let open = super::dlgkit::cwin(ctx, "pr_printer_dlg", "Drucker", pos2(300.0, 140.0), 860.0, |ui| {
             super::dlgkit::pad(ui, 10.0, |ui| {
                 ui.horizontal_top(|ui| {
                     // list
@@ -3537,6 +3567,7 @@ schließen", true, false).on_hover_text("Zurück zu Werkzeuge").clicked() {
                             num(ui, "Eckengeschwindigkeit", &mut p.corner_velocity, 0.5, 50.0, "mm/s", 1);
                             num(ui, "Max. Z-Geschwindigkeit", &mut p.max_z_speed, 1.0, 1000.0, "mm/s", 0);
                             flag(ui, "Maschinengrenzen in den G-Code schreiben", &mut p.emit_limits);
+                            print_advanced::caps_section(ui, &mut p.caps);
                             let mut th = p.thumbnail > 0;
                             if flag(ui, "Vorschaubild in den G-Code (300 × 300)", &mut th) {
                                 p.thumbnail = if th { 300 } else { 0 };
@@ -3566,20 +3597,12 @@ schließen", true, false).on_hover_text("Zurück zu Werkzeuge").clicked() {
                         });
                     });
                 });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if super::dlgkit::btn(ui, "Als eigenen Drucker speichern", 220.0, 0) {
-                        save_own = true;
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if super::dlgkit::btn(ui, "Abbrechen", 100.0, 0) {
-                            keep = false;
-                        }
-                        if super::dlgkit::btn(ui, "OK", 100.0, 1) {
-                            apply = true;
-                        }
-                    });
-                });
+                match super::dlgkit::footer(ui, &[("Als eigenen Drucker speichern", true)], &[("OK", true), ("Abbrechen", true)]) {
+                    Some("Als eigenen Drucker speichern") => save_own = true,
+                    Some("OK") => apply = true,
+                    Some("Abbrechen") => keep = false,
+                    _ => {}
+                }
             });
         });
         if save_own {
@@ -3621,7 +3644,7 @@ schließen", true, false).on_hover_text("Zurück zu Werkzeuge").clicked() {
         let fresh = self.print_fresh();
         let bambu = self.print.settings.printer.flavor == Flavor::Bambu;
         let status = self.print.net_status.clone();
-        let open = super::dlgkit::cwin(ctx, "pr_net", "Netzwerkdrucker", false, pos2(460.0, 160.0), 470.0, |ui| {
+        let open = super::dlgkit::cwin(ctx, "pr_net", "Netzwerkdrucker", pos2(460.0, 160.0), 470.0, |ui| {
             super::dlgkit::pad(ui, 10.0, |ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
                 let names: Vec<&str> = HostKind::ALL.iter().map(|k| k.name()).collect();
@@ -3636,17 +3659,22 @@ schließen", true, false).on_hover_text("Zurück zu Werkzeuge").clicked() {
                     egui::RichText::new(match c.kind {
                         HostKind::Moonraker => "z. B. 192.168.1.50 (Mainsail/Fluidd) oder 192.168.1.50:7125 (Moonraker direkt)",
                         HostKind::OctoPrint => "z. B. octopi.local oder 192.168.1.20/octoprint",
-                        HostKind::Duet => "z. B. duet3.local",
+                        HostKind::Duet => "z. B. duet3.local (https://… für Drucker hinter einem TLS-Proxy)",
+                        HostKind::Bambu => "IP-Adresse des Druckers, z. B. 192.168.1.40 (LAN-Modus einschalten)",
                     })
                     .size(11.5)
                     .color(DIM_TEXT),
                 );
                 super::dlgkit::lbl(ui, c.kind.key_label());
-                ui.add_enabled(!busy, egui::TextEdit::singleline(&mut c.key).password(true).desired_width(440.0));
+                ui.add_enabled(!busy, dlgkit::edit(&mut c.key).password(true).desired_width(440.0));
+                if c.kind == HostKind::Bambu {
+                    super::dlgkit::lbl(ui, "Seriennummer (Drucker ▸ Einstellungen ▸ Gerät)");
+                    super::dlgkit::field(ui, &mut c.serial, 440.0, !busy);
+                }
                 super::dlgkit::chk(ui, &mut c.start, "Druck nach dem Hochladen sofort starten", !busy);
-                if bambu {
+                if bambu && c.kind != HostKind::Bambu {
                     ui.label(
-                        egui::RichText::new("Bambu-Drucker sprechen nur verschlüsseltes FTPS/MQTT und werden hier nicht unterstützt – G-Code exportieren und mit Bambu Studio senden.")
+                        egui::RichText::new("Für Bambu-Drucker oben „Bambu Lab (LAN-Modus)“ wählen: Upload per FTPS, Druckstart per MQTT.")
                             .size(12.0)
                             .color(Color32::from_rgb(200, 120, 0)),
                     );
@@ -3656,7 +3684,7 @@ schließen", true, false).on_hover_text("Zurück zu Werkzeuge").clicked() {
                     if super::dlgkit::btn(ui, "Verbindung testen", 150.0, if busy || c.host.trim().is_empty() { 2 } else { 0 }) && !busy {
                         test = true;
                     }
-                    let ok = fresh && !busy && !bambu && !c.host.trim().is_empty();
+                    let ok = fresh && !busy && (!bambu || c.kind == HostKind::Bambu) && !c.host.trim().is_empty();
                     if super::dlgkit::btn(ui, if c.start { "Senden und drucken" } else { "Nur hochladen" }, 170.0, if ok { 1 } else { 2 }) && ok {
                         send = true;
                     }
@@ -3706,7 +3734,7 @@ schließen", true, false).on_hover_text("Zurück zu Werkzeuge").clicked() {
         let mut test_send = false;
         let offs = zoffset::test_offsets(a.adjust);
         let mut copied: Option<String> = None;
-        let open = super::dlgkit::cwin(ctx, "pr_zoff", "Z-Offset-Assistent", false, pos2(380.0, 120.0), 600.0, |ui| {
+        let open = super::dlgkit::cwin(ctx, "pr_zoff", "Z-Offset-Assistent", pos2(380.0, 120.0), 600.0, |ui| {
             super::dlgkit::pad(ui, 6.0, |ui| {
                 let tall = (ui.ctx().screen_rect().height() - 220.0).clamp(300.0, 680.0);
                 egui::ScrollArea::vertical().max_height(tall).min_scrolled_height(tall).auto_shrink([false, true]).show(ui, |ui| {
@@ -3741,8 +3769,8 @@ schließen", true, false).on_hover_text("Zurück zu Werkzeuge").clicked() {
                         } else {
                             (format!("{} mm", de_mm(a.adjust)), if a.adjust < 0.0 { "Düse näher ans Bett" } else { "Düse weiter vom Bett weg" }.to_string())
                         };
-                        p.text(pos2(card.left() + 14.0, card.center().y), Align2::LEFT_CENTER, &big, FontId::proportional(22.0), ACCENT);
-                        let bw = p.layout_no_wrap(big.clone(), FontId::proportional(22.0), ACCENT).size().x;
+                        p.text(pos2(card.left() + 14.0, card.center().y), Align2::LEFT_CENTER, &big, FontId::proportional(22.0), super::themes::accent());
+                        let bw = p.layout_no_wrap(big.clone(), FontId::proportional(22.0), super::themes::accent()).size().x;
                         p.text(pos2(card.left() + 28.0 + bw, card.center().y - 8.0), Align2::LEFT_CENTER, &what, FontId::proportional(13.0), TEXT);
                         p.text(pos2(card.left() + 28.0 + bw, card.center().y + 9.0), Align2::LEFT_CENTER, "gegenüber dem für PLA eingestellten Offset", FontId::proportional(11.5), Color32::from_rgb(128, 134, 140));
                     }
@@ -3883,12 +3911,11 @@ schließen", true, false).on_hover_text("Zurück zu Werkzeuge").clicked() {
             let (_, g) = zoffset::test_print(&s, &offs);
             let name = format!("Z-Offset-Test_{}_{}.gcode", s.filament.material.code().replace(' ', ""), s.printer.model.replace(' ', ""));
             if test_save {
-                if let Some(path) = rfd::FileDialog::new().set_title("Z-Offset-Testdruck speichern").set_directory(self.work_dir()).set_file_name(&name).add_filter("G-Code", &["gcode"]).save_file() {
-                    match std::fs::write(&path, g.as_bytes()) {
-                        Ok(()) => self.say(format!("Z-Offset-Testdruck gespeichert: {}", path.display()), MsgKind::Success),
-                        Err(e) => self.say(format!("Testdruck konnte nicht gespeichert werden: {}", e), MsgKind::Error),
-                    }
-                }
+                let dir = self.work_dir();
+                self.pick(super::creo::PickMode::Save, "Z-Offset-Testdruck speichern", "G-Code (.gcode)", &["gcode"], Some(dir), &name, move |app, path| match std::fs::write(&path, g.as_bytes()) {
+                    Ok(()) => app.say(format!("Z-Offset-Testdruck gespeichert: {}", path.display()), MsgKind::Success),
+                    Err(e) => app.say(format!("Testdruck konnte nicht gespeichert werden: {}", e), MsgKind::Error),
+                });
             } else {
                 self.say("Drucker: sende den Z-Offset-Testdruck …", MsgKind::Info);
                 self.print_net(NetWhat::Send, move |c| network::send(c, &name, g.as_bytes()));
@@ -3922,7 +3949,9 @@ fn de_mm(v: f64) -> String {
     format!("{:+.2}", v).replace('.', ",").replace('-', "−")
 }
 
-const TAB_NAMES: [&str; 8] = ["Qualität", "Festigkeit", "Geschwindigkeit", "Stützen", "Haftung", "Kühlung", "Weiteres", "Pause/Wechsel"];
+const TAB_NAMES: [&str; 9] = ["Qualität", "Festigkeit", "Geschwindigkeit", "Stützen", "Haftung", "Kühlung", "Weiteres", "Erweitert", "Pause/Wechsel"];
+/// index of the "Pause/Wechsel" tab (not part of the settings search)
+const EVENTS_TAB: usize = 8;
 
 /// A colour swatch button (same size as the icon boxes) that opens the filament colours;
 /// the new colour when one was picked.
@@ -4045,7 +4074,12 @@ fn support_summary(r: &Ready) -> Option<String> {
     let rep = &r.sliced.plan.support;
     let q = &r.settings.process;
     let mut parts = vec![];
-    if q.support && rep.tips > 0 {
+    if q.support && rep.tips > 0 && q.support_style == SupportStyle::Pillars {
+        parts.push(format!("{} Säulen", rep.tips));
+        if rep.on_part > 0 {
+            parts.push(format!("{} davon stehen auf dem Teil", rep.on_part));
+        }
+    } else if q.support && rep.tips > 0 {
         parts.push(format!("{} Baumspitzen, zu {} Stämmen zusammengeführt", rep.tips, rep.on_bed + rep.on_part));
         if rep.on_part > 0 {
             parts.push(format!("{} davon stehen auf dem Teil", rep.on_part));
@@ -4077,7 +4111,7 @@ mod tests {
     #[test]
     fn beads_follow_moves() {
         let mut moves = vec![];
-        let mk = |a: [f32; 3], b: [f32; 3], kind: Kind| gcode::Move { a, b, kind, role: Role::OuterWall, width: 0.4, height: 0.2, speed: 50.0, fan: 0.0, temp: 200.0, e: 0.1, layer: 0, t: 0.0 };
+        let mk = |a: [f32; 3], b: [f32; 3], kind: Kind| gcode::Move { a, b, kind, role: Role::OuterWall, width: 0.4, height: 0.2, speed: 50.0, fan: 0.0, temp: 200.0, e: 0.1, layer: 0, t: 0.0, tool: 0 };
         moves.push(mk([0.0, 0.0, 0.2], [10.0, 0.0, 0.2], Kind::Extrude));
         moves.push(mk([10.0, 0.0, 0.2], [10.0, 10.0, 0.2], Kind::Extrude));
         moves.push(mk([10.0, 10.0, 0.2], [20.0, 20.0, 0.2], Kind::Travel));

@@ -3,7 +3,7 @@
 //! 2D drawing over into 3D (as a sketch of a new part, or as a part built from its views).
 
 use super::*;
-use crate::app::dlgkit::{self, btn, chk, combo, lbl, lbl_bold, lbl_dim};
+use crate::app::dlgkit::{self, chk, combo, lbl, lbl_bold, lbl_dim};
 use crate::app::icons::Icon;
 use crate::app::ribbon::{group, group_drop, group_menu, large, menu_item, small, stack};
 use crate::draft::{self, sheet, symbols};
@@ -99,7 +99,7 @@ impl App {
             ui.painter().rect_filled(tr, 2.0, fill);
             if on {
                 ui.painter().rect_stroke(tr, 2.0, Stroke::new(1.0_f32, BORDER), egui::StrokeKind::Inside);
-                ui.painter().line_segment([tr.left_bottom(), tr.right_bottom()], Stroke::new(2.0_f32, Color32::from_rgb(76, 160, 60)));
+                ui.painter().line_segment([tr.left_bottom(), tr.right_bottom()], Stroke::new(2.0_f32, super::themes::tint(Color32::from_rgb(76, 160, 60))));
             }
             ui.painter().text(tr.center(), Align2::CENTER_CENTER, label, font.clone(), TEXT);
             let resp = resp.on_hover_text(if key == "Model" { "Die Konstruktion im Maßstab 1:1" } else { "Blatt: Rechtsklick für Schriftfeld, Umbenennen, Löschen" });
@@ -211,11 +211,12 @@ impl App {
     pub(super) fn d2_extra_windows(&mut self, ctx: &egui::Context, at: egui::Pos2) {
         if let Some(mut d) = self.d2.sheet_dlg.clone() {
             let mut make = false;
-            let keep = dlgkit::cwin(ctx, "d2_sheet_new", "Neues Blatt", false, at + vec2(120.0, 50.0), 400.0, |ui| {
+            let mut cancel = false;
+            let keep = dlgkit::cwin(ctx, "d2_sheet_new", "Neues Blatt", at + vec2(120.0, 50.0), 400.0, |ui| {
                 dlgkit::pad(ui, 10.0, |ui| {
                     egui::Grid::new("d2_sheet_g").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                         lbl(ui, "Name");
-                        ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(220.0));
+                        ui.add(dlgkit::edit(&mut d.name).desired_width(220.0));
                         ui.end_row();
                         let papers: Vec<&str> = draft::PAPERS.iter().map(|s| s.0).collect();
                         lbl(ui, "Format");
@@ -241,21 +242,16 @@ impl App {
                             for (tag, v) in d.fields.iter_mut() {
                                 let label = sheet::FIELDS.iter().find(|f| f.0 == tag).map_or(tag.as_str(), |f| f.1);
                                 lbl(ui, label);
-                                ui.add(egui::TextEdit::singleline(v).desired_width(220.0));
+                                ui.add(dlgkit::edit(v).desired_width(220.0));
                                 ui.end_row();
                             }
                         });
                         lbl_dim(ui, "Maßstab, Format und Blatt füllt SolidWork aus.");
                     }
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if btn(ui, "Blatt anlegen", 130.0, 1) {
-                            make = true;
-                        }
-                    });
+                    (make, cancel) = dlgkit::ok_cancel(ui, "Blatt anlegen", true);
                 });
             });
-            self.d2.sheet_dlg = keep.then_some(d.clone());
+            self.d2.sheet_dlg = (keep && !cancel).then_some(d.clone());
             if make {
                 match self.d2_make_sheet(&d) {
                     Ok(scale) => {
@@ -267,30 +263,31 @@ impl App {
             }
         }
         if let Some(mut d) = self.d2.title_dlg.clone() {
-            let mut apply = false;
-            let keep = dlgkit::cwin(ctx, "d2_title", &format!("Blatt „{}“", d.layout), false, at + vec2(140.0, 70.0), 380.0, |ui| {
+            let (mut apply, mut cancel) = (false, false);
+            let keep = dlgkit::cwin(ctx, "d2_title", &format!("Blatt „{}“", d.layout), at + vec2(140.0, 70.0), 380.0, |ui| {
                 dlgkit::pad(ui, 10.0, |ui| {
                     egui::Grid::new("d2_title_g").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
                         lbl(ui, "Name des Blatts");
-                        ui.add(egui::TextEdit::singleline(&mut d.rename).desired_width(200.0));
+                        ui.add(dlgkit::edit(&mut d.rename).desired_width(200.0));
                         ui.end_row();
                         for (tag, v) in d.fields.iter_mut() {
                             let label = sheet::FIELDS.iter().find(|f| f.0 == tag).map_or(tag.as_str(), |f| f.1);
                             lbl(ui, label);
-                            ui.add(egui::TextEdit::singleline(v).desired_width(200.0));
+                            ui.add(dlgkit::edit(v).desired_width(200.0));
                             ui.end_row();
                         }
                     });
                     if d.handle.is_empty() {
                         lbl_dim(ui, "Dieses Blatt hat kein Schriftfeld.");
                     }
-                    ui.add_space(8.0);
-                    if btn(ui, "Übernehmen", 120.0, 1) {
-                        apply = true;
+                    match super::dlgkit::footer(ui, &[], &[("Übernehmen", true), ("Abbrechen", true)]) {
+                        Some("Übernehmen") => apply = true,
+                        Some(_) => cancel = true,
+                        None => {}
                     }
                 });
             });
-            self.d2.title_dlg = keep.then_some(d.clone());
+            self.d2.title_dlg = (keep && !cancel).then_some(d.clone());
             if apply {
                 if !d.handle.is_empty() {
                     if let Err(e) = sheet::set_title_fields(&mut self.d2.s, &d.handle, &d.fields) {
@@ -310,7 +307,8 @@ impl App {
             let dof = self.d2.s.doc().ok().and_then(|d| draft::constraints::dof(d, &[]).ok()).map(|r| (r.dof.map_or_else(|| "?".to_string(), |n| n.to_string()), format!("{:?}", r.status).to_lowercase()));
             let mut set: Option<(String, String)> = None;
             let mut add = false;
-            let keep = dlgkit::cwin(ctx, "d2_params", "Parameter", false, at + vec2(160.0, 80.0), 440.0, |ui| {
+            let mut close = false;
+            let keep = dlgkit::cwin(ctx, "d2_params", "Parameter", at + vec2(160.0, 80.0), 440.0, |ui| {
                 dlgkit::pad(ui, 10.0, |ui| {
                     if let Some((n, st)) = &dof {
                         lbl_dim(ui, &dof_line(n, st));
@@ -331,7 +329,7 @@ impl App {
                             lbl(ui, &r.name);
                             let key = egui::Id::new(("d2_param_edit", r.name.clone()));
                             let mut text: String = ui.ctx().data(|d| d.get_temp(key)).unwrap_or_else(|| r.expr.clone());
-                            let resp = ui.add(egui::TextEdit::singleline(&mut text).desired_width(150.0));
+                            let resp = ui.add(dlgkit::edit(&mut text).desired_width(150.0));
                             if resp.changed() {
                                 ui.ctx().data_mut(|d| d.insert_temp(key, text.clone()));
                             }
@@ -347,13 +345,13 @@ impl App {
                             ui.end_row();
                         }
                     });
-                    ui.add_space(8.0);
-                    if btn(ui, "Neuer Parameter", 140.0, 0) {
-                        add = true;
+                    match dlgkit::footer(ui, &[("Neuer Parameter", true)], &[("Schließen", true)]) {
+                        Some("Schließen") => close = true,
+                        hit => add = hit.is_some(),
                     }
                 });
             });
-            self.d2.params_open = keep;
+            self.d2.params_open = keep && !close;
             if let Some((name, expr)) = set {
                 self.d2.run("parameters", json!({ "name": name, "expr": expr }));
                 self.d2.list = None;
@@ -442,6 +440,8 @@ impl App {
                 }
             });
         });
+        self.d2_catalog_groups(ui, super::catalog::PARAM);
+        self.d2_all_commands_group(ui);
         self.d2_close_group(ui);
     }
 
@@ -526,6 +526,7 @@ impl App {
                 }
             });
         });
+        self.d2_catalog_groups(ui, super::catalog::SHEET);
         group(ui, "In 3D", |ui| {
             if large(ui, Icon::MoSketch, "Als Skizze", true, false).on_hover_text("Die Konstruktion (oder die gewählten Objekte) als Skizze in ein neues 3D-Teil übernehmen").clicked() {
                 self.d2_to_sketch();
@@ -690,7 +691,7 @@ impl App {
         match self.d2_temp_dxf(false) {
             Ok(p) => {
                 self.tab = Tab::Model;
-                self.open_drawing2d(&p);
+                self.build_part_from_drawing(&p);
             }
             Err(e) => self.say(e, MsgKind::Error),
         }

@@ -287,7 +287,7 @@ fn excellon(holes: &[(f64, P, P)], plated: bool) -> String {
     let _ = writeln!(s, "FMAT,2");
     let _ = writeln!(s, "METRIC");
     for (i, t) in tools.iter().enumerate() {
-        let _ = writeln!(s, "; #@! TA.AperFunction,{},{},{}", if plated { "Plated" } else { "NonPlated" }, if plated { "PTH" } else { "NPTH" }, if plated { "ComponentDrill" } else { "ComponentDrill" });
+        let _ = writeln!(s, "; #@! TA.AperFunction,{},{},ComponentDrill", if plated { "Plated" } else { "NonPlated" }, if plated { "PTH" } else { "NPTH" });
         let _ = writeln!(s, "T{}C{:.3}", i + 1, t);
     }
     let _ = writeln!(s, "%");

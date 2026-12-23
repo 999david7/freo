@@ -27,6 +27,10 @@ fn german_command_names_map_to_engine_commands() {
     // the engine's own names and aliases still work
     assert_eq!(de::command("L"), "L");
     assert_eq!(de::command("circle"), "circle");
+    // the short forms of German AutoCAD
+    for (k, id) in [("k", "circle"), ("K", "circle"), ("B", "arc"), ("RE", "rectang"), ("SU", "trim"), ("AB", "fillet"), ("LÖ", "erase"), ("KO", "copy"), ("SP", "mirror")] {
+        assert_eq!(de::command(k), id);
+    }
     assert_eq!(de::command_label("circle"), Some("Kreis"));
     assert!(de::complete("KR").iter().any(|(n, _)| *n == "KREIS"));
     assert!(de::complete("").is_empty());
@@ -301,4 +305,34 @@ fn drawing_exports_for_3d() {
     // the plate outline (lines and arcs), 5 circles, centre lines, section …
     assert!(curves.len() >= 20, "{} curves", curves.len());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn typed_coordinates_in_every_form() {
+    let first_line = |dyn_input: bool, a: &str, b: &str| {
+        let mut ui = D2Ui::default();
+        ui.set_session(draft::new_session());
+        ui.dyn_input = dyn_input;
+        ui.type_line("LINIE");
+        ui.type_line(a);
+        ui.type_line(b);
+        ui.type_line("");
+        let l = ui.s.doc().unwrap().model.iter().find_map(|e| match &e.kind {
+            EntityKind::Line(l) => Some((l.a.x, l.a.y, l.b.x, l.b.y)),
+            _ => None,
+        });
+        l.unwrap_or_else(|| panic!("no line from {a:?} {b:?}: {:?}", ui.s.log))
+    };
+    let near = |l: (f64, f64, f64, f64), w: (f64, f64, f64, f64)| {
+        assert!((l.0 - w.0).abs() < 1e-6 && (l.1 - w.1).abs() < 1e-6 && (l.2 - w.2).abs() < 1e-2 && (l.3 - w.3).abs() < 1e-2, "{l:?} != {w:?}");
+    };
+    // absolute without dynamic input; spaces inside a coordinate don't split it
+    near(first_line(false, "10,20", "100,50"), (10.0, 20.0, 100.0, 50.0));
+    near(first_line(false, "10 , 20", "100; 50"), (10.0, 20.0, 100.0, 50.0));
+    near(first_line(false, "12,5;7,5", "@10;0"), (12.5, 7.5, 22.5, 7.5));
+    near(first_line(false, "10;20", "@50 < 45"), (10.0, 20.0, 45.36, 55.36));
+    // dynamic input (AutoCAD's default): the next point is relative unless `#` makes it absolute
+    near(first_line(true, "10,20", "100,50"), (10.0, 20.0, 110.0, 70.0));
+    near(first_line(true, "-10,-20", "#5,5"), (-10.0, -20.0, 5.0, 5.0));
+    near(first_line(true, "0;0", "@30;0"), (0.0, 0.0, 30.0, 0.0));
 }

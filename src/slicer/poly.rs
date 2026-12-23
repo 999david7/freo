@@ -192,7 +192,7 @@ pub fn contour_area(c: &Contour) -> f64 {
 
 /// Area of a shape (outer minus holes).
 pub fn shape_area(s: &Shape) -> f64 {
-    s.iter().map(|c| contour_area(c)).sum::<f64>().abs()
+    s.iter().map(contour_area).sum::<f64>().abs()
 }
 
 pub fn area(s: &Shapes) -> f64 {

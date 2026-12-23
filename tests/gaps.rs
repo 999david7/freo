@@ -50,7 +50,7 @@ fn to_next_and_to_selected() {
     let v = signed_volume(&r.polys);
     assert!((v - (100000.0 + 400.0 * 40.0)).abs() < 1.0, "to next volume {}", v);
     // a second boss from the block top "To Selected" the datum plane
-    let mut e2 = extrude(PlaneRef::Face(FaceRef { point: V3::new(40.0, 10.0, 40.0), normal: V3::Y }), Sketch::rect(10.0, 10.0, 40.0, 0.0), DepthType::ToSelected, 0.0);
+    let mut e2 = extrude(PlaneRef::Face(FaceRef { point: V3::new(40.0, 10.0, 40.0), normal: V3::Y, owner: None, key: None }), Sketch::rect(10.0, 10.0, 40.0, 0.0), DepthType::ToSelected, 0.0);
     e2.to_ref = Some(PlaneRef::Datum(11));
     m.features.push(feat(13, FeatureKind::Extrude(e2)));
     let r = regen::run(&m);
@@ -64,7 +64,7 @@ fn standard_tapped_hole_has_cosmetic_thread() {
     let mut m = ModelData::new_part("H");
     m.features.push(feat(10, FeatureKind::Extrude(extrude(PlaneRef::Datum(TOP_ID), Sketch::rect(40.0, 40.0, 0.0, 0.0), DepthType::Blind, 20.0))));
     let FeatureKind::Hole(mut h) = FeatureKind::new_hole() else { unreachable!() };
-    h.plane = Some(PlaneRef::Face(FaceRef { point: V3::new(0.0, 20.0, 0.0), normal: V3::Y }));
+    h.plane = Some(PlaneRef::Face(FaceRef { point: V3::new(0.0, 20.0, 0.0), normal: V3::Y, owner: None, key: None }));
     h.ty = HoleType::Standard;
     h.size = "M6".into();
     h.tapped = true;
@@ -84,7 +84,7 @@ fn step_export_is_a_closed_faceted_brep() {
     let mut m = ModelData::new_part("STEP_BLOCK");
     m.features.push(feat(10, FeatureKind::Extrude(extrude(PlaneRef::Datum(TOP_ID), Sketch::rect(40.0, 30.0, 0.0, 0.0), DepthType::Blind, 10.0))));
     let FeatureKind::Hole(mut h) = FeatureKind::new_hole() else { unreachable!() };
-    h.plane = Some(PlaneRef::Face(FaceRef { point: V3::new(0.0, 10.0, 0.0), normal: V3::Y }));
+    h.plane = Some(PlaneRef::Face(FaceRef { point: V3::new(0.0, 10.0, 0.0), normal: V3::Y, owner: None, key: None }));
     h.through_all = true;
     m.features.push(feat(11, FeatureKind::Hole(h)));
     let r = regen::run(&m);

@@ -255,7 +255,7 @@ fn text_offset_thicken_csys_and_reference_dims() {
     let bottom =
         s.sketch.entities.iter().find(|e| e.kind == SkKind::Line && s.sketch.line_ends(e.id).map(|(a, b)| a.y.abs() < 1e-6 && b.y.abs() < 1e-6).unwrap_or(false)).unwrap().id;
     s.offset_from(bottom, V2::new(20.0, 3.0), &[5.0], 0);
-    let off = s.sketch.entities.iter().filter(|e| e.kind == SkKind::Line).last().unwrap().id;
+    let off = s.sketch.entities.iter().rfind(|e| e.kind == SkKind::Line).unwrap().id;
     let (a, b) = s.sketch.line_ends(off).unwrap();
     assert!((a.y - 5.0).abs() < 1e-6 && (b.y - 5.0).abs() < 1e-6);
     assert!(s.sketch.constraints.iter().any(|c| c.ty == SkCType::PointLine && !c.weak && (c.value - 5.0).abs() < 1e-9));

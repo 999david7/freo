@@ -106,7 +106,7 @@ impl CPolygon {
     pub fn transform_into(&self, x: &Xform, dst: &mut CPolygon) {
         dst.v.clear();
         dst.v.extend(self.v.iter().map(|q| {
-            let mut q = q.clone();
+            let mut q = *q;
             q.p = x.point(q.p);
             q.n = safe_norm(x.vector(q.n), q.n);
             q
@@ -277,7 +277,11 @@ impl Bsp {
         }
         let pl = polys[0].plane;
         let (mut f, mut b, mut cf, mut cb) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for p in polys {
+        let mut it = polys.into_iter();
+        // the polygon that defines the plane always stays in its node, even when its vertices are
+        // off its own plane (bad input), so the tree always terminates
+        cf.extend(it.next());
+        for p in it {
             split(&pl, p, &mut cf, &mut cb, &mut f, &mut b);
         }
         cf.extend(cb);
@@ -288,7 +292,7 @@ impl Bsp {
             (front.map(|h| h.join().expect("BSP worker")), back)
         });
         let mut nodes = vec![];
-        let mut graft = |sub: Bsp, nodes: &mut Vec<Node>| -> usize {
+        let graft = |sub: Bsp, nodes: &mut Vec<Node>| -> usize {
             let off = nodes.len() + 1;
             nodes.extend(sub.nodes.into_iter().map(|mut n| {
                 n.front = n.front.map(|i| i + off);
@@ -315,12 +319,20 @@ impl Bsp {
             if ps.is_empty() || exhausted() {
                 continue;
             }
-            if self.nodes[ni].plane.is_none() {
+            let fresh = self.nodes[ni].plane.is_none();
+            if fresh {
                 self.nodes[ni].plane = Some(ps[0].plane);
             }
             let pl = self.nodes[ni].plane.unwrap();
             let (mut f, mut b, mut cf, mut cb) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-            for p in ps {
+            let mut it = ps.into_iter();
+            if fresh {
+                // the polygon that defines the plane always stays in its node, even when its
+                // vertices are off its own plane (bad input): every node consumes a polygon, so
+                // the tree always terminates instead of growing without bound
+                cf.extend(it.next());
+            }
+            for p in it {
                 split(&pl, p, &mut cf, &mut cb, &mut f, &mut b);
             }
             self.nodes[ni].polys.extend(cf);
@@ -568,6 +580,36 @@ fn clip_whole(tree: &Bsp, polys: Vec<CPolygon>) -> Vec<CPolygon> {
 }
 
 /// `Bsp::clip_to` with `clip_whole`.
+/// The tool's polygons outside the solid `aa`, with coplanar faces resolved as by
+/// `clip_to, invert, clip_to, invert` on the tool's tree, but on the tool's original polygons:
+/// building a tree of a non-convex tool would split its faces by its own planes. A polygon that
+/// survives whole is kept as it was.
+fn clip_tool_whole(aa: &Bsp, polys: &[CPolygon]) -> Vec<CPolygon> {
+    let mut out = Vec::with_capacity(polys.len());
+    for p in polys {
+        let a0 = area(p);
+        let mut ps = aa.clip_polygons(vec![p.clone()]);
+        if ps.is_empty() {
+            continue;
+        }
+        for q in &mut ps {
+            q.flip();
+        }
+        let mut ps = aa.clip_polygons(ps);
+        for q in &mut ps {
+            q.flip();
+        }
+        let a1: f64 = ps.iter().map(area).sum();
+        if ps.len() > 1 && (a1 - a0).abs() <= 1e-9 * a0.max(1e-12) {
+            out.push(p.clone())
+        } else {
+            out.extend(rejoin(ps))
+        }
+    }
+    out
+}
+
+#[allow(dead_code)]
 fn clip_to_whole(t: &mut Bsp, other: &Bsp) {
     for i in 0..t.nodes.len() {
         let ps = std::mem::take(&mut t.nodes[i].polys);
@@ -605,7 +647,7 @@ pub fn subtract_local(a: &[CPolygon], b: &[CPolygon]) -> Vec<CPolygon> {
     let (near, mut out) = near_far(a, &bx);
     let bb = Bsp::new(b.to_vec());
     // the solid's tree (on a worker while the solid's surface is clipped here)
-    let (kept, aa) = par_pair(
+    let (kept, mut aa) = par_pair(
         || clip_whole(&bb, near.into_iter().map(|p| p.flipped()).collect()),
         || {
             let mut aa = Bsp::new(a.to_vec());
@@ -617,12 +659,8 @@ pub fn subtract_local(a: &[CPolygon], b: &[CPolygon]) -> Vec<CPolygon> {
     // the solid's surface outside the tool (clipped as the inverted solid, like `subtract`)
     out.extend(kept.into_iter().map(|p| p.flipped()));
     // the tool's surface inside the solid, decided by the whole solid's tree
-    let mut bt = bb;
-    clip_to_whole(&mut bt, &aa);
-    bt.invert();
-    clip_to_whole(&mut bt, &aa);
-    bt.invert();
-    out.extend(bt.all_polygons().into_iter().map(|p| p.flipped()));
+    drop(bb);
+    out.extend(tool_pieces(&mut aa, a, b, true));
     out
 }
 
@@ -640,15 +678,153 @@ pub fn union_local(a: &[CPolygon], b: &[CPolygon]) -> Vec<CPolygon> {
     }
     let (near, mut out) = near_far(a, &bx);
     let bb = Bsp::new(b.to_vec());
-    let (kept, aa) = par_pair(|| clip_whole(&bb, near), || Bsp::new(a.to_vec()), a.len());
+    let (kept, mut aa) = par_pair(|| clip_whole(&bb, near), || Bsp::new(a.to_vec()), a.len());
     out.extend(kept);
-    let mut bt = bb;
-    clip_to_whole(&mut bt, &aa);
-    bt.invert();
-    clip_to_whole(&mut bt, &aa);
-    bt.invert();
-    out.extend(bt.all_polygons());
+    drop(bb);
+    out.extend(tool_pieces(&mut aa, a, b, false));
     out
+}
+
+/// Winding numbers of a polygon soup, fast: a tree of its triangles where far clusters count as
+/// dipoles (Barnes–Hut, as in Barill et al., "Fast Winding Numbers for Soups", 2018). The
+/// generalized winding number is about 1 inside and 0 outside a closed surface and stays
+/// meaningful for surfaces with small holes and stray slivers, where a BSP tree is not.
+struct Winding {
+    tris: Vec<[V3; 3]>,
+    nodes: Vec<WNode>,
+}
+
+struct WNode {
+    /// area-weighted centre, sum of the area vectors (½ a×b), radius about the centre
+    c: V3,
+    n: V3,
+    r: f64,
+    range: (usize, usize),
+    kids: Option<(usize, usize)>,
+}
+
+impl Winding {
+    fn new(polys: &[CPolygon]) -> Winding {
+        let mut tris = Vec::new();
+        for p in polys {
+            for k in 1..p.v.len().saturating_sub(1) {
+                tris.push([p.v[0].p, p.v[k].p, p.v[k + 1].p]);
+            }
+        }
+        let mut w = Winding { tris, nodes: Vec::new() };
+        let n = w.tris.len();
+        if n > 0 {
+            w.build(0, n);
+        }
+        w
+    }
+
+    fn build(&mut self, s: usize, e: usize) -> usize {
+        let (mut c, mut n, mut a_sum) = (V3::ZERO, V3::ZERO, 0.0);
+        let (mut lo, mut hi) = (V3::splat(f64::INFINITY), V3::splat(f64::NEG_INFINITY));
+        for t in &self.tris[s..e] {
+            let av = (t[1] - t[0]).cross(t[2] - t[0]) * 0.5;
+            let a = av.length();
+            c += (t[0] + t[1] + t[2]) / 3.0 * a;
+            a_sum += a;
+            n += av;
+            for p in t {
+                lo = lo.min(*p);
+                hi = hi.max(*p);
+            }
+        }
+        let c = if a_sum > 0.0 { c / a_sum } else { (lo + hi) * 0.5 };
+        let r = self.tris[s..e].iter().flat_map(|t| t.iter()).map(|p| (*p - c).length()).fold(0.0, f64::max);
+        let id = self.nodes.len();
+        self.nodes.push(WNode { c, n, r, range: (s, e), kids: None });
+        if e - s > 8 {
+            let ext = hi - lo;
+            let axis = if ext.x >= ext.y && ext.x >= ext.z { 0 } else if ext.y >= ext.z { 1 } else { 2 };
+            let key = |t: &[V3; 3]| (t[0][axis] + t[1][axis] + t[2][axis]) / 3.0;
+            let m = (s + e) / 2;
+            self.tris[s..e].select_nth_unstable_by(m - s, |a, b| key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal));
+            let l = self.build(s, m);
+            let r = self.build(m, e);
+            self.nodes[id].kids = Some((l, r));
+        }
+        id
+    }
+
+    fn at(&self, q: V3) -> f64 {
+        if self.nodes.is_empty() {
+            return 0.0;
+        }
+        let mut sum = 0.0;
+        let mut stack = vec![0usize];
+        while let Some(i) = stack.pop() {
+            let nd = &self.nodes[i];
+            let d = nd.c - q;
+            let dist = d.length();
+            if dist > 2.0 * nd.r && dist > 0.0 {
+                sum += nd.n.dot(d) / (dist * dist * dist);
+                continue;
+            }
+            match nd.kids {
+                Some((l, r)) => {
+                    stack.push(l);
+                    stack.push(r);
+                }
+                None => {
+                    for t in &self.tris[nd.range.0..nd.range.1] {
+                        let (a, b, c) = (t[0] - q, t[1] - q, t[2] - q);
+                        let (la, lb, lc) = (a.length(), b.length(), c.length());
+                        let num = a.dot(b.cross(c));
+                        let den = la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb;
+                        sum += 2.0 * num.atan2(den);
+                    }
+                }
+            }
+        }
+        sum / (4.0 * std::f64::consts::PI)
+    }
+}
+
+/// The pieces of the tool's surface a local boolean keeps: for a cut the pieces inside the
+/// solid (turned over), for an added tool the pieces outside it. The solid's tree `aa` (inverted
+/// for a cut) splits the tool and makes the first decision; the solid's winding number then
+/// checks it. A solid with open slivers (imported meshes) makes the tree misjudge whole regions
+/// – a cut left a rod of its tool standing outside the part, an added boss lost faces. Only
+/// clear cases are overruled (winding below 0.2 or above 0.8); doubtful pieces stay as the tree
+/// decided.
+fn tool_pieces(aa: &mut Bsp, solid: &[CPolygon], b: &[CPolygon], cut: bool) -> Vec<CPolygon> {
+    let kept = clip_tool_whole(aa, b);
+    aa.invert();
+    let dropped = clip_tool_whole(aa, b);
+    aa.invert();
+    let w = Winding::new(solid);
+    let eps = (bbox(solid).diagonal() * 1e-6).max(1e-7);
+    // winding on both sides of a piece: (clearly inside, clearly outside) the solid. A piece on
+    // the solid's own surface (coplanar faces) has one side in and one out and stays as the tree
+    // decided.
+    let sides = |p: &CPolygon| {
+        let c = p.v.iter().fold(V3::ZERO, |s, v| s + v.p) / p.v.len() as f64;
+        let (a, b) = (w.at(c + p.plane.n * eps), w.at(c - p.plane.n * eps));
+        (a > 0.8 && b > 0.8, a < 0.2 && b < 0.2)
+    };
+    let mut out = Vec::with_capacity(kept.len());
+    for p in kept {
+        let (inside, outside) = sides(&p);
+        // a cut keeps pieces inside the solid, an added tool pieces outside it
+        if !(if cut { outside } else { inside }) {
+            out.push(p);
+        }
+    }
+    for p in dropped {
+        let (inside, outside) = sides(&p);
+        if if cut { inside } else { outside } {
+            out.push(p);
+        }
+    }
+    if cut {
+        out.into_iter().map(|p| p.flipped()).collect()
+    } else {
+        out
+    }
 }
 
 pub fn intersect(a: &[CPolygon], b: &[CPolygon]) -> Vec<CPolygon> {

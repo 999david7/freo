@@ -32,6 +32,8 @@ pub struct Symbol {
 
 /// Metric thread sizes with (pitch-free) nominal and minor diameter (coarse thread),
 /// nut across-flats (ISO 4032) and socket head diameter (ISO 4762).
+// M4's minor diameter is 3.141 mm, not an approximation of π
+#[allow(clippy::approx_constant)]
 const METRIC: &[(&str, f64, f64, f64, f64)] = &[
     ("M3", 3.0, 2.387, 5.5, 5.5),
     ("M4", 4.0, 3.141, 7.0, 7.0),

@@ -2,20 +2,28 @@
 //! the printer's bed, cut into layers, filled with walls, shells, infill and support, and
 //! written as G-code for Klipper, Marlin, RepRapFirmware or Bambu printers.
 
+pub mod advanced;
+pub mod backend;
 pub mod calibrate;
 pub mod config;
 pub mod fit;
 pub mod gcode;
 pub mod infill;
+pub mod matdb;
 pub mod mesh;
+pub mod meshfix;
 pub mod modelfile;
 pub mod network;
+pub mod optimize;
+pub mod physics;
 pub mod plan;
 pub mod poly;
 pub mod printers;
+pub mod resin;
 pub mod slice;
 pub mod support;
 pub mod template;
+pub mod voxel;
 pub mod zoffset;
 
 pub use config::Settings;

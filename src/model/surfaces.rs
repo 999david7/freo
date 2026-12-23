@@ -187,7 +187,7 @@ pub fn clip(polys: &[CPolygon], n: V3, w: f64, keep_positive: bool) -> Vec<CPoly
             for i in 0..k {
                 let j = (i + 1) % k;
                 if d[i] >= 0.0 {
-                    out.push(p.v[i].clone());
+                    out.push(p.v[i]);
                 }
                 if (d[i] >= 0.0) != (d[j] >= 0.0) {
                     out.push(p.v[i].lerp(&p.v[j], d[i] / (d[i] - d[j])));

@@ -179,7 +179,7 @@ fn sketch_dimensions_constraints_and_conflicts() {
 fn parameters_relations_drive_geometry() {
     let mut app = App::new(None);
     app.commit("", |d| {
-        d.parameters.push(Parameter { name: "W".into(), expr: "50".into(), note: String::new() });
+        d.parameters.push(Parameter { name: "W".into(), expr: "50".into(), note: String::new(), kind: Default::default(), unit: String::new() });
         d.relations = "D = W / 5".into();
         let FeatureKind::Extrude(mut e) = FeatureKind::new_extrude() else { unreachable!() };
         e.plane = Some(PlaneRef::Datum(TOP_ID));
@@ -252,7 +252,8 @@ fn tree_operations_dependencies_insert_and_files() {
     let n = u32::from_le_bytes(std::fs::read(&p).unwrap()[80..84].try_into().unwrap()) as usize;
     assert_eq!(std::fs::metadata(&p).unwrap().len() as usize, 84 + n * 50);
     let m = freo::app::export::mass_properties(&app.result, 7.85e-6);
-    assert!((m.volume - vol(&app)).abs() < 1e-6);
+    // curved faces are integrated on their true surfaces: close to the facet volume, not equal
+    assert!((m.volume - vol(&app)).abs() < 2e-3 * vol(&app).abs(), "{} vs {}", m.volume, vol(&app));
 
     // deleting the datum plane removes its dependent children
     app.delete_features(&[dtm]);

@@ -1,4 +1,5 @@
-//! Freehand idea pages stored as versioned .prti documents.
+//! Freehand idea pages stored as versioned .prti documents, and the notebooks made of them.
+pub mod notebook;
 mod placement;
 use super::*;
 use super::{
@@ -6,6 +7,7 @@ use super::{
     ribbon::{self, theme},
 };
 use eframe::egui::{self, vec2, Color32, Sense, Stroke};
+use notebook::{Book, NoteText};
 use placement::{PlacedImage, Placement};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -49,33 +51,39 @@ pub struct IdeaFile {
     pub strokes: Vec<PencilStroke>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     images: Vec<PlacedImage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub texts: Vec<NoteText>,
+    /// a notebook: its pages and parameters
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub book: Option<Book>,
 }
 
 impl IdeaFile {
     pub fn new(name: &str) -> Self {
-        Self { format: "Freo Idea".into(), version: 1, name: name.into(), strokes: vec![], images: vec![] }
+        Self { format: "Freo Idea".into(), version: 1, name: name.into(), strokes: vec![], images: vec![], texts: vec![], book: None }
     }
 
     pub fn read(path: &std::path::Path) -> Result<Self, String> {
         let data: Self = serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-        if data.format != "Freo Idea" || !matches!(data.version, 1 | 2) {
-            return Err("Unbekanntes Idee-Dateiformat.".into());
+        let known = match &data.book {
+            None => data.format == "Freo Idea" && matches!(data.version, 1 | 2),
+            Some(_) => data.format == notebook::FORMAT && data.version == 1,
+        };
+        if !known {
+            return Err("Unbekanntes Dateiformat.".into());
         }
-        if data.strokes.iter().any(|stroke| !stroke.width.is_finite() || !(0.1..=100.0).contains(&stroke.width)) {
-            return Err("Ungültige Strichbreite.".into());
-        }
-        if data.strokes.iter().flat_map(|stroke| &stroke.points).any(|p| !p[0].is_finite() || !p[1].is_finite() || p[0] < 0.0 || p[0] > PAGE[0] || p[1] < 0.0 || p[1] > PAGE[1]) {
-            return Err("Die Idee enthält ungültige Stiftpositionen.".into());
-        }
-        for image in &data.images {
-            if (0..2)
-                .any(|i| !image.min[i].is_finite() || !image.size[i].is_finite() || image.min[i] < -0.001 || image.size[i] <= 0.0 || image.min[i] + image.size[i] > PAGE[i] + 0.001)
-            {
-                return Err("Ungültige Bildposition.".into());
-            }
-            placement::pixels(&image.png)?;
-        }
+        data.check()?;
         Ok(data)
+    }
+
+    /// File extension.
+    pub fn ext(&self) -> &'static str {
+        if self.book.is_some() { crate::filetypes::NOTEBOOK } else { "prti" }
+    }
+
+    /// What the page is called, and its symbol.
+    fn kind(&self) -> (&'static str, Icon) {
+        if self.book.is_some() { ("Notizbuch", Icon::Note3d) } else { ("Idee", Icon::Idea) }
     }
 
     pub fn write(&self, path: &std::path::Path) -> Result<(), String> {
@@ -110,8 +118,9 @@ impl IdeaFile {
         let name = self.name.to_lowercase().replace(['/', ':', '\\', '\0'], "_");
         let stem = name.trim_matches(|c: char| c == '.' || c.is_whitespace());
         let stem = if stem.is_empty() { "idee" } else { stem };
+        let ext = self.ext();
         for number in 1u64.. {
-            let filename = if number == 1 { format!("{stem}.prti") } else { format!("{stem}-{number}.prti") };
+            let filename = if number == 1 { format!("{stem}.{ext}") } else { format!("{stem}-{number}.{ext}") };
             let path = dir.join(filename);
             match self.publish(&path, false) {
                 Ok(()) => return Ok(path),
@@ -140,6 +149,18 @@ pub struct IdeaSession {
     ink: [u8; 3],
     width: f32,
     save_error: Option<String>,
+    /// text tool, the text being typed, and one being moved
+    typing: bool,
+    editing: Option<usize>,
+    text_drag: Option<usize>,
+    focus_text: bool,
+    text_size: f32,
+    /// a run of changes in the parameter table or a title
+    table_edit: bool,
+    /// parameters → results, errors
+    values: Option<(Vec<crate::model::features::Parameter>, Vec<String>, Vec<String>)>,
+    /// last key typed: saved once it has been quiet for a moment
+    typed: Option<std::time::Instant>,
 }
 
 impl IdeaSession {
@@ -161,6 +182,14 @@ impl IdeaSession {
             ink: [0; 3],
             width: pencil_width(),
             save_error: None,
+            typing: false,
+            editing: None,
+            text_drag: None,
+            focus_text: false,
+            text_size: 28.0,
+            table_edit: false,
+            values: None,
+            typed: None,
         }
     }
 
@@ -169,7 +198,11 @@ impl IdeaSession {
     }
 
     fn checkpoint(&mut self) {
-        self.undo.push(self.data.clone());
+        self.keep(self.data.clone());
+    }
+
+    fn keep(&mut self, before: IdeaFile) {
+        self.undo.push(before);
         if self.undo.len() > 100 {
             self.undo.remove(0);
         }
@@ -178,7 +211,14 @@ impl IdeaSession {
 
     fn apply_tool(&mut self, point: [f32; 2], radius: f32) {
         if self.erasing {
-            if let Some(index) = self.data.strokes.iter().rposition(|stroke| stroke.touches(point, radius)) {
+            let on = |t: &NoteText| point[0] >= t.min[0] && point[0] <= t.min[0] + t.width && point[1] >= t.min[1] && point[1] <= t.min[1] + t.height();
+            if let Some(index) = self.data.texts.iter().rposition(on) {
+                if !self.drawing {
+                    self.checkpoint();
+                    self.drawing = true;
+                }
+                self.data.texts.remove(index);
+            } else if let Some(index) = self.data.strokes.iter().rposition(|stroke| stroke.touches(point, radius)) {
                 if !self.drawing {
                     self.checkpoint();
                     self.drawing = true;
@@ -217,8 +257,8 @@ impl IdeaSession {
         }
         let tabs = crate::sketch::palette::tabs();
         let mut pick = None;
-        egui::Window::new("2D-Palette").open(&mut self.palette_open).default_width(310.0).show(ctx, |ui| {
-            egui::ComboBox::from_id_salt("idea_category").selected_text(tabs[self.palette_tab].name).show_ui(ui, |ui| {
+        self.palette_open &= dlgkit::Dlg::new("idea_palette", "2D-Palette").palette().at(egui::pos2(420.0, 200.0)).width(320.0).show(ctx, |ui| {
+            dlgkit::list("idea_category").selected_text(tabs[self.palette_tab].name).show_ui(ui, |ui| {
                 for (i, tab) in tabs.iter().enumerate() {
                     ui.selectable_value(&mut self.palette_tab, i, tab.name);
                 }
@@ -248,6 +288,8 @@ impl IdeaSession {
 
     pub fn undo(&mut self) {
         self.anchor = None;
+        self.editing = None;
+        self.text_drag = None;
         if let Some(strokes) = self.undo.pop() {
             self.redo.push(std::mem::replace(&mut self.data, strokes));
         }
@@ -256,6 +298,8 @@ impl IdeaSession {
 
     pub fn redo(&mut self) {
         self.anchor = None;
+        self.editing = None;
+        self.text_drag = None;
         if let Some(strokes) = self.redo.pop() {
             self.undo.push(std::mem::replace(&mut self.data, strokes));
         }
@@ -265,8 +309,12 @@ impl IdeaSession {
 
 impl App {
     pub fn new_idea(&mut self, name: &str) {
-        self.new_part_named(name);
-        self.idea = Some(IdeaSession::new(IdeaFile::new(name), None));
+        self.start_page(IdeaFile::new(name));
+    }
+
+    pub(super) fn start_page(&mut self, data: IdeaFile) {
+        self.new_part_named(&data.name);
+        self.idea = Some(IdeaSession::new(data, None));
         self.messages.clear();
         self.save_idea(false);
     }
@@ -278,33 +326,32 @@ impl App {
                 self.idea = Some(IdeaSession::new(data, Some(path.clone())));
                 self.add_recent(&path);
             }
-            Err(error) => self.say(format!("Idee konnte nicht geöffnet werden: {}", error), MsgKind::Error),
+            Err(error) => self.say(format!("{} konnte nicht geöffnet werden: {}", if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("prti")) { "Idee" } else { "Notizbuch" }, error), MsgKind::Error),
         }
     }
 
     pub fn save_idea(&mut self, save_as: bool) -> bool {
         let Some(idea) = &self.idea else { return false };
         let result = if save_as {
-            let Some(path) = rfd::FileDialog::new()
-                .set_title("Idee speichern")
-                .add_filter("SolidWork Idee", &["prti"])
-                .set_directory(self.save_dir(idea.path.as_ref()))
-                .set_file_name(format!("{}.prti", idea.data.name.to_lowercase()))
-                .save_file()
-                .map(|mut path| {
-                    path.set_extension("prti");
-                    path
-                })
-            else {
-                return false;
-            };
-            idea.data.write(&path).map(|_| path)
+            let (ext, kind) = (idea.data.ext(), idea.data.kind().0);
+            let (dir, name) = (self.save_dir(idea.path.as_ref()), format!("{}.{ext}", idea.data.name.to_lowercase()));
+            self.pick(super::creo::PickMode::Save, &format!("{kind} speichern"), &format!("SolidWork {kind} (.{ext})"), &[ext], Some(dir), &name, move |app, mut path| {
+                path.set_extension(ext);
+                let Some(idea) = &app.idea else { return };
+                let result = idea.data.write(&path).map(|_| path);
+                app.idea_saved(result);
+            });
+            return false;
         } else if let Some(path) = &idea.path {
             idea.data.write(path).map(|_| path.clone())
         } else {
             idea.data.create_in(&self.work_dir).map_err(|error| error.to_string())
         };
-        let idea = self.idea.as_mut().unwrap();
+        self.idea_saved(result)
+    }
+
+    fn idea_saved(&mut self, result: Result<PathBuf, String>) -> bool {
+        let Some(idea) = self.idea.as_mut() else { return false };
         match result {
             Ok(path) => {
                 idea.save_error = None;
@@ -321,89 +368,33 @@ impl App {
     }
 
     pub fn idea_frame(&mut self, ctx: &egui::Context) {
-        let mut save = false;
-        let mut save_as = false;
         let mut done = false;
-        let mut open = false;
-        let mut new = false;
-        let mut close = false;
+        let mut pick_picture = false;
+        let modal = self.new_dialog.is_some() || self.creo.browser.is_some();
+        let keys = !modal && !ctx.wants_keyboard_input();
         let idea = self.idea.as_mut().unwrap();
-        egui::TopBottomPanel::top("idea_title").exact_height(34.0).frame(egui::Frame::NONE.fill(theme::TITLE_BG)).show(ctx, |ui| {
-            let rect = ui.max_rect();
-            let drag = ui.allocate_rect(rect, Sense::click_and_drag());
-            if drag.drag_started() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-            }
-            if drag.double_clicked() {
-                let maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
-            }
-            ribbon::paint_brand(ui, rect.left_center() + vec2(78.0, 0.0), &mut self.brand_icon);
-            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, format!("{} – Idee", idea.data.name), egui::FontId::proportional(14.0), Color32::BLACK);
-        });
-        let title = format!("{}{} – Idee – SolidWork", idea.data.name, if idea.dirty() { " *" } else { "" });
-        if self.window_title != title {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
-            self.window_title = title;
+        let (kind, icon) = idea.data.kind();
+        let page = super::pagebar::Page { name: &idea.data.name, kind, icon, dirty: idea.dirty(), keys };
+        let act = super::pagebar::show(ctx, &mut self.brand_icon, &mut self.window_title, page);
+        let mut save = act.save;
+        if act.undo {
+            idea.undo();
         }
-        if self.new_dialog.is_none() && !ctx.wants_keyboard_input() {
-            ctx.input(|input| {
-                if input.key_pressed(egui::Key::Escape) {
-                    idea.anchor = None;
-                    idea.placement = None;
-                    idea.palette_open = false;
-                }
-                if input.modifiers.command {
-                    if input.key_pressed(egui::Key::Z) {
-                        if input.modifiers.shift {
-                            idea.redo();
-                        } else {
-                            idea.undo();
-                        }
-                    }
-                    save = input.key_pressed(egui::Key::S);
-                    save_as = input.modifiers.shift;
-                    open = input.key_pressed(egui::Key::O);
-                    new = input.key_pressed(egui::Key::N);
-                    close = input.key_pressed(egui::Key::W);
-                }
-            });
+        if act.redo {
+            idea.redo();
         }
-        egui::TopBottomPanel::top("idea_tabs").exact_height(32.0).frame(egui::Frame::NONE.fill(theme::TAB_BG)).show(ctx, |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                let (file_rect, file_tab) = ui.allocate_exact_size(vec2(76.0, 32.0), Sense::click());
-                ui.painter().rect_filled(file_rect, 0, theme::FILE_GREEN);
-                ui.painter().text(file_rect.center(), egui::Align2::CENTER_CENTER, "Datei", egui::FontId::proportional(14.0), Color32::WHITE);
-                let menu_id = file_tab.id.with("menu");
-                if file_tab.clicked() {
-                    ui.memory_mut(|memory| memory.toggle_popup(menu_id));
-                }
-                egui::popup_below_widget(ui, menu_id, &file_tab, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
-                    ui.set_min_width(140.0);
-                    for (label, action) in [("Neu", &mut new), ("Öffnen…", &mut open), ("Speichern", &mut save)] {
-                        if ui.button(label).clicked() {
-                            *action = true;
-                            ui.memory_mut(|memory| memory.close_popup());
-                        }
-                    }
-                    if ui.button("Speichern unter…").clicked() {
-                        save = true;
-                        save_as = true;
-                        ui.memory_mut(|memory| memory.close_popup());
-                    }
-                });
-                egui::Frame::NONE.fill(theme::RIB_TOP).inner_margin(egui::Margin::symmetric(18, 7)).show(ui, |ui| {
-                    let (icon, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-                    super::icons::paint(ui.painter(), icon, Icon::Idea, true);
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new("Idee").strong().color(theme::ACCENT));
-                });
-            });
-        });
+        if keys && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            idea.anchor = None;
+            idea.placement = None;
+            idea.palette_open = false;
+            idea.typing = false;
+        }
+        let was = (idea.erasing, idea.placement.is_some(), idea.palette_open);
         egui::TopBottomPanel::top("idea_tools").exact_height(42.0).frame(egui::Frame::NONE.fill(theme::RIB_TOP).inner_margin(egui::Margin::symmetric(10, 0))).show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
-                if ribbon::small(ui, Icon::Sketch, "Stift", true, !idea.erasing && idea.placement.is_none()).clicked() {
+                if ribbon::small(ui, Icon::Sketch, "Stift", true, !idea.erasing && !idea.typing && idea.placement.is_none()).clicked() {
+                    idea.end_text();
+                    idea.typing = false;
                     idea.erasing = false;
                     idea.anchor = None;
                     idea.placement = None;
@@ -412,6 +403,12 @@ impl App {
                     idea.erasing = true;
                     idea.anchor = None;
                     idea.placement = None;
+                }
+                if idea.data.book.is_some() && ribbon::small(ui, Icon::SkText, "Text", true, idea.typing).on_hover_text("Anklicken und schreiben; ziehen verschiebt").clicked() {
+                    idea.typing = true;
+                    idea.erasing = false;
+                    idea.placement = None;
+                    idea.anchor = None;
                 }
                 if ribbon::small(ui, Icon::SkCircle, "Kreis", true, matches!(idea.placement, Some(Placement::Circle))).clicked() {
                     idea.placement = Some(Placement::Circle);
@@ -422,9 +419,7 @@ impl App {
                     idea.palette_open = true;
                 }
                 if ribbon::small(ui, Icon::TlImage, "Bild", true, matches!(idea.placement, Some(Placement::Image(..)))).on_hover_text("PNG- oder JPEG-Bild einfügen").clicked() {
-                    if let Some(path) = rfd::FileDialog::new().add_filter("Bilder", &["png", "jpg", "jpeg"]).pick_file() {
-                        idea.import_picture(ctx, &path);
-                    }
+                    pick_picture = true;
                 }
                 ui.separator();
                 for (name, rgb) in
@@ -435,6 +430,10 @@ impl App {
                     if swatch.on_hover_text(name).clicked() {
                         idea.ink = rgb;
                         idea.erasing = false;
+                        if let Some(t) = idea.editing.and_then(|i| idea.data.texts.get_mut(i)) {
+                            t.color = rgb;
+                            idea.focus_text = true;
+                        }
                     }
                     ui.painter().circle_filled(rect.center(), 6.5, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
                     if selected {
@@ -442,15 +441,19 @@ impl App {
                     }
                 }
                 ui.separator();
-                ui.label("Strichbreite");
-                let widths = [("Fein", 1.3), ("Normal", pencil_width()), ("Breit", 6.0), ("Extra breit", 12.0)];
-                egui::ComboBox::from_id_salt("idea_width").width(88.0).selected_text(widths.iter().find(|(_, w)| *w == idea.width).unwrap().0).show_ui(ui, |ui| {
-                    for (label, width) in widths {
-                        if ui.selectable_value(&mut idea.width, width, label).clicked() {
-                            idea.erasing = false;
+                if idea.typing {
+                    idea.size_combo(ui);
+                } else {
+                    ui.label("Strichbreite");
+                    let widths = [("Fein", 1.3), ("Normal", pencil_width()), ("Breit", 6.0), ("Extra breit", 12.0)];
+                    dlgkit::list("idea_width").width(88.0).selected_text(widths.iter().find(|(_, w)| *w == idea.width).unwrap().0).show_ui(ui, |ui| {
+                        for (label, width) in widths {
+                            if ui.selectable_value(&mut idea.width, width, label).clicked() {
+                                idea.erasing = false;
+                            }
                         }
-                    }
-                });
+                    });
+                }
                 ui.separator();
                 if ribbon::icon_button(ui, Icon::Undo, "Rückgängig", !idea.undo.is_empty(), false, 22.0).clicked() {
                     idea.undo();
@@ -475,6 +478,9 @@ impl App {
                     } else if let Some(error) = &idea.save_error {
                         ui.colored_label(Color32::DARK_RED, format!("Speichern fehlgeschlagen: {error}"));
                         save |= ui.small_button("Erneut versuchen").clicked();
+                    } else if idea.typing {
+                        ui.label("Text: auf die Seite klicken und schreiben. Ziehen verschiebt einen Text.");
+                        ui.weak("Esc beendet das Werkzeug");
                     } else if let Some(tool) = &idea.placement {
                         ui.label(match tool {
                             Placement::Circle => "Kreis: Vom Mittelpunkt zum Rand ziehen.",
@@ -488,7 +494,7 @@ impl App {
                     } else {
                         let pending = idea.dirty();
                         let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-                        ui.painter().circle_filled(dot.center(), 3.0, if pending { theme::DATUM } else { theme::ACCENT });
+                        ui.painter().circle_filled(dot.center(), 3.0, if pending { theme::DATUM } else { super::themes::accent() });
                         ui.label(if pending { "Änderungen werden gespeichert…" } else { "Automatisch gespeichert" });
                         if let Some(path) = &idea.path {
                             ui.separator();
@@ -499,7 +505,13 @@ impl App {
             },
         );
         idea.palette(ctx);
-        let modal = self.new_dialog.is_some() || idea.palette_open;
+        // another tool was taken: the text tool ends
+        if idea.typing && (idea.erasing, idea.placement.is_some(), idea.palette_open) != was && (idea.erasing || idea.placement.is_some() || idea.palette_open) {
+            idea.end_text();
+            idea.typing = false;
+        }
+        let new_part = idea.book_panels(ctx);
+        let modal = modal || idea.palette_open;
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
             let desk = ui.available_rect_before_wrap();
             super::ui::graphics_background_bg(ui.painter(), desk, self.creo.bg);
@@ -510,7 +522,7 @@ impl App {
             ui.painter().rect_filled(page.translate(vec2(2.0, 4.0)), 1.0, Color32::from_black_alpha(42));
             ui.painter().rect_filled(page, 0.0, Color32::WHITE);
             let painter = ui.painter().with_clip_rect(page);
-            if response.hovered() {
+            if response.hovered() && !idea.typing {
                 ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
             }
             let screen_rect = |min: [f32; 2], size: [f32; 2]| egui::Rect::from_min_size(page.min + vec2(min[0], min[1]) * scale, vec2(size[0], size[1]) * scale);
@@ -560,7 +572,9 @@ impl App {
                                 let image = PlacedImage { png: png.clone(), min, size };
                                 let cached = (png.clone(), tex.clone());
                                 idea.checkpoint();
-                                idea.data.version = 2;
+                                if idea.data.book.is_none() {
+                                    idea.data.version = 2;
+                                }
                                 idea.data.images.push(image);
                                 idea.textures.push(cached);
                                 idea.placement = None;
@@ -578,8 +592,8 @@ impl App {
                 }
             }
             let point = response.interact_pointer_pos().filter(|p| page.contains(*p));
-            if !modal && !placing && (response.is_pointer_button_down_on() || response.clicked()) && point.is_some() {
-                let p = (point.unwrap() - page.min) / scale;
+            if let Some(pt) = point.filter(|_| !modal && !placing && !idea.typing && (response.is_pointer_button_down_on() || response.clicked())) {
+                let p = (pt - page.min) / scale;
                 let point = [p.x.clamp(0.0, PAGE[0]), p.y.clamp(0.0, PAGE[1])];
                 idea.apply_tool(point, 8.0 / scale);
                 ctx.request_repaint();
@@ -596,6 +610,7 @@ impl App {
                     painter.add(egui::Shape::line(points, Stroke::new(width, color)));
                 }
             }
+            idea.texts_ui(ui, &response, page, scale, modal);
             for path in preview {
                 let points = path.iter().map(|p| page.min + vec2(p[0], p[1]) * scale).collect();
                 painter.add(egui::Shape::line(points, Stroke::new((idea.width * scale).max(0.6), Color32::from_rgb(idea.ink[0], idea.ink[1], idea.ink[2]))));
@@ -606,25 +621,34 @@ impl App {
                 }
             }
         });
-        let autosave = !idea.drawing && idea.dirty() && idea.save_error.is_none();
+        // while something is typed, a pause of a moment saves it
+        if ctx.wants_keyboard_input() && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Key { .. } | egui::Event::Paste(_)))) {
+            idea.typed = Some(std::time::Instant::now());
+        }
+        let quiet = !ctx.wants_keyboard_input() || idea.typed.is_none_or(|t| t.elapsed().as_millis() > 800);
+        let autosave = !idea.drawing && idea.text_drag.is_none() && quiet && idea.dirty() && idea.save_error.is_none();
+        if done || act.close {
+            idea.end_text();
+        }
         if save || done || autosave {
-            let saved = self.save_idea(save && save_as);
+            let saved = self.save_idea(save && act.save_as);
             ctx.request_repaint();
             if done && saved {
                 self.go_home();
             }
         }
-        if close && self.confirm_discard() {
-            self.go_home();
+        if pick_picture {
+            let (dir, ctx) = (self.work_dir.clone(), ctx.clone());
+            self.pick(super::creo::PickMode::Open, "Bild einfügen", "Bilder (.png, .jpg, .jpeg)", &["png", "jpg", "jpeg"], Some(dir), "", move |app, path| {
+                if let Some(idea) = app.idea.as_mut() {
+                    idea.import_picture(&ctx, &path);
+                }
+            });
         }
-        if new {
-            self.confirm_new();
+        if new_part {
+            self.part_from_notebook();
         }
-        if open && self.confirm_discard() {
-            if let Some(path) = rfd::FileDialog::new().set_title("Idee öffnen").add_filter("SolidWork Idee", &["prti"]).pick_file() {
-                self.load_idea(path);
-            }
-        }
+        self.page_actions(act);
         self.new_dialogs(ctx);
     }
 }

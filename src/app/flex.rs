@@ -2,7 +2,7 @@
 //! the transform tools (each a regenerable feature with a live preview), recognition of
 //! patterns, symmetry, rounds and chamfers, and editing the feature behind a face.
 
-use super::dlgkit::{btn, cwin, lbl, pad, radio};
+use super::dlgkit::{cwin, lbl, pad, radio};
 use super::icons::Icon;
 use super::ribbon::{drop_menu, group, large, menu_item, split, stack, tiny};
 use super::*;
@@ -91,7 +91,7 @@ impl App {
         let planar = t.faces[seed].planar;
         let axis = t.surface_axis(seed).is_some();
         let (mut apply, mut close) = (false, false);
-        let open = cwin(ctx, "flex_rule", "Geometrieregel", false, pos2(520.0, 180.0), 330.0, |ui| {
+        let open = cwin(ctx, "flex_rule", "Geometrieregel", pos2(520.0, 180.0), 330.0, |ui| {
             pad(ui, 12.0, |ui| {
                 lbl(ui, if planar { "Vorlage: ebene Fläche" } else if axis { "Vorlage: Zylinder- / Kegelfläche" } else { "Vorlage: Freiformfläche" });
                 for (i, r) in Rule::ALL.iter().enumerate() {
@@ -100,15 +100,11 @@ impl App {
                         k = i;
                     }
                 }
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if btn(ui, "Auswählen", 100.0, 1) {
-                        apply = true;
-                    }
-                    if btn(ui, "Schließen", 90.0, 0) {
-                        close = true;
-                    }
-                });
+                match super::dlgkit::footer(ui, &[], &[("Auswählen", true), ("Schließen", true)]) {
+                    Some("Auswählen") => apply = true,
+                    Some("Schließen") => close = true,
+                    _ => {}
+                }
             });
         });
         let rule = Rule::ALL[k];

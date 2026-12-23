@@ -70,7 +70,7 @@ pub fn board_part(b: &Board, name: &str) -> Result<ModelData, String> {
     m.next_id = 20;
     m.appearance.color = [0.12, 0.42, 0.22];
     m.density = 1.85e-6;
-    m.parameters.push(Parameter { name: "DICKE".into(), expr: format!("{}", b.thickness), note: "Leiterplattendicke".into() });
+    m.parameters.push(Parameter { name: "DICKE".into(), expr: format!("{}", b.thickness), note: "Leiterplattendicke".into(), kind: Default::default(), unit: String::new() });
     Ok(m)
 }
 
@@ -240,7 +240,7 @@ pub fn component_meshes(b: &Board) -> Vec<(super::model3d::Mat, Vec<ImportFace>)
 /// Component bodies as one import feature (all materials together).
 pub fn parts_import(b: &Board) -> ImportDef {
     let faces = component_meshes(b).into_iter().flat_map(|x| x.1).collect();
-    ImportDef { source: "Leiterplatte (Bauteile)".into(), format: "SolidWork-PCB".into(), faces }
+    ImportDef { source: "Leiterplatte (Bauteile)".into(), format: "SolidWork-PCB".into(), faces, body: None }
 }
 
 /// Solid outer foil with plated and non-plated drill openings. Union pads, tracks and
@@ -283,7 +283,7 @@ pub fn copper_import(b: &Board) -> ImportDef {
             }
         }
     }
-    ImportDef { source: "Leiterplatte (Kupfer)".into(), format: "SolidWork-PCB".into(), faces: m.faces }
+    ImportDef { source: "Leiterplatte (Kupfer)".into(), format: "SolidWork-PCB".into(), faces: m.faces, body: None }
 }
 
 /// Separate bodies retain the bearing faces and drill axes of the laminate when the
@@ -305,7 +305,7 @@ pub fn populated_part(b: &Board, name: &str) -> Result<ModelData, String> {
     let mut m = board_part(b, name)?;
     add_import_body(&mut m, "Kupfer", [0.85, 0.66, 0.30], copper_import(b));
     for (mat, faces) in component_meshes(b) {
-        add_import_body(&mut m, &mat.name(), mat.rgb(), ImportDef { source: "Bestückung".into(), format: "SolidWork-PCB".into(), faces });
+        add_import_body(&mut m, &mat.name(), mat.rgb(), ImportDef { source: "Bestückung".into(), format: "SolidWork-PCB".into(), faces, body: None });
     }
     Ok(m)
 }
@@ -316,7 +316,7 @@ pub fn module_part(module: super::modules::Module) -> Result<(ModelData, Board),
     let hardware = module.hardware(0.0);
     for (mat, v, t) in hardware.parts {
         let face = place_local(&b.footprints[0], b.thickness, &v, &t);
-        add_import_body(&mut m, &mat.name(), mat.rgb(), ImportDef { source: module.name().into(), format: "SolidWork-PCB".into(), faces: vec![face] });
+        add_import_body(&mut m, &mat.name(), mat.rgb(), ImportDef { source: module.name().into(), format: "SolidWork-PCB".into(), faces: vec![face], body: None });
     }
     Ok((m, b))
 }
@@ -341,7 +341,7 @@ pub fn assembly(b: &Board, name: &str) -> Result<AssemblyData, String> {
     mats.sort_by_key(|x| x.0);
     let parts: Vec<ModelData> = mats
         .into_iter()
-        .map(|(mat, faces)| import_part(&format!("{}_{}", base, mat.name()), ImportDef { source: format!("Leiterplatte (Bauteile, {})", mat.name().to_lowercase()), format: "SolidWork-PCB".into(), faces }, mat.rgb()))
+        .map(|(mat, faces)| import_part(&format!("{}_{}", base, mat.name()), ImportDef { source: format!("Leiterplatte (Bauteile, {})", mat.name().to_lowercase()), format: "SolidWork-PCB".into(), faces, body: None }, mat.rgb()))
         .collect();
     let mut asm = AssemblyData::new(&format!("{}_ASM", base));
     let mut id = 100;

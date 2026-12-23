@@ -1,4 +1,4 @@
-//! Werkzeuge ▸ Assembler uses the ordinary component placement dashboard and .pfasm files.
+//! Werkzeuge ▸ Assembler uses the ordinary component placement dashboard and .swasm files.
 use super::icons::Icon;
 use super::ribbon::{drop_menu, group, large, menu_entry, small, split, stack};
 use super::*;
@@ -58,26 +58,26 @@ impl BenchWindow {
     }
     fn show(&mut self, ctx: &egui::Context) -> bool {
         let mut open = true;
-        egui::Window::new(&self.title).id(egui::Id::new("assembler_gpio")).open(&mut open).default_size([550.0, 430.0]).show(ctx, |ui| {
+        open &= dlgkit::Dlg::new("assembler_gpio", &self.title).resizable([550.0, 430.0]).show(ctx, |ui| {
             ui.label("USB oder Labornetzteil einschalten und GPIO-Ausgänge schalten. Die Messpunkte folgen dem gerouteten Kupfer.");
             ui.small("Statisches GPIO-Modell · ideale Versorgung · rote LED mit 2 V Flussspannung");
             if self.bench.chips.is_empty() {
                 ui.label("Prüfpads über das Labornetzteil speisen oder im PCB-Editor ein Rechnermodul platzieren.");
             }
             for chip in &mut self.bench.chips {
-                ui.checkbox(&mut chip.usb, format!("USB · {}", chip.label));
+                dlgkit::check(ui, &mut chip.usb, format!("USB · {}", chip.label));
             }
             ui.collapsing("Labornetzteil an Prüfpads", |ui| {
                 let supply = &mut self.bench.supply;
                 let contacts = &self.bench.contacts;
                 let label = |i: usize| contacts.get(i).map(|c| format!("{} · {} {}", c.reference, c.number, c.name)).unwrap_or_default();
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut supply.on, "Ein");
+                    dlgkit::check(ui, &mut supply.on, "Ein");
                     ui.selectable_value(&mut supply.five_volts, false, "3,3 V");
                     ui.selectable_value(&mut supply.five_volts, true, "5 V");
                 });
                 for (title, pin) in [("Plus", &mut supply.positive), ("Masse", &mut supply.ground)] {
-                    egui::ComboBox::from_label(title).selected_text(label(*pin)).show_ui(ui, |ui| {
+                    egui::ComboBox::from_label(title).icon(dlgkit::list_arrow).selected_text(label(*pin)).show_ui(ui, |ui| {
                         for i in 0..contacts.len() {
                             ui.selectable_value(pin, i, label(i));
                         }
@@ -86,7 +86,7 @@ impl BenchWindow {
             });
             ui.horizontal(|ui| {
                 ui.label("Pin oder Netz suchen");
-                ui.text_edit_singleline(&mut self.filter);
+                ui.add(dlgkit::edit(&mut self.filter));
             });
             let readings = self.bench.read();
             for (chip, on) in self.bench.chips.iter().zip(readings.running) {
@@ -103,7 +103,7 @@ impl BenchWindow {
             }
             let query = self.filter.trim().to_lowercase();
             egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                egui::Grid::new("gpio_contacts").striped(true).spacing([12.0, 3.0]).show(ui, |ui| {
+                egui::Grid::new("gpio_contacts").min_row_height(20.0).striped(true).spacing([12.0, 3.0]).show(ui, |ui| {
                     for h in ["Kontakt", "Pin", "Netz", "Ausgang", "Messwert"] {
                         ui.strong(h);
                     }
@@ -142,7 +142,7 @@ impl BenchWindow {
 impl App {
     pub fn assembler_group(&mut self, ui: &mut egui::Ui) {
         group(ui, "Montage", |ui| {
-            if large(ui, Icon::FabAssembler, "Assembler", !self.busy() && self.drw.is_none() && self.idea.is_none(), false)
+            if large(ui, Icon::FabAssembler, "Assembler", !self.busy() && self.drw.is_none() && !self.page_open(), false)
                 .on_hover_text("Baugruppe mit Teilen, Schrauben und bestückten Leiterplatten zusammenbauen")
                 .clicked()
             {
@@ -152,7 +152,7 @@ impl App {
     }
 
     pub fn open_assembler(&mut self) {
-        if self.busy() || self.drw.is_some() || self.idea.is_some() {
+        if self.busy() || self.drw.is_some() || self.page_open() {
             return;
         }
         if self.editing_from_asm().is_some() {
@@ -229,14 +229,16 @@ impl App {
     }
 
     fn choose_assembler_files(&mut self) {
-        if let Some(paths) = rfd::FileDialog::new()
-            .set_title("Teile für die Baugruppe auswählen")
-            .set_directory(&self.browser_dir)
-            .add_filter("Teile und 3D-Modelle", &["pfprt", "step", "stp", "p21", "stl", "obj"])
-            .pick_files()
-        {
-            self.queue_assembler_files(paths);
-        }
+        let dir = self.browser_dir.clone();
+        self.pick(
+            super::creo::PickMode::Open,
+            "Teil für die Baugruppe auswählen",
+            "Teile und 3D-Modelle (SolidWork, STEP, STL, OBJ)",
+            &["swprt", "pfprt", "step", "stp", "p21", "stl", "obj"],
+            Some(dir),
+            "",
+            |app, p| app.queue_assembler_files(vec![p]),
+        );
     }
 
     pub fn queue_assembler_files(&mut self, paths: Vec<PathBuf>) {
@@ -245,7 +247,7 @@ impl App {
         }
         for path in paths {
             let name = path.to_string_lossy().to_lowercase();
-            if name.ends_with(".pfprt") || super::creo::is_neutral_file(&name) && !super::drawimport::is_drawing2d(&name) {
+            if crate::filetypes::is_part(&name) || super::creo::is_neutral_file(&name) && !super::drawimport::is_drawing2d(&name) {
                 self.asm.as_mut().unwrap().assembler.pending.push_back(path);
             } else {
                 self.say(format!("{} ist keine unterstützte Teiledatei.", path.display()), MsgKind::Warning);
@@ -563,17 +565,17 @@ impl App {
         }
         let mut open = true;
         let mut insert = false;
-        egui::Window::new("Schraube einbauen").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
+        open &= dlgkit::Dlg::new("asm_screw_dlg", "Schraube einbauen").at(egui::pos2(420.0, 200.0)).width(300.0).show(ctx, |ui| {
             egui::Grid::new("asm_screw").spacing([14.0, 8.0]).show(ui, |ui| {
                 ui.label("Kopf / Antrieb");
-                egui::ComboBox::from_id_salt("asm_head").selected_text(a.head.label()).show_ui(ui, |ui| {
+                dlgkit::list("asm_head").selected_text(a.head.label()).show_ui(ui, |ui| {
                     for h in Head::ALL {
                         ui.selectable_value(&mut a.head, h, h.label());
                     }
                 });
                 ui.end_row();
                 ui.label("Gewinde");
-                egui::ComboBox::from_id_salt("asm_thread").selected_text(ISO[a.thread].name).show_ui(ui, |ui| {
+                dlgkit::list("asm_thread").selected_text(ISO[a.thread].name).show_ui(ui, |ui| {
                     for (i, spec) in ISO.iter().enumerate() {
                         ui.selectable_value(&mut a.thread, i, format!("{} × {} mm", spec.name, spec.pitch));
                     }
@@ -583,8 +585,7 @@ impl App {
                 ui.add(egui::DragValue::new(&mut a.length).range(1..=200).suffix(" mm"));
                 ui.end_row();
             });
-            ui.separator();
-            insert = ui.button("Platzieren").clicked();
+            insert = dlgkit::footer(ui, &[], &[("Platzieren", true)]).is_some();
         });
         a.screws = open && !insert;
         if insert {

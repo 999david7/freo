@@ -24,14 +24,14 @@ fn write_parts(dir: &std::path::Path) {
     let mut base = ModelData::new_part("BASE");
     base.features.push(feat(10, extrude(Sketch::rect(100.0, 60.0, 0.0, 0.0), 20.0)));
     let FeatureKind::Hole(mut h) = FeatureKind::new_hole() else { unreachable!() };
-    h.plane = Some(PlaneRef::Face(FaceRef { point: V3::new(0.0, 20.0, 0.0), normal: V3::Y }));
+    h.plane = Some(PlaneRef::Face(FaceRef { point: V3::new(0.0, 20.0, 0.0), normal: V3::Y, owner: None, key: None }));
     h.diameter = Dim::v(10.0);
     h.through_all = true;
     base.features.push(Feature { id: 11, name: "Hole 1".into(), suppressed: false, hidden: false, kind: FeatureKind::Hole(h) });
     let mut peg = ModelData::new_part("PEG");
     peg.features.push(feat(10, extrude(Sketch::circle(5.0, 0.0, 0.0), 30.0)));
-    std::fs::write(dir.join("base.pfprt"), serde_json::to_string(&base).unwrap()).unwrap();
-    std::fs::write(dir.join("peg.pfprt"), serde_json::to_string(&peg).unwrap()).unwrap();
+    std::fs::write(dir.join("base.swprt"), serde_json::to_string(&base).unwrap()).unwrap();
+    std::fs::write(dir.join("peg.swprt"), serde_json::to_string(&peg).unwrap()).unwrap();
 }
 
 /// A face of component `comp` on screen, chosen by `score` (highest wins).
@@ -54,14 +54,14 @@ fn assemble_place_edit_and_save() {
     assert!(app.in_asm());
 
     // first component goes to the Default location
-    app.assemble_path(dir.join("base.pfprt"));
+    app.assemble_path(dir.join("base.swprt"));
     assert!(app.placing());
     assert!(app.place_editor().unwrap().status.is_full());
     app.place_finish();
     assert_eq!(app.asm.as_ref().unwrap().data.components.len(), 1);
 
     // second: coaxial with the hole, then mate the bottom to the top face
-    app.assemble_path(dir.join("peg.pfprt"));
+    app.assemble_path(dir.join("peg.swprt"));
     let id = app.place_editor().unwrap().comp.id;
     let shaft = face_of(&app, id, false, |_, _| 0.0);
     app.handle_pick(Some(Pick::Face(shaft)), false);
@@ -126,11 +126,11 @@ fn assemble_place_edit_and_save() {
     app.toggle_exploded();
 
     // save (writes the modified part back to its file) and reopen
-    let path = dir.join("asm0001.pfasm");
+    let path = dir.join("asm0001.swasm");
     app.path = Some(path.clone());
     app.save(false);
     assert!(!app.dirty);
-    let peg_back: ModelData = serde_json::from_str(&std::fs::read_to_string(dir.join("peg.pfprt")).unwrap()).unwrap();
+    let peg_back: ModelData = serde_json::from_str(&std::fs::read_to_string(dir.join("peg.swprt")).unwrap()).unwrap();
     assert!(matches!(&peg_back.features[4].kind, FeatureKind::Extrude(e) if e.depth.0 == "45"));
     let mut app2 = App::new(None);
     app2.load(path);

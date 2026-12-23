@@ -50,8 +50,7 @@ fn slicer_flags_abrasive_filament_on_a_brass_nozzle() {
 
 #[test]
 fn slicer_warns_about_warping_and_tall_thin_parts() {
-    let mut s = Settings::default();
-    s.filament = printers::filament_presets().into_iter().find(|f| f.material == Material::Abs).unwrap();
+    let mut s = Settings { filament: printers::filament_presets().into_iter().find(|f| f.material == Material::Abs).unwrap(), ..Default::default() };
     s.printer.heated_chamber = false;
     let tower = PartInfo { size: [10.0, 10.0, 80.0], fits: true };
     let t = tipps_rules::slicer(&s, &slice_state(Some(tower)));
@@ -84,9 +83,11 @@ fn cnc_starts_at_setup() {
 
 #[test]
 fn cnc_flags_hard_material_on_a_router_and_oversized_stock() {
-    let mut s = Setup::default();
-    s.machine = all_machines().into_iter().find(|m| m.kind == MachineKind::Router).unwrap();
-    s.material = MATERIALS.iter().position(|m| m.needs_mill).expect("a material that needs a mill");
+    let s = Setup {
+        machine: all_machines().into_iter().find(|m| m.kind == MachineKind::Router).unwrap(),
+        material: MATERIALS.iter().position(|m| m.needs_mill).expect("a material that needs a mill"),
+        ..Default::default()
+    };
     let huge = [s.machine.x + 100.0, 50.0, s.machine.clearance + 10.0];
     let t = tipps_rules::cnc(&s, &cam_state(Some(huge)));
     assert!(t.has("zu hart für diese Fräse"), "{:?}", t.items);

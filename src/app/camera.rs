@@ -166,6 +166,16 @@ impl Camera {
         self.rot = q.normalize();
     }
 
+    /// Like `orbit`, but left and right turn about the vertical axis of the world, so the part
+    /// never tilts sideways (a turntable).
+    pub fn orbit_upright(&mut self, dx: f32, dy: f32) {
+        let k = 0.008;
+        let q = DQuat::from_axis_angle(V3::Y, -dx as f64 * k) * self.rot * DQuat::from_axis_angle(V3::X, -dy as f64 * k);
+        let delta = q * self.rot.inverse();
+        self.target = self.spin_center + delta * (self.target - self.spin_center);
+        self.rot = q.normalize();
+    }
+
     pub fn pan(&mut self, dx: f32, dy: f32, h: f32) {
         let ps = self.pixel_size(h);
         self.target -= self.right() * (dx as f64 * ps) - self.up() * (dy as f64 * ps);
@@ -186,7 +196,7 @@ impl Camera {
         let (c, d) = if b.is_empty() { (V3::ZERO, 200.0) } else { (b.center(), b.diagonal().max(1.0)) };
         self.target = c;
         self.spin_center = c;
-        self.scale = d * 0.5 * 1.15 / (aspect as f64).min(1.0).max(0.4);
+        self.scale = d * 0.5 * 1.15 / (aspect as f64).clamp(0.4, 1.0);
         self.depth = d * 10.0 + 1000.0;
     }
 }

@@ -167,11 +167,17 @@ fn fold(s: &mut Session, hs: &[Handle], op: Op) -> Result<Value> {
 
 fn run_union(s: &mut Session, p: &Value) -> Result<Value> {
     let hs = targets(s, p)?;
+    if let Some(v) = crate::cmd::solid3d::fold_hook(s, &hs, crate::cmd::solid3d::BoolOp::Union)? {
+        return Ok(v);
+    }
     fold(s, &hs, Op::Union)
 }
 
 fn run_intersect(s: &mut Session, p: &Value) -> Result<Value> {
     let hs = targets(s, p)?;
+    if let Some(v) = crate::cmd::solid3d::fold_hook(s, &hs, crate::cmd::solid3d::BoolOp::Intersect)? {
+        return Ok(v);
+    }
     fold(s, &hs, Op::Intersect)
 }
 
@@ -181,6 +187,9 @@ fn handles(p: &Value, key: &str) -> Result<Vec<Handle>> {
 }
 
 fn subtract(s: &mut Session, from: &[Handle], remove: &[Handle]) -> Result<Value> {
+    if let Some(v) = crate::cmd::solid3d::subtract_hook(s, from, remove)? {
+        return Ok(v);
+    }
     let (a, b) = (regions(s, from)?, regions(s, remove)?);
     let Some(((h0, first), rest)) = a.split_first() else { return Err(other("Select regions to subtract from.")) };
     let mut acc = first.clone();
@@ -256,6 +265,9 @@ impl Interactive for SubtractM {
 /// implausible.
 fn run_massprop(s: &mut Session, p: &Value) -> Result<Value> {
     let hs = targets(s, p)?;
+    if let Some(v) = crate::cmd::solid3d::massprop_hook(s, &hs)? {
+        return Ok(v);
+    }
     let rs = regions(s, &hs)?;
     if rs.is_empty() {
         return Err(other("Select one or more regions."));

@@ -29,14 +29,35 @@ cp "$ICONSET/tmp_512.png" "$ICONSET/icon_512x512.png"
 cp "$ICONSET/tmp_1024.png" "$ICONSET/icon_512x512@2x.png"
 rm "$ICONSET"/tmp_*.png
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/SolidWork.icns"
-IDEASET=target/SolidWorkIdee.iconset
-mkdir -p "$IDEASET"
-for size in 16 32 128 256 512; do
-  sips -s format png -z "$size" "$size" assets/solidwork-idee.svg --out "$IDEASET/icon_${size}x${size}.png" >/dev/null
-  retina=$((size * 2))
-  sips -s format png -z "$retina" "$retina" assets/solidwork-idee.svg --out "$IDEASET/icon_${size}x${size}@2x.png" >/dev/null
-done
-iconutil -c icns "$IDEASET" -o "$APP/Contents/Resources/SolidWorkIdee.icns"
+# document icons, one per file type (made by scripts/file-icons.sh from assets/Icons/File-Extensions)
+FT=assets/Icons/File-Extensions
+DOCTYPES=""; UTIS=""
+while IFS="$(printf '\t')" read -r ext role progid mime name_en name_de; do
+  case "$ext" in ''|'#'*) continue;; esac
+  [ "$role" = "-" ] && continue   # not opened by SolidWork yet
+  cp "$FT/icns/$ext.icns" "$APP/Contents/Resources/doc-$ext.icns"
+  rank=""; [ "$role" = "Viewer" ] && rank="
+    <key>LSHandlerRank</key><string>Alternate</string>"
+  uti=""
+  if [ "$role" = "Editor" ]; then
+    # SolidWork's own types get a real type identifier with the icon (else macOS makes a dyn.* type)
+    uti="
+    <key>LSItemContentTypes</key><array><string>io.github.dwi-inc.solidwork.$ext</string></array>"
+    UTIS="$UTIS<dict>
+    <key>UTTypeIdentifier</key><string>io.github.dwi-inc.solidwork.$ext</string>
+    <key>UTTypeDescription</key><string>$name_en</string>
+    <key>UTTypeIconFile</key><string>doc-$ext.icns</string>
+    <key>UTTypeConformsTo</key><array><string>public.data</string><string>public.content</string></array>
+    <key>UTTypeTagSpecification</key><dict><key>public.filename-extension</key><array><string>$ext</string></array></dict>
+  </dict>"
+  fi
+  DOCTYPES="$DOCTYPES<dict>
+    <key>CFBundleTypeName</key><string>$name_en</string>
+    <key>CFBundleTypeIconFile</key><string>doc-$ext.icns</string>
+    <key>CFBundleTypeExtensions</key><array><string>$ext</string></array>
+    <key>CFBundleTypeRole</key><string>$role</string>$rank$uti
+  </dict>"
+done < "$FT/types.tsv"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -51,39 +72,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>NSHighResolutionCapable</key><true/>
-  <key>CFBundleDocumentTypes</key><array><dict>
-    <key>CFBundleTypeName</key><string>SolidWork Idee</string>
-    <key>CFBundleTypeIconFile</key><string>SolidWorkIdee.icns</string>
-    <key>CFBundleTypeExtensions</key><array><string>prti</string></array>
-    <key>CFBundleTypeRole</key><string>Editor</string>
-  </dict><dict>
-    <key>CFBundleTypeName</key><string>SolidWork Part</string>
-    <key>CFBundleTypeExtensions</key><array><string>pfprt</string></array>
-    <key>CFBundleTypeRole</key><string>Editor</string>
-  </dict><dict>
-    <key>CFBundleTypeName</key><string>SolidWork Assembly</string>
-    <key>CFBundleTypeExtensions</key><array><string>pfasm</string></array>
-    <key>CFBundleTypeRole</key><string>Editor</string>
-  </dict><dict>
-    <key>CFBundleTypeName</key><string>SolidWork Drawing</string>
-    <key>CFBundleTypeExtensions</key><array><string>pfdrw</string></array>
-    <key>CFBundleTypeRole</key><string>Editor</string>
-  </dict><dict>
-    <key>CFBundleTypeName</key><string>STEP Model</string>
-    <key>CFBundleTypeExtensions</key><array><string>stp</string><string>step</string><string>p21</string></array>
-    <key>CFBundleTypeRole</key><string>Viewer</string>
-    <key>LSHandlerRank</key><string>Alternate</string>
-  </dict><dict>
-    <key>CFBundleTypeName</key><string>Mesh Model</string>
-    <key>CFBundleTypeExtensions</key><array><string>stl</string><string>obj</string></array>
-    <key>CFBundleTypeRole</key><string>Viewer</string>
-    <key>LSHandlerRank</key><string>Alternate</string>
-  </dict><dict>
-    <key>CFBundleTypeName</key><string>Creo Model</string>
-    <key>CFBundleTypeExtensions</key><array><string>prt</string><string>asm</string><string>drw</string></array>
-    <key>CFBundleTypeRole</key><string>Viewer</string>
-    <key>LSHandlerRank</key><string>Alternate</string>
-  </dict></array>
+  <key>UTExportedTypeDeclarations</key><array>$UTIS</array>
+  <key>CFBundleDocumentTypes</key><array>$DOCTYPES</array>
 </dict></plist>
 PLIST
 echo "Built $APP"

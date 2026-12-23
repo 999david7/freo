@@ -263,6 +263,22 @@ fn overhang_gets_support_only_when_enabled() {
             assert!(sup_len(&r) < sup_len(&grid), "tree {:.0} mm, grid {:.0} mm", sup_len(&r), sup_len(&grid));
         }
     }
+    // every pattern of normal support prints, and they are not all the same
+    s.process.support_style = SupportStyle::Grid;
+    let mut lens = vec![];
+    for pat in SupportPattern::ALL {
+        s.process.support_pattern = pat;
+        let r = run(&mesh, &s);
+        let len: f64 = r.plan.layers.iter().flat_map(|l| &l.paths).filter(|p| p.role == Role::Support).map(|p| p.len()).sum();
+        assert!(len > 0.0, "{:?}", pat);
+        assert!(r.out.gcode.contains(&format!("; support_base_pattern = {}", pat.orca())), "{:?}", pat);
+        lens.push(len);
+    }
+    for a in 0..lens.len() {
+        for b in a + 1..lens.len() {
+            assert!((lens[a] - lens[b]).abs() > 1.0, "{:?}", lens);
+        }
+    }
 }
 
 /// Two 5 mm posts 10 mm apart under a 3 mm roof: the gap is a bridge.
@@ -460,7 +476,7 @@ fn preview_geometry_is_bounded_for_huge_prints() {
     use freo::app::print3d::{build_beads, BEAD_BUDGET};
     use freo::slicer::gcode::{Kind, Move};
     use freo::slicer::plan::Role;
-    let mv = |a: [f32; 3], b: [f32; 3], kind: Kind| Move { a, b, kind, role: Role::SparseInfill, width: 0.45, height: 0.2, speed: 100.0, fan: 1.0, temp: 210.0, e: 0.01, layer: 0, t: 0.0 };
+    let mv = |a: [f32; 3], b: [f32; 3], kind: Kind| Move { a, b, kind, role: Role::SparseInfill, width: 0.45, height: 0.2, speed: 100.0, fan: 1.0, temp: 210.0, e: 0.01, layer: 0, t: 0.0, tool: 0 };
     // 4 M tiny segments along gently curving waves, with a travel every 2000
     let mut moves = Vec::with_capacity(4_000_000);
     let mut p = [0.0f32, 0.0, 0.2];

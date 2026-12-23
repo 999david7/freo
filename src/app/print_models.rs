@@ -186,6 +186,21 @@ pub fn load(path: &Path) -> Result<Arc<ModelMesh>, String> {
     Ok(m)
 }
 
+/// Reads the chosen printer and plate in the background, so that the slicer opens without a
+/// pause the first time.
+pub fn preload(p: &crate::slicer::config::Printer) {
+    let (vendor, model, plate_id) = (p.vendor.clone(), p.model.clone(), p.plate_model.clone());
+    std::thread::spawn(move || {
+        if let Some(f) = printer_model(&vendor, &model) {
+            let _ = load(&f);
+        }
+        if let Some(a) = plate(&plate_id) {
+            let _ = load(&a.mesh);
+            let _ = texture(&a.texture);
+        }
+    });
+}
+
 pub fn parse(data: &[u8]) -> Result<ModelMesh, String> {
     if data.len() < 8 || !matches!(&data[..4], b"SWM1" | b"SWM2" | b"SWM3") {
         return Err("kein SWM1-Modell".into());
@@ -246,8 +261,8 @@ mod tests {
         assert!(m.opaque.len() > STRIDE * 1000);
         assert_eq!(m.opaque.len() % (3 * STRIDE), 0);
         // real finishes: some metal, some rough plastic
-        assert!(m.opaque.chunks_exact(STRIDE).any(|v| v[9] > 0.5));
-        assert!(m.opaque.chunks_exact(STRIDE).any(|v| v[9] < 0.1 && v[10] > 0.4));
+        assert!(m.opaque.as_chunks::<STRIDE>().0.iter().any(|v| v[9] > 0.5));
+        assert!(m.opaque.as_chunks::<STRIDE>().0.iter().any(|v| v[9] < 0.1 && v[10] > 0.4));
         assert!(m.plate_size().is_some() && m.bbox().is_some());
         for pl in plates() {
             let m = load(&pl.mesh).unwrap();

@@ -18,13 +18,12 @@ fn table() -> (Vec<Shapes>, Vec<f64>) {
 fn supported(q: &Process) -> f64 {
     let (s, h) = table();
     let sup = support::generate(&s, &h, q, 0.45);
-    sup.base.iter().chain(sup.interface.iter()).map(|l| freo::slicer::poly::area(l)).sum()
+    sup.base.iter().chain(sup.interface.iter()).map(freo::slicer::poly::area).sum()
 }
 
 #[test]
 fn painted_support_works_with_support_off() {
-    let mut q = Process::default();
-    q.support = false;
+    let mut q = Process { support: false, ..Default::default() };
     assert_eq!(supported(&q), 0.0);
     // under the left wing only
     q.paint.push(PaintMark { kind: PaintKind::Support, at: [4.0, 15.0, 4.0], r: 4.0 });
@@ -36,9 +35,7 @@ fn painted_support_works_with_support_off() {
 
 #[test]
 fn blocked_support_leaves_the_wing_free() {
-    let mut q = Process::default();
-    q.support = true;
-    q.support_build_plate_only = false;
+    let mut q = Process { support: true, support_build_plate_only: false, ..Default::default() };
     let all = supported(&q);
     assert!(all > 0.0);
     q.paint.push(PaintMark { kind: PaintKind::Block, at: [5.0, 15.0, 4.0], r: 8.0 });

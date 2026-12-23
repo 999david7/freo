@@ -3,7 +3,7 @@
 //! with Anmerkungs-KEs grouping them, moving / reattaching / removing, Bemaßungen bereinigen and
 //! the Abfrage list.
 
-use super::creo::{dialog_header, fieldset};
+use super::creo::fieldset;
 use super::drawing::{gsymbol, Prim};
 use super::icons::{self, Icon};
 use super::ribbon::{group, group_drop, group_menu, large, menu_item, stack, theme::*, tiny};
@@ -908,12 +908,7 @@ impl App {
         let groups = self.data.annot_groups.clone();
         let value = self.annot_text(&a);
         let (mut open, mut close) = (true, false);
-        egui::Window::new("Anmerkung").id(egui::Id::new("annot_props")).title_bar(false).collapsible(false).resizable(false).default_pos(pos2(470.0, 160.0)).show(ctx, |ui| {
-            if dialog_header(ui, kind_name(&a.kind)) {
-                open = false;
-            }
-            ui.set_width(320.0);
-            ui.add_space(6.0);
+        open &= dlgkit::Dlg::new("annot_props", kind_name(&self.data.annots[idx].kind)).at(pos2(470.0, 160.0)).width(320.0).show(ctx, |ui| {
             let row = |ui: &mut egui::Ui, l: &str| {
                 ui.add_sized(vec2(110.0, 24.0), egui::Label::new(RichText::new(l).size(14.0)));
             };
@@ -923,10 +918,10 @@ impl App {
                         row(ui, "Wert:");
                         ui.label(RichText::new(value.clone()).size(14.0).strong());
                     });
-                    ui.checkbox(reference, "Referenzbemaßung (in Klammern)");
+                    dlgkit::check(ui, reference, "Referenzbemaßung (in Klammern)");
                     fieldset(ui, "Toleranz", |ui| {
                         let mut on = tol.is_some();
-                        if ui.checkbox(&mut on, "Toleranz anzeigen").changed() {
+                        if dlgkit::check(ui, &mut on, "Toleranz anzeigen").changed() {
                             *tol = if on { Some((0.1, -0.1)) } else { None };
                         }
                         if let Some((u, l)) = tol {
@@ -957,7 +952,7 @@ impl App {
                 AnnotKind::Finish { kind, value } => {
                     ui.horizontal(|ui| {
                         row(ui, "Verfahren:");
-                        egui::ComboBox::from_id_salt("fin_kind").width(190.0).selected_text(kind.name()).show_ui(ui, |ui| {
+                        dlgkit::list("fin_kind").width(190.0).selected_text(kind.name()).show_ui(ui, |ui| {
                             for k in FinishKind::ALL {
                                 ui.selectable_value(kind, k, k.name());
                             }
@@ -965,25 +960,25 @@ impl App {
                     });
                     ui.horizontal(|ui| {
                         row(ui, "Anforderung:");
-                        ui.add(egui::TextEdit::singleline(value).desired_width(180.0));
+                        ui.add(dlgkit::edit(value).desired_width(180.0));
                     });
                 }
                 AnnotKind::Datum { letter } => {
                     ui.horizontal(|ui| {
                         row(ui, "Bezug:");
-                        ui.add(egui::TextEdit::singleline(letter).desired_width(60.0).char_limit(3));
+                        ui.add(dlgkit::edit(letter).desired_width(60.0).char_limit(3));
                     });
                 }
                 AnnotKind::DatumTarget { label } => {
                     ui.horizontal(|ui| {
                         row(ui, "Bezeichnung:");
-                        ui.add(egui::TextEdit::singleline(label).desired_width(80.0).char_limit(5));
+                        ui.add(dlgkit::edit(label).desired_width(80.0).char_limit(5));
                     });
                 }
                 AnnotKind::Gtol { ch, diameter, value, mat, datums } => {
                     ui.horizontal(|ui| {
                         row(ui, "Eigenschaft:");
-                        egui::ComboBox::from_id_salt("gt_ch").width(180.0).selected_text(ch.name()).show_ui(ui, |ui| {
+                        dlgkit::list("gt_ch").width(180.0).selected_text(ch.name()).show_ui(ui, |ui| {
                             for c in GChar::ALL {
                                 ui.selectable_value(ch, c, c.name());
                             }
@@ -992,11 +987,11 @@ impl App {
                     ui.horizontal(|ui| {
                         row(ui, "Toleranzwert:");
                         ui.add(egui::DragValue::new(value).speed(0.005).range(0.0..=100.0).max_decimals(3));
-                        ui.checkbox(diameter, "⌀ Zone");
+                        dlgkit::check(ui, diameter, "⌀ Zone");
                     });
                     ui.horizontal(|ui| {
                         row(ui, "Materialbed.:");
-                        egui::ComboBox::from_id_salt("gt_mat").width(180.0).selected_text(mat.name()).show_ui(ui, |ui| {
+                        dlgkit::list("gt_mat").width(180.0).selected_text(mat.name()).show_ui(ui, |ui| {
                             for m in MatCond::ALL {
                                 ui.selectable_value(mat, m, m.name());
                             }
@@ -1007,7 +1002,7 @@ impl App {
                         ui.horizontal(|ui| {
                             row(ui, "Bezüge:");
                             for d in datums.iter_mut() {
-                                ui.add(egui::TextEdit::singleline(d).desired_width(40.0).char_limit(3));
+                                ui.add(dlgkit::edit(d).desired_width(40.0).char_limit(3));
                             }
                         });
                     }
@@ -1017,7 +1012,7 @@ impl App {
             ui.horizontal(|ui| {
                 row(ui, "Anmerkungs-KE:");
                 let cur = a.group.and_then(|g| groups.iter().find(|x| x.id == g)).map(|g| g.name.clone()).unwrap_or_else(|| "—".into());
-                egui::ComboBox::from_id_salt("an_grp").width(180.0).selected_text(cur).show_ui(ui, |ui| {
+                dlgkit::list("an_grp").width(180.0).selected_text(cur).show_ui(ui, |ui| {
                     ui.selectable_value(&mut a.group, None, "—");
                     for g in &groups {
                         ui.selectable_value(&mut a.group, Some(g.id), &g.name);
@@ -1028,20 +1023,15 @@ impl App {
                 row(ui, "Ebene:");
                 ui.label(RichText::new(&a.plane).size(14.0));
             });
-            ui.add_space(8.0);
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.add(egui::Button::new("Verschieben").min_size(vec2(100.0, 28.0))).clicked() {
+            match dlgkit::footer(ui, &[("Verschieben", true)], &[("Schließen", true)]) {
+                Some("Verschieben") => {
                     self.creo.annot3.sel = vec![id];
                     self.creo.annot3.tool = Some(ATool::Move);
                     self.say(ATool::Move.prompt(), MsgKind::Prompt);
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(egui::Button::new("Schließen").min_size(vec2(100.0, 28.0))).clicked() {
-                        close = true;
-                    }
-                });
-            });
+                Some(_) => close = true,
+                None => {}
+            }
         });
         if a != self.data.annots[idx] {
             self.data.annots[idx] = a;
@@ -1056,7 +1046,7 @@ impl App {
         if !self.creo.annot3.query {
             return;
         }
-        let mut open = true;
+        let (mut open, mut close) = (true, false);
         // with geometry selected, only the annotations on it
         let on_sel: Vec<ARef> = self.selection.iter().filter_map(|p| self.aref_of(*p)).collect();
         let rows: Vec<(u64, Icon, String, String, String, String)> = self
@@ -1082,57 +1072,51 @@ impl App {
         let mut pick = None;
         let mut edit = None;
         let mut remove = false;
-        egui::Window::new("Anmerkungsabfrage").id(egui::Id::new("annot_query")).open(&mut open).collapsible(false).default_width(560.0).default_pos(pos2(420.0, 160.0)).show(
-            ctx,
-            |ui| {
-                ui.label(
-                    RichText::new(if on_sel.is_empty() {
-                        format!("{} Anmerkung(en) im Modell", rows.len())
-                    } else {
-                        format!("{} Anmerkung(en) an der gewählten Geometrie", rows.len())
-                    })
-                    .color(LABEL),
-                );
-                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                    egui::Grid::new("aq_grid").num_columns(4).striped(true).spacing(vec2(14.0, 6.0)).show(ui, |ui| {
-                        for h in ["Typ", "Text / Wert", "Referenzen", "Anmerkungs-KE"] {
-                            ui.label(RichText::new(h).strong());
+        open &= dlgkit::Dlg::new("annot_query", "Anmerkungsabfrage").at(pos2(420.0, 160.0)).width(580.0).show(ctx, |ui| {
+            ui.label(
+                RichText::new(if on_sel.is_empty() {
+                    format!("{} Anmerkung(en) im Modell", rows.len())
+                } else {
+                    format!("{} Anmerkung(en) an der gewählten Geometrie", rows.len())
+                })
+                .color(LABEL),
+            );
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                egui::Grid::new("aq_grid").min_row_height(20.0).num_columns(4).striped(true).spacing(vec2(14.0, 6.0)).show(ui, |ui| {
+                    for h in ["Typ", "Text / Wert", "Referenzen", "Anmerkungs-KE"] {
+                        ui.label(RichText::new(h).strong());
+                    }
+                    ui.end_row();
+                    for (id, ic, k, txt, refs, grp) in &rows {
+                        let sel = self.creo.annot3.sel.contains(id);
+                        let r = ui
+                            .horizontal(|ui| {
+                                let (rr, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
+                                icons::paint(ui.painter(), rr, *ic, true);
+                                ui.selectable_label(sel, k)
+                            })
+                            .inner;
+                        if r.clicked() {
+                            pick = Some(*id);
                         }
+                        if r.double_clicked() {
+                            edit = Some(*id);
+                        }
+                        ui.label(txt);
+                        ui.label(refs);
+                        ui.label(grp);
                         ui.end_row();
-                        for (id, ic, k, txt, refs, grp) in &rows {
-                            let sel = self.creo.annot3.sel.contains(id);
-                            let r = ui
-                                .horizontal(|ui| {
-                                    let (rr, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
-                                    icons::paint(ui.painter(), rr, *ic, true);
-                                    ui.selectable_label(sel, k)
-                                })
-                                .inner;
-                            if r.clicked() {
-                                pick = Some(*id);
-                            }
-                            if r.double_clicked() {
-                                edit = Some(*id);
-                            }
-                            ui.label(txt);
-                            ui.label(refs);
-                            ui.label(grp);
-                            ui.end_row();
-                        }
-                    });
-                });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    let one = self.creo.annot3.sel.first().copied();
-                    if ui.add_enabled(one.is_some(), egui::Button::new("Bearbeiten")).clicked() {
-                        edit = one;
-                    }
-                    if ui.add_enabled(one.is_some(), egui::Button::new("Entfernen")).clicked() {
-                        remove = true;
                     }
                 });
-            },
-        );
+            });
+            let one = self.creo.annot3.sel.first().copied();
+            match dlgkit::footer(ui, &[("Bearbeiten", one.is_some()), ("Entfernen", one.is_some())], &[("Schließen", true)]) {
+                Some("Bearbeiten") => edit = one,
+                Some("Entfernen") => remove = true,
+                Some(_) => close = true,
+                None => {}
+            }
+        });
         if let Some(id) = pick {
             self.creo.annot3.sel = vec![id];
         }
@@ -1143,7 +1127,7 @@ impl App {
         if remove {
             self.remove_annots();
         }
-        self.creo.annot3.query = open;
+        self.creo.annot3.query = open && !close;
     }
 
     /// Anmerkungs-KEs and their annotations at the end of the model tree.

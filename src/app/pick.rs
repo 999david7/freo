@@ -79,14 +79,16 @@ impl App {
             Some((body, g.choosing_source()))
         });
         let (want_face, want_edge, want_plane, want_axis, want_point) = match target {
-            Some(PickTarget::SketchPlane) | Some(PickTarget::Plane) | Some(PickTarget::DepthRef) | Some(PickTarget::HoleOffsetX) | Some(PickTarget::HoleOffsetY) | Some(PickTarget::HoleAngleRef) | Some(PickTarget::HoleOrient) => {
+            Some(PickTarget::DepthRef) | Some(PickTarget::DepthRef2) => (true, false, true, false, true),
+            Some(PickTarget::SketchPlane) | Some(PickTarget::Plane) | Some(PickTarget::HoleOffsetX) | Some(PickTarget::HoleOffsetY) | Some(PickTarget::HoleAngleRef) | Some(PickTarget::HoleOrient) => {
                 (true, false, true, false, false)
             }
             Some(PickTarget::Plane2) => (true, false, true, true, false),
             Some(PickTarget::Edges) | Some(PickTarget::RoundCurve) => (false, true, false, false, false),
-            Some(PickTarget::Faces) | Some(PickTarget::Surface) => (true, false, false, false, false),
-            Some(PickTarget::Points) | Some(PickTarget::HolePoint) | Some(PickTarget::ChamferRef) => (false, false, false, false, true),
+            Some(PickTarget::Faces) | Some(PickTarget::Surface) | Some(PickTarget::ShellOther) | Some(PickTarget::ShellExclude) | Some(PickTarget::UntilFace) => (true, false, false, false, false),
+            Some(PickTarget::Points) | Some(PickTarget::PatternPoints) | Some(PickTarget::HolePoint) | Some(PickTarget::ChamferRef) => (false, false, false, false, true),
             Some(PickTarget::Axis) => (false, false, false, true, false),
+            Some(PickTarget::RevolveAxis) => (false, true, false, true, false),
             Some(PickTarget::Direction) => (false, false, true, true, false),
             Some(PickTarget::Features) => (true, true, false, false, false),
             None if self.assembler_workspace() => (true, false, false, false, false),

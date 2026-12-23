@@ -4,6 +4,7 @@
 //! paper sizes and scales the plot dialog offers, and SolidWork's sample drawing.
 
 pub mod de;
+pub mod kernel3d;
 pub mod sheet;
 pub mod symbols;
 
@@ -30,6 +31,7 @@ pub const SAVE_EXT: &str = "dxf";
 pub fn install_io() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
+        kernel3d::install();
         use cadcraft_engine::cmd::file;
         file::set_io(file::IoHooks {
             read: |b, name| cadcraft_io::read(b, name).map_err(|e| e.to_string()),

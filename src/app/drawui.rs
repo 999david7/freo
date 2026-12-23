@@ -8,6 +8,7 @@ use super::icons::{self, Icon};
 use super::ribbon::{group, icon_button, large, menu_entry, menu_spacing, small, stack, theme::*};
 use super::*;
 use crate::model::drawing::*;
+use crate::model::sheetformat::SheetFormat;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke};
 
 /// State of the New Drawing dialog.
@@ -18,6 +19,8 @@ pub struct NewDrawing {
     pub orient: Orientation,
     pub template: bool,
     pub projection: Projection,
+    /// Blattrahmen (None: SolidWork's own)
+    pub format: Option<SheetFormat>,
 }
 
 fn c32(c: Rgb) -> Color32 {
@@ -113,15 +116,20 @@ impl App {
             self.say("Vor dem Erzeugen einer Zeichnung das aktive KE abschließen.", MsgKind::Warning);
             return;
         }
-        if self.drw.as_ref().map(|d| d.dirty).unwrap_or(false) {
-            if !super::ask("Nicht gespeicherte Zeichnung", "Nicht gespeicherte Änderungen an der aktuellen Zeichnung verwerfen?", "Verwerfen", "Abbrechen") {
-                return;
-            }
+        if self.drw.as_ref().is_some_and(|d| d.dirty) {
+            let nd = nd.clone();
+            self.ask("Nicht gespeicherte Zeichnung", "Nicht gespeicherte Änderungen an der aktuellen Zeichnung verwerfen?", &["Verwerfen", "Abbrechen"], move |app| app.make_drawing(&nd));
+        } else {
+            self.make_drawing(nd);
         }
-        self.idea = None;
+    }
+
+    fn make_drawing(&mut self, nd: &NewDrawing) {
+        self.close_pages();
         let (assembly, model) = self.model_kind_name();
         let mut data = DrawingData::new(&nd.name.to_uppercase(), &model, nd.size, nd.orient);
         data.projection = nd.projection;
+        data.sheets[0].set_format(nd.format.clone());
         self.drw = Some(DrawSession::new(data, assembly, &model));
         if nd.template {
             let m = self.drawing_model(false);
@@ -166,12 +174,14 @@ impl App {
     }
 
     pub fn close_drawing(&mut self) {
-        let dirty = self.drw.as_ref().map(|d| d.dirty).unwrap_or(false);
-        if dirty {
-            if !super::ask("Nicht gespeicherte Zeichnung", "Nicht gespeicherte Änderungen an der Zeichnung verwerfen?", "Verwerfen", "Abbrechen") {
-                return;
-            }
+        if self.drw.as_ref().is_some_and(|d| d.dirty) {
+            self.ask("Nicht gespeicherte Zeichnung", "Nicht gespeicherte Änderungen an der Zeichnung verwerfen?", &["Verwerfen", "Abbrechen"], |app| app.drop_drawing());
+        } else {
+            self.drop_drawing();
         }
+    }
+
+    fn drop_drawing(&mut self) {
         self.drw = None;
         self.tab = Tab::Model;
         self.fit_pending = true;
@@ -187,14 +197,17 @@ impl App {
             self.asm_save(false);
             return Ok(());
         }
-        serde_json::to_string_pretty(&self.data).map_err(|e| e.to_string()).and_then(|s| std::fs::write(&p, s).map_err(|e| e.to_string()))?;
+        // an older .pfprt or an imported model is written as .swprt next to it
+        let p = crate::filetypes::current_path(&p, crate::filetypes::PART);
+        serde_json::to_string_pretty(&self.data).map_err(|e| e.to_string()).and_then(|s| crate::model::fileio::write_atomic(&p, s).map_err(|e| e.to_string()))?;
+        self.path = Some(p);
         self.dirty = false;
         Ok(())
     }
 
     pub fn save_drawing(&mut self, save_as: bool) {
         let Some(d) = &self.drw else { return };
-        let (cur, file) = (d.path.clone(), format!("{}.pfdrw", d.data.name.to_lowercase()));
+        let (cur, file) = (d.path.clone(), format!("{}.swdrw", d.data.name.to_lowercase()));
         let path = self.save_target(cur.as_ref(), save_as, &file, super::creo::SaveKind::Drawing);
         if let Some(p) = path {
             self.save_drawing_to(p);
@@ -203,9 +216,15 @@ impl App {
 
     /// Writes the drawing (and its model) to `p`.
     pub fn save_drawing_to(&mut self, p: PathBuf) {
+        let n = self.questions.len();
         if let Err(e) = self.write_model_file() {
             self.say(format!("Modell konnte nicht gespeichert werden: {}", e), MsgKind::Error);
         }
+        // (the model may ask whether to replace a file; the drawing notes where it went)
+        self.after_question(n, |app| app.write_drawing_file(p));
+    }
+
+    fn write_drawing_file(&mut self, p: PathBuf) {
         let assembly = self.drw.as_ref().map(|d| d.assembly).unwrap_or(false);
         let file = DrawingFile {
             drawing: self.drw.as_ref().unwrap().data.clone(),
@@ -213,7 +232,7 @@ impl App {
             part: (!assembly).then(|| self.data.clone()),
             assembly: if assembly { self.asm.as_ref().map(|a| a.data.clone()) } else { None },
         };
-        match serde_json::to_string_pretty(&file).map_err(|e| e.to_string()).and_then(|s| std::fs::write(&p, s).map_err(|e| e.to_string())) {
+        match serde_json::to_string_pretty(&file).map_err(|e| e.to_string()).and_then(|s| crate::model::fileio::write_atomic(&p, s).map_err(|e| e.to_string())) {
             Ok(_) => {
                 self.say(format!("{} gespeichert.", p.display()), MsgKind::Success);
                 self.add_recent(&p);
@@ -236,7 +255,10 @@ impl App {
         };
         let from_file = file.model_path.as_ref().filter(|m| m.is_file()).cloned();
         match (from_file, file.part, file.assembly) {
-            (Some(mp), _, _) => self.load(mp),
+            (Some(mp), _, _) => {
+                self.load(mp.clone());
+                self.guest_model = Some(mp);
+            }
             (None, Some(part), _) => {
                 self.new_part_named(&part.name);
                 self.data = part;
@@ -342,11 +364,10 @@ impl App {
         let deps = self.delete_dependents();
         if !deps.is_empty() {
             let msg = format!("Die gewählte Ansicht hat {} abhängige Ansicht(en), die ebenfalls gelöscht werden:\n\n{}\n\nAlle löschen?", deps.len(), deps.join("\n"));
-            if !super::ask("Ansichten löschen", &msg, "Alle löschen", "Abbrechen") {
-                return;
-            }
+            self.ask("Ansichten löschen", msg, &["Alle löschen", "Abbrechen"], |app| app.drw_delete_selection());
+        } else {
+            self.drw_delete_selection();
         }
-        self.drw_delete_selection();
     }
 
     pub fn drw_delete_selection(&mut self) {
@@ -900,11 +921,9 @@ impl App {
                     if large(ui, Icon::Bom, "Stückliste\nTabelle", assembly && !has, false)
                         .on_hover_text(if assembly { "Die Stücklistentabelle einfügen" } else { "Für Baugruppenzeichnungen verfügbar" })
                         .clicked()
-                    {
-                        if self.insert_bom() {
+                        && self.insert_bom() {
                             self.say("Stücklistentabelle über dem Schriftfeld eingefügt.", MsgKind::Success);
                         }
-                    }
                     stack(ui, |ui| {
                         if small(ui, Icon::Delete, "Tabelle löschen", has, false).clicked() {
                             if let Some(d) = &mut self.drw {
@@ -1047,13 +1066,14 @@ impl App {
 
     fn add_sheet(&mut self) {
         let Some(d) = &self.drw else { return };
-        let (size, orient, scale) = {
+        let (size, orient, scale, format) = {
             let s = d.cur();
-            (s.size, s.orient, s.scale)
+            (s.size, s.orient, s.scale, s.format.clone())
         };
         self.drw_commit(|dd| {
             let mut s = Sheet::new(size, orient);
             s.scale = scale;
+            s.format = format;
             dd.sheets.push(s);
         });
         if let Some(d) = &mut self.drw {
@@ -1172,29 +1192,18 @@ impl App {
             d.fit = false;
         }
         // navigation: wheel / pinch zoom at the cursor, ⇧ scroll / middle / right drag pans
-        let (scroll, zoomd, mods, pointer) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers, i.pointer.clone()));
+        let mods = ui.input(|i| i.modifiers);
         let hover = resp.hover_pos();
         let to_sheet =
             |cam: SheetCam, p: Pos2| V2::new(cam.center.x + (p.x - rect.center().x) as f64 / cam.zoom as f64, cam.center.y - (p.y - rect.center().y) as f64 / cam.zoom as f64);
-        if let Some(hp) = hover {
-            let mut factor = zoomd as f64;
-            if !mods.shift && scroll.y != 0.0 {
-                factor *= (scroll.y as f64 * 0.0025).exp();
-            }
-            if mods.shift && (scroll.x != 0.0 || scroll.y != 0.0) {
-                d.cam.center -= V2::new(-scroll.x as f64, scroll.y as f64) / d.cam.zoom as f64;
-            }
-            if factor != 1.0 {
-                let before = to_sheet(d.cam, hp);
-                d.cam.zoom = (d.cam.zoom as f64 * factor).clamp(0.05, 80.0) as f32;
-                let after = to_sheet(d.cam, hp);
-                d.cam.center += before - after;
-            }
+        let (shift, k, at) = navinput::read(ui, &resp, navinput::View::Flat { follows: false }, true).flat(rect);
+        if k != 1.0 {
+            let before = to_sheet(d.cam, at);
+            d.cam.zoom = (d.cam.zoom as f64 * k as f64).clamp(0.05, 80.0) as f32;
+            let after = to_sheet(d.cam, at);
+            d.cam.center += before - after;
         }
-        if resp.dragged() && (pointer.middle_down() || pointer.secondary_down()) {
-            let dl = pointer.delta();
-            d.cam.center -= V2::new(dl.x as f64, -dl.y as f64) / d.cam.zoom as f64;
-        }
+        d.cam.center -= V2::new(shift.x as f64, -shift.y as f64) / d.cam.zoom as f64;
         let cam = d.cam;
         let zoom = cam.zoom as f64;
         let to_s = move |p: V2| pos2(rect.center().x + ((p.x - cam.center.x) * zoom) as f32, rect.center().y - ((p.y - cam.center.y) * zoom) as f32);
@@ -1734,11 +1743,7 @@ impl App {
         let assembly = self.drw.as_ref().map(|d| d.assembly).unwrap_or(false);
         let (mut ok, mut cancel, mut apply) = (false, false, false);
         let mut x_open = true;
-        egui::Window::new("Zeichnungsansicht").title_bar(false).collapsible(false).resizable(false).default_pos(pos2(320.0, 180.0)).show(ctx, |ui| {
-            if super::creo::dialog_header(ui, "Zeichnungsansicht") {
-                x_open = false;
-            }
-            ui.set_width(440.0);
+        x_open &= dlgkit::Dlg::new("drw_view", "Zeichnungsansicht").at(pos2(320.0, 180.0)).width(480.0).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(120.0);
@@ -1756,7 +1761,7 @@ impl App {
                         0 => {
                             ui.horizontal(|ui| {
                                 ui.label("Ansichtsname");
-                                ui.add(egui::TextEdit::singleline(&mut v.name).desired_width(160.0));
+                                ui.add(dlgkit::edit(&mut v.name).desired_width(160.0));
                             });
                             ui.label(
                                 RichText::new(format!(
@@ -1797,7 +1802,7 @@ impl App {
                                 });
                                 ui.horizontal(|ui| {
                                     ui.label("Beschriftung");
-                                    ui.add(egui::TextEdit::singleline(&mut v.letter).desired_width(40.0));
+                                    ui.add(dlgkit::edit(&mut v.letter).desired_width(40.0));
                                 });
                             }
                         }
@@ -1805,16 +1810,16 @@ impl App {
                             if v.kind == ViewKind::Projection {
                                 ui.label("Projektionsansichten verwenden den Maßstab ihrer übergeordneten Ansicht.");
                             } else {
-                                if ui.radio(v.scale.is_none(), format!("Standardmaßstab des Blatts ({})", scale_text(sheet_scale))).clicked() {
+                                if dlgkit::choice(ui, v.scale.is_none(), format!("Standardmaßstab des Blatts ({})", scale_text(sheet_scale))).clicked() {
                                     v.scale = None;
                                 }
                                 let custom = v.scale.is_some();
                                 ui.horizontal(|ui| {
-                                    if ui.radio(custom, "Benutzerdefinierter Maßstab").clicked() && !custom {
+                                    if dlgkit::choice(ui, custom, "Benutzerdefinierter Maßstab").clicked() && !custom {
                                         v.scale = Some(sheet_scale);
                                         vd.custom_scale = scale_text(sheet_scale);
                                     }
-                                    let r = ui.add_enabled(custom, egui::TextEdit::singleline(&mut vd.custom_scale).desired_width(80.0));
+                                    let r = ui.add_enabled(custom, dlgkit::edit(&mut vd.custom_scale).desired_width(80.0));
                                     if r.changed() {
                                         if let Some(s) = parse_scale(&vd.custom_scale) {
                                             v.scale = Some(s);
@@ -1828,17 +1833,17 @@ impl App {
                             if v.kind == ViewKind::Detail {
                                 ui.label("Detailansichten zeigen den Schnitt ihrer übergeordneten Ansicht.");
                             } else {
-                                if ui.radio(v.section.is_none(), "Kein Schnitt").clicked() {
+                                if dlgkit::choice(ui, v.section.is_none(), "Kein Schnitt").clicked() {
                                     v.section = None;
                                 }
-                                if ui.radio(v.section.is_some(), "2D-Querschnitt").clicked() && v.section.is_none() {
+                                if dlgkit::choice(ui, v.section.is_some(), "2D-Querschnitt").clicked() && v.section.is_none() {
                                     v.section = planes.first().map(|p| p.0);
                                     if v.letter.is_empty() {
                                         v.letter = self.drw.as_ref().map(|d| d.data.next_letter()).unwrap_or("A".into());
                                     }
                                 }
                                 if v.section.is_some() {
-                                    egui::ComboBox::from_label("Durch Bezugsebene")
+                                    egui::ComboBox::from_label("Durch Bezugsebene").icon(dlgkit::list_arrow)
                                         .selected_text(planes.iter().find(|p| Some(p.0) == v.section).map(|p| p.1.clone()).unwrap_or("—".into()))
                                         .show_ui(ui, |ui| {
                                             for (id, n) in &planes {
@@ -1847,7 +1852,7 @@ impl App {
                                         });
                                     ui.horizontal(|ui| {
                                         ui.label("Name");
-                                        ui.add(egui::TextEdit::singleline(&mut v.letter).desired_width(40.0));
+                                        ui.add(dlgkit::edit(&mut v.letter).desired_width(40.0));
                                     });
                                     if planes.is_empty() {
                                         ui.label(RichText::new("Keine Bezugsebene liegt parallel zu dieser Ansicht.").color(Color32::from_rgb(200, 36, 28)));
@@ -1864,33 +1869,25 @@ impl App {
                             }
                         }
                         _ => {
-                            egui::ComboBox::from_label("Anzeigestil").selected_text(v.style.name()).show_ui(ui, |ui| {
+                            egui::ComboBox::from_label("Anzeigestil").icon(dlgkit::list_arrow).selected_text(v.style.name()).show_ui(ui, |ui| {
                                 for s in LineStyle::ALL {
                                     ui.selectable_value(&mut v.style, s, s.name());
                                 }
                             });
-                            ui.checkbox(&mut v.axes, "Achsen und Mittelpunktmarken anzeigen");
+                            dlgkit::check(ui, &mut v.axes, "Achsen und Mittelpunktmarken anzeigen");
                             if assembly {
-                                ui.checkbox(&mut v.exploded, "Komponenten in der Ansicht explodieren");
+                                dlgkit::check(ui, &mut v.exploded, "Komponenten in der Ansicht explodieren");
                             }
                         }
                     }
                 });
             });
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Abbrechen").clicked() {
-                        cancel = true;
-                    }
-                    if ui.button("Anwenden").clicked() {
-                        apply = true;
-                    }
-                    if ui.button("  OK  ").clicked() {
-                        ok = true;
-                    }
-                })
-            });
+            match dlgkit::footer(ui, &[], &[("OK", true), ("Anwenden", true), ("Abbrechen", true)]) {
+                Some("OK") => ok = true,
+                Some("Anwenden") => apply = true,
+                Some(_) => cancel = true,
+                None => {}
+            }
         });
         let id = vd.view;
         if ok || apply {
@@ -1925,20 +1922,19 @@ impl App {
         }
     }
 
-    fn props_dialog_ui(&mut self, ctx: &egui::Context) {
+    pub(super) fn props_dialog_ui(&mut self, ctx: &egui::Context) {
         let Some(d) = &mut self.drw else { return };
         if !d.props {
             return;
         }
-        let mut data = d.data.clone();
-        let si = d.sheet;
+        // what is typed stays in the dialog until OK
+        let mut data = d.props_draft.take().unwrap_or_else(|| d.data.clone());
+        let si = d.sheet.min(data.sheets.len() - 1);
+        let files = self.format_files.list(&self.work_dir);
+        let mut from_file = false;
         let (mut ok, mut cancel) = (false, false);
         let mut x_open = true;
-        egui::Window::new("Zeichnungseigenschaften").title_bar(false).collapsible(false).resizable(false).default_pos(pos2(360.0, 160.0)).show(ctx, |ui| {
-            if super::creo::dialog_header(ui, "Zeichnungseigenschaften") {
-                x_open = false;
-            }
-            ui.set_width(380.0);
+        x_open &= dlgkit::Dlg::new("drw_props", "Zeichnungseigenschaften").at(pos2(360.0, 160.0)).width(560.0).show(ctx, |ui| {
             ui.label(RichText::new("Schriftfeld").strong());
             egui::Grid::new("tb").num_columns(2).show(ui, |ui| {
                 for (n, v) in [
@@ -1951,7 +1947,7 @@ impl App {
                     ("Zeichnungsnummer", &mut data.name),
                 ] {
                     ui.label(n);
-                    ui.add(egui::TextEdit::singleline(v).desired_width(220.0));
+                    ui.add(dlgkit::edit(v).desired_width(220.0));
                     ui.end_row();
                 }
             });
@@ -1967,42 +1963,58 @@ impl App {
             });
             ui.horizontal(|ui| {
                 ui.label("Projektion");
-                ui.radio_value(&mut data.projection, Projection::Third, "Projektionsmethode 3 (ANSI/ISO A)");
-                ui.radio_value(&mut data.projection, Projection::First, "Projektionsmethode 1 (DIN/ISO E)");
+                dlgkit::choice_value(ui, &mut data.projection, Projection::Third, "Projektionsmethode 3 (ANSI/ISO A)");
+                dlgkit::choice_value(ui, &mut data.projection, Projection::First, "Projektionsmethode 1 (DIN/ISO E)");
             });
             ui.separator();
             ui.label(RichText::new(format!("Blatt {}", si + 1)).strong());
             let s = &mut data.sheets[si];
             ui.horizontal(|ui| {
-                egui::ComboBox::from_label("Format").selected_text(s.size.name()).show_ui(ui, |ui| {
+                ui.label("Blattrahmen");
+                if let Some(f) = super::formatedit::format_combo(ui, "props_format", s.format.as_ref(), &files, &mut from_file) {
+                    s.set_format(f);
+                }
+            });
+            ui.horizontal(|ui| {
+                let (mut size, mut orient) = (s.size, s.orient);
+                egui::ComboBox::from_label("Blattgröße").icon(dlgkit::list_arrow).selected_text(size.name()).show_ui(ui, |ui| {
                     for z in SheetSize::ALL {
-                        ui.selectable_value(&mut s.size, z, z.name());
+                        ui.selectable_value(&mut size, z, z.name());
                     }
                 });
-                ui.radio_value(&mut s.orient, Orientation::Landscape, "Querformat");
-                ui.radio_value(&mut s.orient, Orientation::Portrait, "Hochformat");
+                dlgkit::choice_value(ui, &mut orient, Orientation::Landscape, "Querformat");
+                dlgkit::choice_value(ui, &mut orient, Orientation::Portrait, "Hochformat");
+                if (size, orient) != (s.size, s.orient) {
+                    s.set_size(size, orient);
+                }
             });
-            egui::ComboBox::from_label("Blattmaßstab").selected_text(scale_text(s.scale)).show_ui(ui, |ui| {
+            egui::ComboBox::from_label("Blattmaßstab").icon(dlgkit::list_arrow).selected_text(scale_text(s.scale)).show_ui(ui, |ui| {
                 for sc in SCALES {
                     ui.selectable_value(&mut s.scale, sc, scale_text(sc));
                 }
             });
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Abbrechen").clicked() {
-                        cancel = true;
-                    }
-                    if ui.button("  OK  ").clicked() {
-                        ok = true;
-                    }
-                })
-            });
+            let (o, c) = dlgkit::ok_cancel(ui, "OK", true);
+            ok |= o;
+            cancel |= c;
         });
+        if from_file {
+            self.pick_format(move |app, f| {
+                if let Some(s) = app.drw.as_mut().and_then(|d| d.props_draft.as_mut()).and_then(|p| p.sheets.get_mut(si)) {
+                    s.set_format(Some(f));
+                }
+            });
+        }
         if ok {
+            let data = data.clone();
             let proj_changed = data.projection != self.drw.as_ref().map(|d| d.data.projection).unwrap_or(Projection::Third);
             self.drw_commit(|d| {
-                *d = data;
+                // only what the dialog shows: views may have changed since it opened
+                (d.title, d.company, d.drawn_by, d.material) = (data.title, data.company, data.drawn_by, data.material);
+                (d.general_tol, d.date, d.name) = (data.general_tol, data.date, data.name);
+                (d.decimals, d.tol_decimals, d.text_height, d.projection) = (data.decimals, data.tol_decimals, data.text_height, data.projection);
+                if let (Some(s), Some(n)) = (d.sheets.get_mut(si), data.sheets.into_iter().nth(si)) {
+                    (s.size, s.orient, s.scale, s.format) = (n.size, n.orient, n.scale, n.format);
+                }
                 if proj_changed {
                     let p = d.projection;
                     for s in &mut d.sheets {
@@ -2019,6 +2031,8 @@ impl App {
                 d.props = false;
                 d.fit = true;
             }
+        } else if let Some(d) = &mut self.drw {
+            d.props_draft = Some(data);
         }
     }
 }
@@ -2048,16 +2062,14 @@ impl App {
     /// Creo's New Drawing dialog: default model, template, orientation, size, projection.
     pub fn new_drawing_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut nd) = self.windows.new_drawing.take() else { return };
-        self.idea = None;
+        self.close_pages();
         let (assembly, model) = self.model_kind_name();
         let has_geometry = !self.result.topo.polys.is_empty();
+        let files = self.format_files.list(&self.work_dir);
+        let mut from_file = false;
         let (mut keep, mut ok, mut browse) = (true, false, false);
         let mut x_open = true;
-        egui::Window::new("Neue Zeichnung").title_bar(false).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, -60.0)).show(ctx, |ui| {
-            if super::creo::dialog_header(ui, "Neue Zeichnung") {
-                x_open = false;
-            }
-            ui.set_width(360.0);
+        x_open &= dlgkit::Dlg::new("drw_new", "Neue Zeichnung").width(560.0).show(ctx, |ui| {
             ui.label(RichText::new("Standardmodell").strong());
             ui.horizontal(|ui| {
                 ui.label(format!("{}.{}", model, if assembly { "ASM" } else { "PRT" }));
@@ -2070,17 +2082,26 @@ impl App {
             }
             ui.separator();
             ui.label(RichText::new("Schablone festlegen").strong());
-            ui.radio_value(&mut nd.template, true, "Schablone verwenden (Vorder-, Drauf-, Seiten- und räumliche Ansicht)");
-            ui.radio_value(&mut nd.template, false, "Leer mit Format");
+            dlgkit::choice_value(ui, &mut nd.template, true, "Schablone verwenden (Vorder-, Drauf-, Seiten- und räumliche Ansicht)");
+            dlgkit::choice_value(ui, &mut nd.template, false, "Leer mit Format");
             ui.separator();
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Ausrichtung").strong());
-                ui.radio_value(&mut nd.orient, Orientation::Landscape, "Querformat");
-                ui.radio_value(&mut nd.orient, Orientation::Portrait, "Hochformat");
+                ui.label(RichText::new("Blattrahmen").strong());
+                if let Some(f) = super::formatedit::format_combo(ui, "nd_format", nd.format.as_ref(), &files, &mut from_file) {
+                    if let Some(f) = &f {
+                        (nd.size, nd.orient) = (f.size, f.orient);
+                    }
+                    nd.format = f;
+                }
             });
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Format").strong());
-                egui::ComboBox::from_id_salt("nd_size").selected_text(nd.size.name()).show_ui(ui, |ui| {
+                ui.label(RichText::new("Ausrichtung").strong());
+                dlgkit::choice_value(ui, &mut nd.orient, Orientation::Landscape, "Querformat");
+                dlgkit::choice_value(ui, &mut nd.orient, Orientation::Portrait, "Hochformat");
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Blattgröße").strong());
+                dlgkit::list("nd_size").selected_text(nd.size.name()).show_ui(ui, |ui| {
                     for s in SheetSize::ALL {
                         let (w, h) = s.landscape();
                         ui.selectable_value(&mut nd.size, s, format!("{}  ({} × {} mm)", s.name(), fmt_num(w, 1), fmt_num(h, 1)));
@@ -2089,21 +2110,26 @@ impl App {
             });
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Projektion").strong());
-                ui.radio_value(&mut nd.projection, Projection::Third, "Projektionsmethode 3 (ANSI/ISO A)");
-                ui.radio_value(&mut nd.projection, Projection::First, "Projektionsmethode 1 (DIN/ISO E)");
+                dlgkit::choice_value(ui, &mut nd.projection, Projection::Third, "Projektionsmethode 3 (ANSI/ISO A)");
+                dlgkit::choice_value(ui, &mut nd.projection, Projection::First, "Projektionsmethode 1 (DIN/ISO E)");
             });
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("  Abbrechen  ").clicked() {
-                        keep = false;
-                    }
-                    if ui.button("    OK    ").clicked() {
-                        ok = true;
-                    }
-                })
-            });
+            let (o, c) = dlgkit::ok_cancel(ui, "OK", true);
+            ok |= o;
+            if c {
+                keep = false;
+            }
         });
+        if let Some(f) = &mut nd.format {
+            f.refit(nd.size, nd.orient, f.margins);
+        }
+        if from_file {
+            self.pick_format(|app, f| {
+                if let Some(nd) = &mut app.windows.new_drawing {
+                    (nd.size, nd.orient) = (f.size, f.orient);
+                    nd.format = Some(f);
+                }
+            });
+        }
         if browse {
             let dir = self.browser_dir.clone();
             self.browse(super::creo::BrowsePurpose::DrawingModel, dir, "");

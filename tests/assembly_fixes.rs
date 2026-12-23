@@ -31,7 +31,7 @@ fn part(name: &str, sk: Sketch, depth: f64) -> ModelData {
 fn base() -> ModelData {
     let mut m = part("BASE", Sketch::rect(100.0, 60.0, 0.0, 0.0), 20.0);
     let FeatureKind::Hole(mut h) = FeatureKind::new_hole() else { unreachable!() };
-    h.plane = Some(PlaneRef::Face(FaceRef { point: V3::new(0.0, 20.0, 0.0), normal: V3::Y }));
+    h.plane = Some(PlaneRef::Face(FaceRef { point: V3::new(0.0, 20.0, 0.0), normal: V3::Y, owner: None, key: None }));
     h.diameter = Dim::v(10.0);
     h.through_all = true;
     m.features.push(Feature { id: 11, name: "Hole 1".into(), suppressed: false, hidden: false, kind: FeatureKind::Hole(h) });
@@ -46,11 +46,11 @@ fn setup(tag: &str) -> (App, std::path::PathBuf) {
         ("peg", part("PEG", Sketch::circle(5.0, 0.0, 0.0), 30.0)),
         ("blk", part("BLK", Sketch::rect(30.0, 20.0, 0.0, 0.0), 10.0)),
     ] {
-        std::fs::write(dir.join(format!("{file}.pfprt")), serde_json::to_string(&m).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("{file}.swprt")), serde_json::to_string(&m).unwrap()).unwrap();
     }
     let mut app = App::new(None);
     app.new_assembly("ASM0001");
-    app.assemble_path(dir.join("base.pfprt"));
+    app.assemble_path(dir.join("base.swprt"));
     app.place_finish();
     (app, dir)
 }
@@ -91,7 +91,7 @@ fn place_on(app: &mut App, id: u64, on: u64) {
 #[test]
 fn flip_of_a_free_coaxial_survives_later_updates_and_drags() {
     let (mut app, dir) = setup("flip");
-    app.assemble_path(dir.join("peg.pfprt"));
+    app.assemble_path(dir.join("peg.swprt"));
     let id = app.place_editor().unwrap().comp.id;
     let (s, h) = (face_of(&app, id, false, |_, _| 0.0), face_of(&app, 100, false, |_, _| 0.0));
     pick(&mut app, Pick::Face(s));
@@ -153,7 +153,7 @@ fn flipping_a_mate_before_its_first_solve_aligns_the_surfaces() {
 #[test]
 fn picking_after_a_full_set_starts_a_new_constraint() {
     let (mut app, dir) = setup("full");
-    app.assemble_path(dir.join("blk.pfprt"));
+    app.assemble_path(dir.join("blk.swprt"));
     let id = app.place_editor().unwrap().comp.id;
     for d in [RIGHT_ID, TOP_ID, FRONT_ID] {
         pick(&mut app, Pick::Plane(comp_datum_id(id, d)));
@@ -235,12 +235,12 @@ fn zero_distance_between_axes_acts_as_coaxial() {
 #[test]
 fn children_follow_edits_and_stay_put_when_their_parent_goes() {
     let (mut app, dir) = setup("parent");
-    app.assemble_path(dir.join("blk.pfprt"));
+    app.assemble_path(dir.join("blk.swprt"));
     let blk = app.place_editor().unwrap().comp.id;
     place_on(&mut app, blk, 100);
     assert!(app.place_editor().unwrap().status.is_full());
     app.place_finish();
-    app.assemble_path(dir.join("peg.pfprt"));
+    app.assemble_path(dir.join("peg.swprt"));
     let peg = app.place_editor().unwrap().comp.id;
     place_on(&mut app, peg, blk);
     assert!(app.place_editor().unwrap().status.is_full());
@@ -262,7 +262,7 @@ fn children_follow_edits_and_stay_put_when_their_parent_goes() {
     assert!((y(&app, peg) - 55.0).abs() < 1e-5, "{}", y(&app, peg));
 
     // save and reopen: same placements and status
-    let path = dir.join("a.pfasm");
+    let path = dir.join("a.swasm");
     app.asm_save_to(path.clone());
     let mut app2 = App::new(None);
     app2.load(path);

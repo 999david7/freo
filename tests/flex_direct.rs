@@ -170,7 +170,7 @@ fn imported_plate(name: &str) -> (Session, f64) {
     call(&mut src, "add_extrude", json!({ "plane": "FRONT", "shapes": [{ "type": "rect", "width": 80, "height": 50 }], "depth": 10 }));
     call(&mut src, "add_extrude", json!({ "plane": "+Z", "shapes": [{ "type": "circle", "radius": 6, "cx": 20, "cy": 0 }], "depth_type": "through_all", "depth": 10, "remove": true }));
     watertight(&src.result);
-    let dir = std::env::temp_dir().join("freo_flex_direct");
+    let dir = std::env::temp_dir().join(format!("freo_flex_direct_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join(format!("{}.stp", name));
     call(&mut src, "export_model", json!({ "path": p.to_str().unwrap(), "format": "step" }));
@@ -179,8 +179,11 @@ fn imported_plate(name: &str) -> (Session, f64) {
     call(&mut s, "import_geometry", json!({ "path": p.to_str().unwrap() }));
     watertight(&s.result);
     assert!(s.data.features.iter().any(|f| matches!(f.kind, FeatureKind::Import(_))));
+    // STEP carries the true cylinder, which the import tessellates at its own tolerance: compare
+    // with the exact volume (80·50·10 − π·6²·10), not with the source's facets
     let v = volume(&s.result);
-    close(v, volume(&src.result), 1e-3);
+    close(v, 40_000.0 - PI * 360.0, 10.0);
+    close(volume(&src.result), 40_000.0 - PI * 360.0, 10.0);
     (s, v)
 }
 

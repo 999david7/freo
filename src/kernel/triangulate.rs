@@ -3,7 +3,74 @@
 use super::math::*;
 
 /// Returns CCW triangles as index triples into `outer ++ holes...`.
+///
+/// Ear clipping handles almost everything; when its triangles do not cover the region's area
+/// (hole bridges blocked by touching holes, nearly degenerate rings) the constrained Delaunay
+/// triangulator takes over, as long as it needs no extra points.
 pub fn triangulate(outer_in: &[V2], holes_in: &[Vec<V2>]) -> Vec<[usize; 3]> {
+    let tris = triangulate_ears(outer_in, holes_in);
+    let all: Vec<V2> = outer_in.iter().chain(holes_in.iter().filter(|h| h.len() >= 3).flat_map(|h| h.iter())).copied().collect();
+    let want = polygon_area2(outer_in).abs() - holes_in.iter().filter(|h| h.len() >= 3).map(|h| polygon_area2(h).abs()).sum::<f64>();
+    if outer_in.len() < 3 || want <= 0.0 {
+        return tris;
+    }
+    let got: f64 = tris.iter().map(|t| cross2(all[t[1]] - all[t[0]], all[t[2]] - all[t[0]]).abs() * 0.5).sum();
+    if (got - want).abs() <= 1e-9 * want.max(1e-300) {
+        return tris;
+    }
+    match triangulate_cdt(outer_in, holes_in) {
+        Some(c) => {
+            let cg: f64 = c.iter().map(|t| cross2(all[t[1]] - all[t[0]], all[t[2]] - all[t[0]]).abs() * 0.5).sum();
+            if (cg - want).abs() < (got - want).abs() {
+                c
+            } else {
+                tris
+            }
+        }
+        None => tris,
+    }
+}
+
+/// Constrained Delaunay triangulation of the region with indices into `outer ++ holes...`
+/// (holes with fewer than three points skipped); None when the triangulator had to add points
+/// (crossing rings).
+pub fn triangulate_cdt(outer_in: &[V2], holes_in: &[Vec<V2>]) -> Option<Vec<[usize; 3]>> {
+    use super::cdt::Cdt;
+    let loops: Vec<&[V2]> = std::iter::once(outer_in).chain(holes_in.iter().filter(|h| h.len() >= 3).map(|h| h.as_slice())).collect();
+    let all: Vec<V2> = loops.iter().flat_map(|l| l.iter()).copied().collect();
+    let (mut lo, mut hi) = (V2::splat(f64::INFINITY), V2::splat(f64::NEG_INFINITY));
+    for p in &all {
+        lo = lo.min(*p);
+        hi = hi.max(*p);
+    }
+    let mut cdt = Cdt::new(lo, hi);
+    let ids: Vec<usize> = all.iter().map(|p| cdt.insert_point(*p)).collect();
+    let mut base = 0;
+    for l in &loops {
+        for k in 0..l.len() {
+            cdt.add_constraint(ids[base + k], ids[base + (k + 1) % l.len()]);
+        }
+        base += l.len();
+    }
+    cdt.classify();
+    // map triangulator points back to the first input point that made them
+    let mut back = vec![usize::MAX; cdt.points().len()];
+    for (i, &id) in ids.iter().enumerate() {
+        if back[id] == usize::MAX {
+            back[id] = i;
+        }
+    }
+    let mut out = vec![];
+    for t in cdt.inside_triangles() {
+        if t.iter().any(|&v| back[v] == usize::MAX) {
+            return None;
+        }
+        out.push(t.map(|v| back[v]));
+    }
+    Some(out)
+}
+
+fn triangulate_ears(outer_in: &[V2], holes_in: &[Vec<V2>]) -> Vec<[usize; 3]> {
     let mut pts: Vec<V2> = outer_in.to_vec();
     let mut outer: Vec<usize> = (0..outer_in.len()).collect();
     if polygon_area2(outer_in) < 0.0 {
@@ -422,5 +489,20 @@ mod tests {
         check(&[V2::new(0.0, 0.0), V2::new(4.0, 0.0), V2::new(4.0, 3.0), V2::new(2.0, 1.0), V2::new(0.0, 3.0)], &[]);
         let sq = |c: V2, r: f64| vec![c + V2::new(-r, -r), c + V2::new(-r, r), c + V2::new(r, r), c + V2::new(r, -r)];
         check(&[V2::new(0.0, 0.0), V2::new(10.0, 0.0), V2::new(10.0, 10.0), V2::new(0.0, 10.0)], &[sq(V2::new(3.0, 5.0), 1.0), sq(V2::new(7.0, 5.0), 1.0)]);
+    }
+
+    #[test]
+    fn delaunay_fallback_covers_the_region() {
+        // two holes touching at a corner: bridges are easily blocked
+        let outer = vec![V2::new(0.0, 0.0), V2::new(10.0, 0.0), V2::new(10.0, 10.0), V2::new(0.0, 10.0)];
+        let h1 = vec![V2::new(2.0, 2.0), V2::new(5.0, 2.0), V2::new(5.0, 5.0), V2::new(2.0, 5.0)];
+        let h2 = vec![V2::new(5.0, 5.0), V2::new(8.0, 5.0), V2::new(8.0, 8.0), V2::new(5.0, 8.0)];
+        let tris = triangulate(&outer, &[h1.clone(), h2.clone()]);
+        let all: Vec<V2> = outer.iter().chain(h1.iter()).chain(h2.iter()).copied().collect();
+        let area: f64 = tris.iter().map(|t| cross2(all[t[1]] - all[t[0]], all[t[2]] - all[t[0]]).abs() * 0.5).sum();
+        assert!((area - 82.0).abs() < 1e-9, "{}", area);
+        let c = triangulate_cdt(&outer, &[h1, h2]).unwrap();
+        let area: f64 = c.iter().map(|t| cross2(all[t[1]] - all[t[0]], all[t[2]] - all[t[0]]).abs() * 0.5).sum();
+        assert!((area - 82.0).abs() < 1e-9, "{}", area);
     }
 }

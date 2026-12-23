@@ -1,7 +1,6 @@
 //! Modell tab commands built on the solid kernel: Regenerierungsmanager, Kopieren / Einfügen,
 //! Benutzerdefiniertes KE (UDF), Kopiergeometrie, Shrinkwrap, Automatische Rundung, Geometriemuster.
 
-use super::creo::dialog_header;
 use super::icons::{self, Icon};
 use super::ribbon::theme::*;
 use super::*;
@@ -53,7 +52,7 @@ fn mesh_import(r: &crate::model::regen::RegenResult, source: &str, format: &str)
             ImportFace { v, t: tris }
         })
         .collect();
-    ImportDef { source: source.into(), format: format.into(), faces }
+    ImportDef { source: source.into(), format: format.into(), faces, body: None }
 }
 
 impl App {
@@ -119,7 +118,7 @@ impl App {
         }
         let n = sharp.len();
         self.selection.clear();
-        self.start_feature(FeatureKind::Round(crate::model::features::RoundDef { sets: vec![RoundSet::new(1.0)], transitions: vec![], surface: false }));
+        self.start_feature(FeatureKind::Round(crate::model::features::RoundDef { sets: vec![RoundSet::new(1.0)], transitions: vec![], surface: false, fine: false }));
         if let Some(ed) = &mut self.editor {
             if let FeatureKind::Round(d) = &mut ed.feature.kind {
                 d.sets[0].edges = sharp;
@@ -248,7 +247,7 @@ impl App {
 
     fn work_files(&self, ext: &str) -> Vec<PathBuf> {
         let mut v: Vec<PathBuf> = std::fs::read_dir(&self.work_dir)
-            .map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case(ext))).collect())
+            .map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case(ext)) || crate::filetypes::path_ext(p).is_some_and(|x| x == ext)).collect())
             .unwrap_or_default();
         v.sort();
         v
@@ -259,17 +258,12 @@ impl App {
         let Some(mut d) = self.creo.file_task.take() else { return };
         let (title, ext) = match d.task {
             FileTask::Udf => ("Benutzerdefiniertes KE", "gph"),
-            FileTask::CopyGeom => ("Kopiergeometrie", "pfprt"),
-            FileTask::Shrinkwrap => ("Shrinkwrap", "pfprt"),
+            FileTask::CopyGeom => ("Kopiergeometrie", "swprt"),
+            FileTask::Shrinkwrap => ("Shrinkwrap", "swprt"),
         };
         let files = self.work_files(ext);
         let (mut open, mut run, mut save_udf) = (true, false, false);
-        egui::Window::new(title).id(egui::Id::new("file_task")).title_bar(false).collapsible(false).resizable(false).default_pos(pos2(460.0, 160.0)).show(ctx, |ui| {
-            if dialog_header(ui, title) {
-                open = false;
-            }
-            ui.set_width(380.0);
-            ui.add_space(6.0);
+        open &= dlgkit::Dlg::new("file_task", title).at(pos2(460.0, 160.0)).width(380.0).show(ctx, |ui| {
             let hint = match d.task {
                 FileTask::Udf => "UDF-Dateien (.gph) im Arbeitsverzeichnis. Einfügen legt ihre KEs als Kopien an; die gewählten KEs lassen sich als neues UDF speichern.",
                 FileTask::CopyGeom => "Ein Teil aus dem Arbeitsverzeichnis wählen; seine Geometrie wird als Kopiergeometrie-KE eingefügt.",
@@ -306,28 +300,19 @@ impl App {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.label(if d.task == FileTask::Udf { "Neues UDF:" } else { "Name des neuen Teils:" });
-                    ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(170.0));
+                    ui.add(dlgkit::edit(&mut d.name).desired_width(170.0));
                     if d.task == FileTask::Udf && ui.add_enabled(!self.tree_selection.is_empty(), egui::Button::new("Aus Auswahl speichern")).clicked() {
                         save_udf = true;
                     }
                 });
             }
-            ui.add_space(8.0);
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(egui::Button::new("Abbrechen").min_size(vec2(100.0, 28.0))).clicked() {
-                        open = false;
-                    }
-                    let (label, enabled) = match d.task {
-                        FileTask::Shrinkwrap => ("Erzeugen", !d.name.trim().is_empty()),
-                        _ => ("Einfügen", d.sel.is_some()),
-                    };
-                    if ui.add_enabled(enabled, egui::Button::new(label).min_size(vec2(100.0, 28.0))).clicked() {
-                        run = true;
-                    }
-                });
-            });
+            let (label, enabled) = match d.task {
+                FileTask::Shrinkwrap => ("Erzeugen", !d.name.trim().is_empty()),
+                _ => ("Einfügen", d.sel.is_some()),
+            };
+            let (go, cancel) = dlgkit::ok_cancel(ui, label, enabled);
+            run |= go;
+            open &= !cancel;
         });
         let clean = |s: &str| -> String { s.trim().to_uppercase().chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect() };
         if save_udf {
@@ -336,7 +321,7 @@ impl App {
             let p = self.work_dir.join(format!("{}.gph", name.to_lowercase()));
             match serde_json::to_string_pretty(&UdfFile { name: name.clone(), features: feats })
                 .map_err(|e| e.to_string())
-                .and_then(|s| std::fs::write(&p, s).map_err(|e| e.to_string()))
+                .and_then(|s| crate::model::fileio::write_atomic(&p, s).map_err(|e| e.to_string()))
             {
                 Ok(_) => {
                     self.say(format!("UDF {} gespeichert ({}).", name, p.display()), MsgKind::Success);
@@ -366,7 +351,7 @@ impl App {
                             if r.topo.faces.is_empty() {
                                 self.say("Das gewählte Teil hat keine Geometrie.", MsgKind::Warning);
                             } else {
-                                let def = mesh_import(&r, &format!("{}.pfprt", md.name), "Kopiergeometrie");
+                                let def = mesh_import(&r, &format!("{}.swprt", md.name), "Kopiergeometrie");
                                 let id = self.data.next_id;
                                 let fname = format!("Kopiergeometrie {}", md.name);
                                 self.commit(&format!("Geometrie von {} kopiert.", md.name), |dd| {
@@ -393,12 +378,12 @@ impl App {
                     } else {
                         let name = clean(&d.name);
                         let mut md = ModelData::new_part(&name);
-                        let def = mesh_import(&self.result, &format!("{}.pfprt", self.data.name), "Shrinkwrap");
+                        let def = mesh_import(&self.result, &format!("{}.swprt", self.data.name), "Shrinkwrap");
                         let id = md.next_id;
                         md.features.push(Feature { id, name: "Shrinkwrap 1".into(), suppressed: false, hidden: false, kind: FeatureKind::Import(def) });
                         md.next_id += 1;
-                        let p = self.work_dir.join(format!("{}.pfprt", name.to_lowercase()));
-                        match serde_json::to_string_pretty(&md).map_err(|e| e.to_string()).and_then(|s| std::fs::write(&p, s).map_err(|e| e.to_string())) {
+                        let p = self.work_dir.join(format!("{}.swprt", name.to_lowercase()));
+                        match serde_json::to_string_pretty(&md).map_err(|e| e.to_string()).and_then(|s| crate::model::fileio::write_atomic(&p, s).map_err(|e| e.to_string())) {
                             Ok(_) => {
                                 self.say(format!("Shrinkwrap {} gespeichert: {}", name, p.display()), MsgKind::Success);
                                 open = false;
@@ -472,7 +457,7 @@ impl App {
         }
         add(self, k);
         // a pin on top, patterned by a table
-        let top = PlaneRef::Face(FaceRef { point: V3::new(0.0, 30.0, 0.0), normal: V3::Y });
+        let top = PlaneRef::Face(FaceRef { point: V3::new(0.0, 30.0, 0.0), normal: V3::Y, owner: None, key: None });
         let pin = add(self, ext(top, Sketch::circle(4.0, -20.0, 0.0), 10.0));
         let mut k = FeatureKind::new_pattern();
         if let FeatureKind::Pattern(d) = &mut k {
@@ -563,58 +548,52 @@ impl App {
         }
         let mut open = true;
         let mut edit = None;
-        let mut regen = false;
+        let (mut regen, mut close) = (false, false);
         let rolled = self.result.rolled_back.clone();
-        egui::Window::new("Regenerierungsmanager").id(egui::Id::new("regen_mgr")).open(&mut open).collapsible(false).default_width(460.0).default_pos(pos2(440.0, 150.0)).show(
-            ctx,
-            |ui| {
-                let fails = self.result.errors.len();
-                ui.label(RichText::new(if fails == 0 { "Alle KEs regeneriert.".to_string() } else { format!("{} KE(s) fehlgeschlagen.", fails) }).color(if fails == 0 {
-                    egui::Color32::from_rgb(20, 130, 50)
-                } else {
-                    egui::Color32::from_rgb(200, 36, 28)
-                }));
-                egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
-                    egui::Grid::new("regen_grid").num_columns(3).striped(true).spacing(vec2(14.0, 4.0)).show(ui, |ui| {
-                        for h in ["KE", "Typ", "Status"] {
-                            ui.label(RichText::new(h).strong());
-                        }
+        open &= dlgkit::Dlg::new("regen_mgr", "Regenerierungsmanager").at(pos2(440.0, 150.0)).width(480.0).show(ctx, |ui| {
+            let fails = self.result.errors.len();
+            ui.label(RichText::new(if fails == 0 { "Alle KEs regeneriert.".to_string() } else { format!("{} KE(s) fehlgeschlagen.", fails) }).color(if fails == 0 {
+                egui::Color32::from_rgb(20, 130, 50)
+            } else {
+                egui::Color32::from_rgb(200, 36, 28)
+            }));
+            egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+                egui::Grid::new("regen_grid").min_row_height(20.0).num_columns(3).striped(true).spacing(vec2(14.0, 4.0)).show(ui, |ui| {
+                    for h in ["KE", "Typ", "Status"] {
+                        ui.label(RichText::new(h).strong());
+                    }
+                    ui.end_row();
+                    for f in &self.data.features {
+                        let (status, col) = if f.suppressed {
+                            ("Unterdrückt", DIM_TEXT)
+                        } else if let Some(e) = self.result.errors.get(&f.id) {
+                            (e.as_str(), egui::Color32::from_rgb(200, 36, 28))
+                        } else if rolled.contains(&f.id) {
+                            ("Nach Einfügeposition", DIM_TEXT)
+                        } else {
+                            ("Regeneriert", egui::Color32::from_rgb(20, 130, 50))
+                        };
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
+                            icons::paint(ui.painter(), r, icons::for_feature(&f.kind), true);
+                            if ui.selectable_label(self.tree_selection.contains(&f.id), &f.name).double_clicked() {
+                                edit = Some(f.id);
+                            }
+                        });
+                        ui.label(f.kind.type_name());
+                        ui.label(RichText::new(status).color(col));
                         ui.end_row();
-                        for f in &self.data.features {
-                            let (status, col) = if f.suppressed {
-                                ("Unterdrückt", DIM_TEXT)
-                            } else if let Some(e) = self.result.errors.get(&f.id) {
-                                (e.as_str(), egui::Color32::from_rgb(200, 36, 28))
-                            } else if rolled.contains(&f.id) {
-                                ("Nach Einfügeposition", DIM_TEXT)
-                            } else {
-                                ("Regeneriert", egui::Color32::from_rgb(20, 130, 50))
-                            };
-                            ui.horizontal(|ui| {
-                                let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
-                                icons::paint(ui.painter(), r, icons::for_feature(&f.kind), true);
-                                if ui.selectable_label(self.tree_selection.contains(&f.id), &f.name).double_clicked() {
-                                    edit = Some(f.id);
-                                }
-                            });
-                            ui.label(f.kind.type_name());
-                            ui.label(RichText::new(status).color(col));
-                            ui.end_row();
-                        }
-                    });
-                });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("Regenerieren").clicked() {
-                        regen = true;
-                    }
-                    let first_fail = self.data.features.iter().find(|f| self.result.errors.contains_key(&f.id)).map(|f| f.id);
-                    if ui.add_enabled(first_fail.is_some(), egui::Button::new("Fehlerhaftes KE editieren")).clicked() {
-                        edit = first_fail;
                     }
                 });
-            },
-        );
+            });
+            let first_fail = self.data.features.iter().find(|f| self.result.errors.contains_key(&f.id)).map(|f| f.id);
+            match dlgkit::footer(ui, &[("Regenerieren", true), ("Fehlerhaftes KE editieren", first_fail.is_some())], &[("Schließen", true)]) {
+                Some("Regenerieren") => regen = true,
+                Some("Schließen") => close = true,
+                Some(_) => edit = first_fail,
+                None => {}
+            }
+        });
         if regen {
             self.regenerate(true);
         }
@@ -623,7 +602,7 @@ impl App {
             self.edit_feature(id);
             return;
         }
-        self.creo.regen_manager = open;
+        self.creo.regen_manager = open && !close;
     }
 }
 
@@ -643,7 +622,7 @@ mod tests {
             name: "Shrinkwrap 1".into(),
             suppressed: false,
             hidden: false,
-            kind: FeatureKind::Import(mesh_import(&src, "bracket.pfprt", "Shrinkwrap")),
+            kind: FeatureKind::Import(mesh_import(&src, "bracket.swprt", "Shrinkwrap")),
         });
         md.next_id += 1;
         let md: ModelData = serde_json::from_str(&serde_json::to_string(&md).unwrap()).unwrap();

@@ -71,7 +71,7 @@ pub struct SimUi {
     pub perf_open: bool,
     pub report_open: bool,
     pub settings_open: bool,
-    world_draft: Option<Study>,
+    settings_draft: Option<Study>,
     pub edit: Option<ItemEdit>,
     pub sel_item: Option<u64>,
     buffers: Option<(u64, Arc<ModelBuffers>)>,
@@ -106,7 +106,7 @@ impl Default for SimUi {
             perf_open: false,
             report_open: false,
             settings_open: false,
-            world_draft: None,
+            settings_draft: None,
             edit: None,
             sel_item: None,
             buffers: None,
@@ -182,20 +182,13 @@ fn menu_check(ui: &mut egui::Ui, checked: bool, label: &str, enabled: bool) -> b
     let w = (text_w(ui, label, 14.0) + 62.0).max(ui.available_width());
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 32.0), if enabled { Sense::click() } else { Sense::hover() });
     let p = ui.painter();
-    if enabled && resp.hovered() {
-        p.rect_filled(rect, 0.0, HOVER_BG);
-    }
+    super::anim::hover_fill(p, rect, 0.0, &resp, enabled, HOVER_BG);
     p.line_segment([pos2(rect.left() + 36.0, rect.top()), pos2(rect.left() + 36.0, rect.bottom())], Stroke::new(1.0_f32, Color32::from_rgb(226, 228, 230)));
     let b = Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), vec2(14.0, 14.0));
     let col = if enabled { Color32::from_rgb(90, 96, 104) } else { Color32::from_rgb(196, 200, 204) };
     p.rect_filled(b, 1.0, Color32::WHITE);
     p.rect_stroke(b, 1.0, Stroke::new(1.0_f32, col), StrokeKind::Inside);
-    if checked {
-        p.add(egui::Shape::line(
-            vec![b.left_center() + vec2(3.0, 0.0), b.center_bottom() + vec2(-1.0, -3.5), b.right_top() + vec2(-3.0, 3.0)],
-            Stroke::new(1.8_f32, if enabled { Color32::from_rgb(40, 44, 50) } else { col }),
-        ));
-    }
+    super::anim::tick(p, b, super::anim::toggle(ui.ctx(), resp.id.with(label), checked), if enabled { Color32::from_rgb(40, 44, 50) } else { col });
     p.text(pos2(rect.left() + 46.0, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(14.0), if enabled { TEXT } else { DIM_TEXT });
     resp.clicked()
 }
@@ -205,9 +198,7 @@ fn study_row(ui: &mut egui::Ui, icon: Icon, title: &str, text: &str, enabled: bo
     let w = (text_w(ui, text, 14.5) + 96.0).max(ui.available_width());
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 64.0), if enabled { Sense::click() } else { Sense::hover() });
     let p = ui.painter();
-    if enabled && resp.hovered() {
-        p.rect_filled(rect, 0.0, HOVER_BG);
-    }
+    super::anim::hover_fill(p, rect, 0.0, &resp, enabled, HOVER_BG);
     icons::paint(p, Rect::from_center_size(pos2(rect.left() + 38.0, rect.center().y), vec2(38.0, 38.0)), icon, enabled);
     let (tc, dc) = if enabled { (TEXT, Color32::from_rgb(70, 70, 74)) } else { (DIM_TEXT, DIM_TEXT) };
     let tp = pos2(rect.left() + 80.0, rect.top() + 20.0);
@@ -253,7 +244,7 @@ fn world_settings(ui: &mut egui::Ui, e: &mut Environment) {
             row(ui, "Lufttemperatur", &mut e.air_c, " °C", -60.0..=60.0, 0.2);
             row(ui, "Relative Luftfeuchte", &mut e.humidity_pct, " %", 0.0..=100.0, 0.5);
             ui.label("Druckangabe");
-            ui.checkbox(&mut e.sea_level_pressure, "Auf Meereshöhe reduziert");
+            dlgkit::check(ui, &mut e.sea_level_pressure, "Auf Meereshöhe reduziert");
             ui.end_row();
             row(ui, if e.sea_level_pressure { "Druck auf Meereshöhe" } else { "Gemessener Ortsdruck" }, &mut e.pressure_hpa, " hPa", 100.0..=1200.0, 0.5);
             row(ui, "Spannungsfreier Bezugsdruck", &mut e.reference_pressure_hpa, " hPa", 0.0..=1200.0, 0.5);
@@ -273,7 +264,7 @@ fn world_settings(ui: &mut egui::Ui, e: &mut Environment) {
             row(ui, "Emissionsgrad", &mut e.emissivity, "", 0.0..=1.0, 0.01);
             ui.label("Strahlungsumgebung");
             let mut track = e.radiant_c.is_none();
-            if ui.checkbox(&mut track, "Wie Lufttemperatur").changed() {
+            if dlgkit::check(ui, &mut track, "Wie Lufttemperatur").changed() {
                 e.radiant_c = (!track).then_some(e.air_c)
             }
             ui.end_row();
@@ -292,10 +283,50 @@ fn world_settings(ui: &mut egui::Ui, e: &mut Environment) {
     });
 }
 
+/// Plot the accepted volume means, including the uniform initial state.
+fn heat_curve(ui: &mut egui::Ui, h: &crate::sim::transient::History, initial: f64) {
+    let Some(last) = h.steps.last() else { return };
+    let (lo, hi) = h.steps.iter().fold((initial, initial), |(lo, hi), s| (lo.min(s.mean_c), hi.max(s.mean_c)));
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width().max(280.0), 138.0), Sense::hover());
+    let plot = Rect::from_min_max(rect.min + vec2(78.0, 10.0), rect.max - vec2(12.0, 24.0));
+    let painter = ui.painter();
+    let label = |pos, anchor, text: String| painter.text(pos, anchor, text, FontId::proportional(11.5), TEXT);
+    let point = |time: f64, value: f64| {
+        let y = if hi == lo { 0.5 } else { (value - lo) / (hi - lo) };
+        pos2(plot.left() + plot.width() * (time / last.time_s) as f32, plot.bottom() - plot.height() * y as f32)
+    };
+    for v in [lo, hi] {
+        let y = point(0.0, v).y;
+        painter.line_segment([pos2(plot.left(), y), pos2(plot.right(), y)], Stroke::new(1.0_f32, SEP));
+        label(pos2(plot.left() - 6.0, y), Align2::RIGHT_CENTER, format!("{} °C", run::fmt(v)));
+        if lo == hi {
+            break;
+        }
+    }
+    label(plot.left_bottom() + vec2(0.0, 4.0), Align2::LEFT_TOP, "0 s".into());
+    label(plot.right_bottom() + vec2(0.0, 4.0), Align2::RIGHT_TOP, format!("{} s", run::fmt(last.time_s)));
+    let points = std::iter::once(point(0.0, initial)).chain(h.steps.iter().map(|s| point(s.time_s, s.mean_c))).collect();
+    painter.add(egui::Shape::line(points, Stroke::new(2.0_f32, Color32::from_rgb(25, 99, 164))));
+    if let Some(pos) = response.hover_pos() {
+        let i = (((pos.x - plot.left()) / plot.width()).clamp(0.0, 1.0) * h.steps.len() as f32).round() as usize;
+        let (t, value) = if i == 0 { (0.0, initial) } else { (h.steps[i - 1].time_s, h.steps[i - 1].mean_c) };
+        painter.circle_filled(point(t, value), 3.0, TEXT);
+        response.on_hover_text(format!("{} s · {:.6} °C", t, value));
+    }
+}
+
+fn assign_regions(cfg: &mut LayeredHeat, bodies: &[(u64, usize)]) {
+    let properties = crate::eng::materials::builtin().iter().find_map(|m| ThermalProperties::from_record(m).ok()).expect("thermal reference material");
+    cfg.regions = bodies.iter().map(|&(body_id, _)| {
+        cfg.regions.iter().find(|r| r.body_id == body_id).cloned().unwrap_or_else(|| HeatRegion { body_id, properties: properties.clone(), source_w_m3: 0.0 })
+    }).collect();
+    cfg.perfect_contact = false;
+}
+
 fn study_icon(k: StudyKind) -> Icon {
     match k {
         StudyKind::Structural => Icon::StudyStruct,
-        StudyKind::Thermal => Icon::StudyThermal,
+        StudyKind::Thermal | StudyKind::TransientThermal | StudyKind::LayeredThermal => Icon::StudyThermal,
         StudyKind::Modal => Icon::StudyModal,
         StudyKind::Fluid => Icon::StudyFluid,
         StudyKind::RealWorld => Icon::Globe,
@@ -332,7 +363,19 @@ impl App {
     }
 
     fn sim_ready(&self) -> bool {
-        !self.in_asm() && !self.busy() && !self.result.topo.polys.is_empty()
+        !self.busy() && !self.result.topo.polys.is_empty()
+    }
+
+    /// The mesh a study is solved on: the part, or an assembly's components bonded into one
+    /// solid (faces are found again by their geometry, so picks on the assembly still apply).
+    pub fn sim_topo(&self) -> Arc<crate::kernel::topology::Topology> {
+        if self.in_asm() && self.result.topo.tags.iter().any(|t| t >> crate::kernel::topology::BODY_SHIFT != self.result.topo.tags[0] >> crate::kernel::topology::BODY_SHIFT) {
+            let fused = crate::model::assembly::bonded_solid(&self.result.polys);
+            if !fused.is_empty() {
+                return Arc::new(crate::kernel::topology::Topology::new(&fused));
+            }
+        }
+        self.result.topo.clone()
     }
 
     /// The item dialog is collecting faces: clicks in the graphics window go to it.
@@ -342,16 +385,26 @@ impl App {
 
     /// Results are drawn in place of the model.
     pub fn sim_showing(&self) -> bool {
-        self.tab == Tab::LiveSim && self.sim.show_results && self.sim.out.is_some() && !self.busy() && !self.in_asm() && !self.sim_picking()
+        self.tab == Tab::LiveSim && self.sim.show_results && self.sim.out.is_some() && !self.busy() && !self.sim_picking()
     }
 
-    fn sim_key(&self) -> Option<u64> {
+    pub(super) fn sim_key(&self) -> Option<u64> {
         let s = self.sim_study()?;
         let mut h = std::collections::hash_map::DefaultHasher::new();
         serde_json::to_string(s).ok()?.hash(&mut h);
         self.result.generation.hash(&mut h);
         self.sim.fidelity.to_bits().hash(&mut h);
         Some(h.finish())
+    }
+
+    pub(super) fn sim_bodies(&self, kind: StudyKind) -> Result<Option<crate::sim::layers::Bodies>, String> {
+        if kind != StudyKind::LayeredThermal {
+            return Ok(None);
+        }
+        if self.in_asm() {
+            return Err("Schichtwärme benötigt ein Mehrkörperteil. Baugruppenkontakte werden nicht abgeleitet.".into());
+        }
+        crate::sim::layers::Bodies::capture(&self.result).map(Some)
     }
 
     fn sim_start(&mut self, key: u64) {
@@ -361,12 +414,15 @@ impl App {
         }
         self.sim.error = None;
         self.sim.viewing_saved = false;
-        if study.kind == StudyKind::RealWorld && self.sim.out_key != key {
-            self.sim.out = None;
-            self.sim.buffers = None;
-            self.sim.probes.clear();
+        if study.kind == StudyKind::TransientThermal && (!self.result.errors.is_empty() || !self.result.param_errors.is_empty()) {
+            self.sim.error = Some((key, "Vor der Wärmeberechnung Regenerierungsfehler beheben.".into()));
+            return;
         }
-        let shared = run::spawn(SimInput { topo: self.result.topo.clone(), study, fidelity: self.sim.fidelity });
+        let bodies = match self.sim_bodies(study.kind) {
+            Ok(b) => b,
+            Err(e) => { self.sim.error = Some((key, e)); return; }
+        };
+        let shared = run::spawn_with_bodies(SimInput { topo: self.sim_topo(), study, fidelity: self.sim.fidelity }, bodies);
         self.sim.job = Some(Job { shared, key, started: std::time::Instant::now() });
     }
 
@@ -385,7 +441,7 @@ impl App {
         // stay on the same quantity when the study is solved again
         self.sim.field =
             keep.and_then(|n| out.fields.iter().position(|f| f.name == n || (f.name.starts_with("Mode") && n.starts_with(f.name.split(':').next().unwrap_or("?"))))).unwrap_or(0);
-        if self.sim.out.as_ref().map_or(true, |o| o.surface.pos.len() != out.surface.pos.len()) {
+        if self.sim.out.as_ref().is_none_or(|o| o.surface.pos.len() != out.surface.pos.len()) {
             self.sim.probes.clear();
         }
         self.sim.out = Some(out.clone());
@@ -413,6 +469,24 @@ impl App {
 
     /// Per frame: collects finished results and solves again when the study or the model changed.
     pub fn sim_tick(&mut self, ctx: &egui::Context) {
+        // Discard superseded work before accepting even a completed worker.
+        if !self.sim.viewing_saved && (self.sim.job.is_some() || self.sim.out.is_some() || self.sim.error.is_some()) {
+            let current = self.sim_key();
+            if self.sim.job.as_ref().is_some_and(|j| Some(j.key) != current) {
+                if let Some(j) = self.sim.job.take() {
+                    j.shared.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            if self.sim.error.as_ref().is_some_and(|e| Some(e.0) != current) {
+                self.sim.error = None;
+            }
+            if self.sim.out.as_ref().is_some_and(|o| if o.partial { self.sim.job.is_none() } else { Some(self.sim.out_key) != current }) {
+                self.sim.out = None;
+                self.sim.out_key = 0;
+                self.sim.buffers = None;
+                self.sim.probes.clear();
+            }
+        }
         if let Some(job) = &self.sim.job {
             let key = job.key;
             let done = job.shared.done.lock().unwrap().take();
@@ -467,16 +541,25 @@ impl App {
         let n = self.data.sims.iter().filter(|s| s.kind == kind).count() + 1;
         let name = format!("{} {}", kind.short(), n);
         let label = format!("{} erzeugt. Randbedingungen und Lasten hinzufügen.", kind.title());
+        let mut study = Study::new(id, name, kind);
+        if let Some(cfg) = &mut study.layers {
+            if let Err(e) = self.sim_bodies(kind) {
+                self.say(e, MsgKind::Warning);
+                return;
+            }
+            assign_regions(cfg, &self.result.bodies);
+            study.material = "Je Körper".into();
+        }
         self.commit(&label, |d| {
-            d.sims.push(Study::new(id, name, kind));
+            d.sims.push(study);
             d.sim_active = d.sims.len() - 1;
         });
         self.sim_reset_view();
-        self.sim.settings_open = kind == StudyKind::RealWorld;
+        self.sim.settings_open = matches!(kind, StudyKind::RealWorld | StudyKind::TransientThermal | StudyKind::LayeredThermal);
     }
 
     pub(in crate::app) fn sim_reset_view(&mut self) {
-        self.sim.world_draft = None;
+        self.sim.settings_draft = None;
         if let Some(j) = self.sim.job.take() {
             j.shared.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -668,7 +751,7 @@ impl App {
                 continue;
             }
             let tt = e2.dot(q) / det;
-            if best.as_ref().map_or(true, |b| tt < b.0) {
+            if best.as_ref().is_none_or(|b| tt < b.0) {
                 best = Some((tt, Probe { tri: t, bary: [(1.0 - u - v) as f32, u as f32, v as f32] }));
             }
         }
@@ -709,7 +792,7 @@ impl App {
     /// Result picture for the graphics window: fringe-coloured (and deformed) surface buffers,
     /// plus stream lines and the load / constraint symbols as lines.
     pub fn sim_frame(&mut self, lines: &mut Vec<f32>) -> Option<(Arc<ModelBuffers>, f32)> {
-        if self.tab != Tab::LiveSim || self.in_asm() {
+        if self.tab != Tab::LiveSim {
             return None;
         }
         if self.sim.show_objects && !self.busy() {
@@ -793,7 +876,7 @@ impl App {
         const HEAT: [f32; 4] = [0.90, 0.35, 0.05, 1.0];
         const FLOW: [f32; 4] = [0.05, 0.55, 0.75, 1.0];
         let editing = self.sim.edit.as_ref().map(|e| &e.item);
-        for it in st.items.iter().filter(|i| editing.map_or(true, |e| e.id != i.id)).chain(editing) {
+        for it in st.items.iter().filter(|i| editing.is_none_or(|e| e.id != i.id)).chain(editing) {
             // a few anchor points spread over the item's faces
             let mut anchors: Vec<(V3, V3)> = vec![];
             for f in self.sim_item_faces(it) {
@@ -818,7 +901,7 @@ impl App {
                             let a = k as f64 * std::f64::consts::FRAC_PI_2;
                             let q = tip + (f.x * a.cos() + f.y * a.sin()) * s;
                             line(lines, *p, q, HOLD);
-                            line(lines, q, tip + (f.x * (a + 1.5708).cos() + f.y * (a + 1.5708).sin()) * s, HOLD);
+                            line(lines, q, tip + (f.x * (a + std::f64::consts::FRAC_PI_2).cos() + f.y * (a + std::f64::consts::FRAC_PI_2).sin()) * s, HOLD);
                         }
                         if it.kind != ItemKind::Fixed {
                             line(lines, tip - f.x * s * 1.6, tip + f.x * s * 1.6, HOLD);
@@ -911,7 +994,7 @@ impl App {
 
     /// Legend, probes, item names and the solver status over the graphics window.
     pub fn sim_overlay(&mut self, ctx: &egui::Context, painter: &egui::Painter, rect: Rect, to_screen: &dyn Fn(V3) -> Option<egui::Pos2>) {
-        if self.tab != Tab::LiveSim || self.in_asm() {
+        if self.tab != Tab::LiveSim {
             return;
         }
         self.sim.clock = ctx.input(|i| i.time);
@@ -933,7 +1016,7 @@ impl App {
                             }
                         }),
                     };
-                    if let Some(sp) = anchor.and_then(|a| to_screen(a)) {
+                    if let Some(sp) = anchor.and_then(to_screen) {
                         let sel = self.sim.sel_item == Some(it.id);
                         let g =
                             painter.layout_no_wrap(it.name.clone(), FontId::proportional(12.0), if sel { Color32::from_rgb(10, 90, 30) } else { Color32::from_rgb(30, 30, 34) });
@@ -957,7 +1040,7 @@ impl App {
             if let Some(f) = frac {
                 let bar = Rect::from_min_size(pos2(r.left() + 8.0, r.bottom() - 9.0), vec2(r.width() - 16.0, 4.0));
                 painter.rect_filled(bar, 2.0, Color32::from_rgb(214, 219, 225));
-                painter.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * f.clamp(0.0, 1.0), 4.0)), 2.0, Color32::from_rgb(60, 150, 60));
+                painter.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * f.clamp(0.0, 1.0), 4.0)), 2.0, super::themes::tint(Color32::from_rgb(60, 150, 60)));
             }
             y = r.top() - 6.0;
         };
@@ -972,7 +1055,7 @@ impl App {
             status(format!("⚠ {}", e), Color32::from_rgb(190, 30, 24), None);
         } else if self.sim.paused && self.sim_study().is_some() {
             status("Simulation angehalten".into(), Color32::from_rgb(150, 90, 0), None);
-        } else if self.sim.viewing_saved {
+        } else if self.sim.viewing_saved && !self.apps.stress.open {
             status("Gespeicherte Analyse wird angezeigt – „Simulieren“ kehrt zur Live-Simulation zurück".into(), Color32::from_rgb(40, 44, 50), None);
         } else if self.sim_study().is_some() && self.sim.out.is_none() && self.sim.edit.is_none() && self.sim.study_empty(self.sim_study()) {
             status("Studie ist leer: Randbedingungen und Lasten im Ribbon hinzufügen".into(), Color32::from_rgb(40, 44, 50), None);
@@ -1019,7 +1102,10 @@ impl App {
         egui::Area::new(egui::Id::new("sim_legend")).fixed_pos(rect.left_top() + vec2(14.0, 14.0)).order(egui::Order::Middle).show(ctx, |ui| {
             egui::Frame::NONE.fill(Color32::from_rgba_unmultiplied(255, 255, 255, 232)).corner_radius(5.0).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
-                egui::ComboBox::from_id_salt("sim_field").width(214.0).selected_text(RichText::new(&field.name).size(13.0).color(TEXT)).show_ui(ui, |ui| {
+                if let Some(last) = out.thermal_history.as_ref().and_then(|h| h.steps.last()) {
+                    ui.label(RichText::new(format!("Endzeit  {} s · interpoliert", run::fmt(last.time_s))).size(12.0).color(TEXT));
+                }
+                dlgkit::list("sim_field").width(214.0).selected_text(RichText::new(&field.name).size(13.0).color(TEXT)).show_ui(ui, |ui| {
                     for (i, n) in names.iter().enumerate() {
                         ui.selectable_value(&mut pick, i, RichText::new(n).size(13.0));
                     }
@@ -1072,6 +1158,7 @@ impl App {
                 }
             });
         });
+        dlgkit::behind_dialogs(ctx, egui::Id::new("sim_legend"));
         if pick != self.sim.field {
             self.sim.field = pick;
             self.sim.buffers = None;
@@ -1175,6 +1262,18 @@ impl App {
         };
         let mut contact = false;
         group(ui, "Setup", |ui| {
+            if kind == Some(StudyKind::LayeredThermal) {
+                if large(ui, Icon::StudyThermal, "Schichten", can, false).clicked() {
+                    self.sim.settings_open = true;
+                }
+                return;
+            }
+            if kind == Some(StudyKind::TransientThermal) {
+                if large(ui, Icon::StudyThermal, "Zeitverlauf", can, false).clicked() {
+                    self.sim.settings_open = true;
+                }
+                return;
+            }
             if kind == Some(StudyKind::RealWorld) {
                 if large(ui, Icon::Globe, "Umgebung", can, false).clicked() {
                     self.sim.settings_open = true;
@@ -1184,13 +1283,17 @@ impl App {
             contact = large(ui, Icon::Contact, "Kontakt", can, false).on_hover_text("Kontakte gibt es zwischen den Komponenten einer Baugruppe.").clicked();
         });
         if contact {
-            self.say(
-                "Kontakt: ein Teil hat keine Kontaktpartner. Kontakte verbinden die Komponenten einer Baugruppe; Baugruppen werden in der Live-Simulation noch nicht gerechnet.",
-                MsgKind::Warning,
-            );
+            if self.in_asm() {
+                self.say(
+                    "Kontakt: die Komponenten der Baugruppe werden verbunden gerechnet – wo sie sich berühren, sind sie fest miteinander verklebt.",
+                    MsgKind::Info,
+                );
+            } else {
+                self.say("Kontakt: ein Teil hat keine Kontaktpartner. Kontakte verbinden die Komponenten einer Baugruppe.", MsgKind::Warning);
+            }
         }
         match kind {
-            Some(StudyKind::Thermal) => {
+            Some(StudyKind::Thermal | StudyKind::TransientThermal | StudyKind::LayeredThermal) => {
                 group(ui, "Randbedingungen", |ui| {
                     big(ui, ItemKind::Temperature, "Temperatur");
                     big(ui, ItemKind::Convection, "Konvektion");
@@ -1364,7 +1467,7 @@ impl App {
                     self.say("Daten sammeln: die Kennwerte jeder Lösung werden im Simulationsbericht mitgeschrieben.", MsgKind::Info);
                 }
             }
-            if menu_row(ui, Some(Icon::SavedAnalysis), "Gespeicherte Analyse", "", !self.in_asm(), false).clicked() {
+            if menu_row(ui, Some(Icon::SavedAnalysis), "Gespeicherte Analyse", "", true, false).clicked() {
                 self.sim.saved_open = true;
             }
             if menu_row(ui, Some(Icon::ExportNum), "Numerische Ergebnisse exportieren", "", can, false).clicked() {
@@ -1378,13 +1481,15 @@ impl App {
         if export {
             self.sim_export_csv();
         }
+        let can_save = !self.data.sims.is_empty();
+        self.tool_file_group(ui, crate::filetypes::SIM, can_save);
     }
 
     // ------------------------------------------------------------ tree
 
     /// Simulation tree under the model tree (Live-Simulation tab only).
     pub fn sim_tree_panel(&mut self, ui: &mut egui::Ui) {
-        if self.tab != Tab::LiveSim || self.data.sims.is_empty() || self.in_asm() {
+        if self.tab != Tab::LiveSim || self.data.sims.is_empty() {
             return;
         }
         egui::TopBottomPanel::bottom("sim_tree").resizable(true).default_height(190.0).min_height(80.0).frame(egui::Frame::NONE.fill(PANEL_BG)).show_inside(ui, |ui| {
@@ -1461,9 +1566,6 @@ impl App {
     // ------------------------------------------------------------ dialogs
 
     pub fn sim_windows(&mut self, ctx: &egui::Context) {
-        if self.in_asm() {
-            return;
-        }
         self.sim_item_dialog(ctx);
         self.sim_settings_dialog(ctx);
         self.sim_perf_dialog(ctx);
@@ -1482,15 +1584,10 @@ impl App {
         let (mut ok, mut cancel) = (false, false);
         let face_normal = ed.item.faces.first().map(|f| f.face.normal);
         let kind = ed.item.kind;
-        egui::Window::new(kind.name()).id(egui::Id::new("sim_item")).title_bar(false).collapsible(false).resizable(false).default_pos(pos2(430.0, 190.0)).show(ctx, |ui| {
-            if super::creo::dialog_header(ui, kind.name()) {
-                cancel = true;
-            }
-            ui.set_width(330.0);
-            ui.add_space(6.0);
+        cancel |= !dlgkit::Dlg::new("sim_item", kind.name()).at(pos2(430.0, 190.0)).width(360.0).show(ctx, |ui| {
             egui::Grid::new("sim_item_grid").num_columns(2).spacing([10.0, 7.0]).show(ui, |ui| {
                 ui.label("Name");
-                ui.add(egui::TextEdit::singleline(&mut ed.item.name).desired_width(220.0));
+                ui.add(dlgkit::edit(&mut ed.item.name).desired_width(220.0));
                 ui.end_row();
                 if kind.needs_faces() {
                     ui.label("Referenzen");
@@ -1548,7 +1645,7 @@ impl App {
                     ItemKind::Moment => vec_rows(ui, &mut ed.item.vec, "N·mm", 10.0),
                     ItemKind::Displacement => {
                         for (c, n) in ["X", "Y", "Z"].iter().enumerate() {
-                            ui.checkbox(&mut ed.item.fixed[c], *n).on_hover_text("vorgeben (sonst frei)");
+                            dlgkit::check(ui, &mut ed.item.fixed[c], *n).on_hover_text("vorgeben (sonst frei)");
                             ui.add_enabled(ed.item.fixed[c], egui::DragValue::new(&mut ed.item.vec[c]).speed(0.01).suffix(" mm").max_decimals(5));
                             ui.end_row();
                         }
@@ -1633,18 +1730,9 @@ impl App {
             });
             ui.add_space(4.0);
             ui.label(RichText::new(item_tip(kind)).size(12.0).color(LABEL));
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(egui::Button::new("Abbrechen").min_size(vec2(90.0, 26.0))).clicked() {
-                        cancel = true;
-                    }
-                    let valid = !kind.needs_faces() || !ed.item.faces.is_empty();
-                    if ui.add_enabled(valid, egui::Button::new("OK").min_size(vec2(70.0, 26.0))).clicked() {
-                        ok = true;
-                    }
-                });
-            });
+            let (o, c) = dlgkit::ok_cancel(ui, "OK", !kind.needs_faces() || !ed.item.faces.is_empty());
+            ok |= o;
+            cancel |= c;
         });
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !ctx.wants_keyboard_input() {
             cancel = true;
@@ -1661,7 +1749,7 @@ impl App {
 
     fn sim_settings_dialog(&mut self, ctx: &egui::Context) {
         if !self.sim.settings_open || self.tab != Tab::LiveSim {
-            self.sim.world_draft = None;
+            self.sim.settings_draft = None;
             return;
         }
         let Some(mut st) = self.sim_study().cloned() else {
@@ -1669,9 +1757,12 @@ impl App {
             return;
         };
         let world = st.kind == StudyKind::RealWorld;
+        let staged = world || matches!(st.kind, StudyKind::TransientThermal | StudyKind::LayeredThermal);
         let before = st.clone();
-        if world {
-            if let Some(draft) = self.sim.world_draft.take().filter(|d| d.id == st.id) {
+        if staged {
+            if let Some(draft) = self.sim.settings_draft.take().filter(|d| d.id == st.id) {
+                st.transient = draft.transient;
+                st.layers = draft.layers;
                 st.environment = draft.environment;
                 st.material = draft.material;
                 st.name = draft.name;
@@ -1680,84 +1771,143 @@ impl App {
         }
         let mut apply = false;
         let (mut close, mut delete) = (false, false);
-        egui::Window::new("Studieneinstellungen").id(egui::Id::new("sim_settings")).title_bar(false).collapsible(false).resizable(false).default_pos(pos2(430.0, 190.0)).show(
-            ctx,
-            |ui| {
-                if super::creo::dialog_header(ui, &format!("{} – {}", st.kind.title(), st.name)) {
-                    close = true;
-                }
-                ui.set_width(380.0);
-                ui.add_space(6.0);
-                egui::Grid::new("sim_set_grid").num_columns(2).spacing([10.0, 7.0]).show(ui, |ui| {
-                    ui.label("Name");
-                    ui.add(egui::TextEdit::singleline(&mut st.name).desired_width(230.0));
-                    ui.end_row();
-                    if st.kind == StudyKind::Fluid {
-                        ui.label("Fluid");
-                        egui::ComboBox::from_id_salt("sim_fluid").width(230.0).selected_text(st.fluid.clone()).show_ui(ui, |ui| {
-                            for f in FLUIDS {
-                                ui.selectable_value(&mut st.fluid, f.name.to_string(), format!("{}  ({} kg/m³)", f.name, f.rho));
-                            }
-                        });
-                        ui.end_row();
-                    } else {
-                        ui.label("Material");
-                        egui::ComboBox::from_id_salt("sim_mat").width(230.0).selected_text(st.material.clone()).show_ui(ui, |ui| {
-                            for m in MATERIALS {
-                                ui.selectable_value(&mut st.material, m.name.to_string(), m.name);
-                            }
-                        });
-                        ui.end_row();
-                        let m = material(&st.material);
-                        ui.label("");
-                        ui.label(
-                            RichText::new(format!("E = {} MPa, ν = {}, ρ = {} kg/m³\nα = {:.1e} 1/K, λ = {} W/(m·K), Re = {} MPa", m.e, m.nu, m.rho, m.alpha, m.k, m.yield_mpa))
-                                .size(12.0)
-                                .color(LABEL),
-                        );
-                        ui.end_row();
-                    }
-                    if st.kind == StudyKind::Modal {
-                        ui.label("Anzahl Moden");
-                        ui.add(egui::DragValue::new(&mut st.modes).range(1..=10));
-                        ui.end_row();
-                    }
-                    if world || st.kind == StudyKind::Structural && st.include_thermal {
-                        ui.label("Bezugstemperatur");
-                        ui.add(egui::DragValue::new(&mut st.ref_temp).speed(1.0).suffix(" °C")).on_hover_text("spannungsfreie Temperatur des Teils");
-                        ui.end_row();
-                    }
-                });
-                if world {
-                    egui::ScrollArea::vertical().max_height((ctx.available_rect().height() - 280.0).clamp(120.0, 475.0)).show(ui, |ui| world_settings(ui, &mut st.environment));
-                }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.add(egui::Button::new("Studie löschen").min_size(vec2(110.0, 26.0))).clicked() {
-                        delete = true;
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if world && ui.button("Übernehmen").clicked() {
-                            apply = true;
-                            close = true
-                        }
-                        if ui.add(egui::Button::new(if world { "Abbrechen" } else { "Schließen" }).min_size(vec2(90.0, 26.0))).clicked() {
-                            close = true;
+        close |= !dlgkit::Dlg::new("sim_settings", format!("{} – {}", st.kind.title(), st.name)).at(pos2(430.0, 190.0)).width(420.0).show(ctx, |ui| {
+            egui::Grid::new("sim_set_grid").num_columns(2).spacing([10.0, 7.0]).show(ui, |ui| {
+                ui.label("Name");
+                ui.add(dlgkit::edit(&mut st.name).desired_width(230.0));
+                ui.end_row();
+                if st.kind == StudyKind::Fluid {
+                    ui.label("Fluid");
+                    dlgkit::list("sim_fluid").width(230.0).selected_text(st.fluid.clone()).show_ui(ui, |ui| {
+                        for f in FLUIDS {
+                            ui.selectable_value(&mut st.fluid, f.name.to_string(), format!("{}  ({} kg/m³)", f.name, f.rho));
                         }
                     });
+                    ui.end_row();
+                } else if let Some(cfg) = &mut st.layers {
+                    ui.label("Kontakt");
+                    dlgkit::check(ui, &mut cfg.perfect_contact, "Ideal und vollflächig").on_hover_text("Gemeinsame Temperatur an jeder Grenze, kein Kontaktwiderstand.");
+                    ui.end_row();
+                } else if let Some(t) = &mut st.transient {
+                    ui.label("Werkstoff");
+                    dlgkit::list("heat_material").width(230.0).selected_text(&st.material).show_ui(ui, |ui| {
+                        let (records, error) = crate::eng::materials::all();
+                        if let Some(err) = error {
+                            ui.colored_label(Color32::DARK_RED, err);
+                        }
+                        for p in records.iter().filter_map(|m| ThermalProperties::from_record(m).ok()) {
+                            if ui.selectable_label(t.properties == p, &p.name).on_hover_text(format!("{}\n{}", p.grade, p.source)).clicked() {
+                                st.material = p.name.clone();
+                                t.properties = p;
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    let p = &t.properties;
+                    ui.label("Konstante Werte");
+                    ui.label(format!("ρ = {} kg/m³, λ = {} W/(m·K)\nc = {:.3} J/(kg·K)", p.density_kg_m3, p.conductivity_w_mk, p.specific_heat_j_kgk))
+                        .on_hover_text(format!("{}\n{}", p.grade, p.source));
+                    ui.end_row();
+                    ui.label("Anfangstemperatur");
+                    ui.add(egui::DragValue::new(&mut t.initial_c).suffix(" °C").speed(0.5));
+                    ui.end_row();
+                    ui.label("Zeitschritt");
+                    ui.add(egui::DragValue::new(&mut t.dt_s).suffix(" s").speed(0.05).max_decimals(9));
+                    ui.end_row();
+                    ui.label("Schritte");
+                    ui.add(egui::DragValue::new(&mut t.steps).range(1..=crate::sim::transient::MAX_STEPS));
+                    ui.end_row();
+                    ui.label("Endzeit");
+                    ui.label(format!("{} s", run::fmt(t.steps as f64 * t.dt_s)));
+                    ui.end_row();
+                    ui.label("Volumenquelle");
+                    ui.add(egui::DragValue::new(&mut t.source_w_m3).speed(100.0).suffix(" W/m³")).on_hover_text("Gleichmäßig im gesamten Volumen. Positive Werte heizen.");
+                    ui.end_row();
+                } else {
+                    ui.label("Material");
+                    dlgkit::list("sim_mat").width(230.0).selected_text(st.material.clone()).show_ui(ui, |ui| {
+                        for m in all_materials() {
+                            ui.selectable_value(&mut st.material, m.name.to_string(), m.name);
+                        }
+                    });
+                    ui.end_row();
+                    let m = material(&st.material);
+                    ui.label("");
+                    ui.label(
+                        RichText::new(format!("E = {} MPa, ν = {}, ρ = {} kg/m³\nα = {:.1e} 1/K, λ = {} W/(m·K), Re = {} MPa", m.e, m.nu, m.rho, m.alpha, m.k, m.yield_mpa))
+                            .size(12.0)
+                            .color(LABEL),
+                    );
+                    ui.end_row();
+                }
+                if st.kind == StudyKind::Modal {
+                    ui.label("Anzahl Moden");
+                    ui.add(egui::DragValue::new(&mut st.modes).range(1..=10));
+                    ui.end_row();
+                }
+                if world || st.kind == StudyKind::Structural && st.include_thermal {
+                    ui.label("Bezugstemperatur");
+                    ui.add(egui::DragValue::new(&mut st.ref_temp).speed(1.0).suffix(" °C")).on_hover_text("spannungsfreie Temperatur des Teils");
+                    ui.end_row();
+                }
+            });
+            if let Some(cfg) = &mut st.layers {
+                ui.separator();
+                ui.label("Achsenparallele Quader mit gleichem Querschnitt");
+                if ui.button("Körperzuordnung aktualisieren").on_hover_text("Behält Werkstoffe nach Körper-ID und setzt die Kontaktbestätigung zurück.").clicked() {
+                    assign_regions(cfg, &self.result.bodies);
+                }
+                egui::ScrollArea::vertical().max_height((ctx.available_rect().height() - 380.0).clamp(110.0, 360.0)).show(ui, |ui| {
+                    for region in &mut cfg.regions {
+                        ui.push_id(region.body_id, |ui| {
+                            ui.separator();
+                            let number = self.result.bodies.iter().position(|&(id, _)| id == region.body_id).map_or("fehlt".into(), |i| (i + 1).to_string());
+                            ui.horizontal(|ui| {
+                                ui.label(format!("Körper {number} · ID {}", region.body_id));
+                                dlgkit::list("region_material").width(195.0).selected_text(&region.properties.name).show_ui(ui, |ui| {
+                                    let (records, error) = crate::eng::materials::all();
+                                    if let Some(err) = error {
+                                        ui.colored_label(Color32::DARK_RED, err);
+                                    }
+                                    for p in records.iter().filter_map(|m| ThermalProperties::from_record(m).ok()) {
+                                        if ui.selectable_label(region.properties == p, &p.name).on_hover_text(format!("{}\n{}", p.grade, p.source)).clicked() {
+                                            region.properties = p;
+                                        }
+                                    }
+                                });
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(format!("λ = {} W/(m·K)", region.properties.conductivity_w_mk)).on_hover_text(&region.properties.source);
+                                ui.label("Quelle");
+                                ui.add(egui::DragValue::new(&mut region.source_w_m3).speed(100.0).suffix(" W/m³"));
+                            });
+                        });
+                    }
                 });
-            },
-        );
+            }
+            if world {
+                egui::ScrollArea::vertical().max_height((ctx.available_rect().height() - 280.0).clamp(120.0, 475.0)).show(ui, |ui| world_settings(ui, &mut st.environment));
+            }
+            let right: &[(&str, bool)] = if staged { &[("Übernehmen", true), ("Abbrechen", true)] } else { &[("Schließen", true)] };
+            match dlgkit::footer(ui, &[("Studie löschen", true)], right) {
+                Some("Studie löschen") => delete = true,
+                Some(l) => {
+                    apply |= l == "Übernehmen";
+                    close = true;
+                }
+                None => {}
+            }
+        });
         if delete {
             self.sim_delete_study();
             return;
         }
-        if world {
+        if staged {
             if apply && st != before {
                 let a = self.data.sim_active;
-                self.commit("Real World: Umgebung übernommen.", |d| d.sims[a] = st);
+                self.commit(if world { "Real World: Umgebung übernommen." } else { "Wärmeeinstellungen übernommen." }, |d| d.sims[a] = st);
             } else if !close {
-                self.sim.world_draft = Some(st);
+                self.sim.settings_draft = Some(st);
             }
             if close {
                 self.sim.settings_open = false;
@@ -1793,12 +1943,7 @@ impl App {
         let mut f = self.sim.fidelity_ui;
         let mut close = false;
         let kind = self.sim_study().map(|s| s.kind).unwrap_or(StudyKind::Structural);
-        egui::Window::new("Leistungsoptionen").id(egui::Id::new("sim_perf")).title_bar(false).collapsible(false).resizable(false).default_pos(pos2(430.0, 190.0)).show(ctx, |ui| {
-            if super::creo::dialog_header(ui, "Leistungsoptionen") {
-                close = true;
-            }
-            ui.set_width(390.0);
-            ui.add_space(8.0);
+        close |= !dlgkit::Dlg::new("sim_perf", "Leistungsoptionen").at(pos2(430.0, 190.0)).width(390.0).show(ctx, |ui| {
             ui.label("Simulationsauflösung");
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Geschwindigkeit").size(12.5).color(LABEL));
@@ -1818,17 +1963,11 @@ impl App {
                 .color(TEXT),
             );
             ui.label(RichText::new("Eine höhere Auflösung bildet Kerben und dünne Wände feiner ab. Ergebnisse bei mehreren Auflösungen vergleichen.").size(12.0).color(LABEL));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.add(egui::Button::new("Standard").min_size(vec2(90.0, 26.0))).clicked() {
-                    f = 0.35;
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(egui::Button::new("Schließen").min_size(vec2(90.0, 26.0))).clicked() {
-                        close = true;
-                    }
-                });
-            });
+            match dlgkit::footer(ui, &[("Standard", true)], &[("Schließen", true)]) {
+                Some("Standard") => f = 0.35,
+                Some(_) => close = true,
+                None => {}
+            }
         });
         // the new resolution takes effect when the slider is released
         self.sim.fidelity_ui = f;
@@ -1842,6 +1981,12 @@ impl App {
 
     fn sim_report_rows(&self) -> Option<(String, Vec<(String, String)>, Vec<String>, Vec<String>)> {
         let out = self.sim.out.as_ref()?;
+        if self.sim.viewing_saved && !out.partial {
+            return Some(("Gespeicherte Analyse".into(), out.summary.clone(), vec!["Gespeicherter Stand, ohne aktuelle Randbedingungen.".into()], out.warnings.clone()));
+        }
+        if out.partial || self.sim_key() != Some(self.sim.out_key) {
+            return None;
+        }
         let st = self.sim_study()?;
         let mut items = vec![];
         for it in &st.items {
@@ -1885,81 +2030,68 @@ impl App {
             return;
         };
         let mut open = true;
-        let (mut save, mut clear) = (false, false);
-        egui::Window::new("Simulationsbericht")
-            .id(egui::Id::new("sim_report"))
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(520.0)
-            .default_pos(pos2(470.0, 170.0))
-            .show(ctx, |ui| {
-                if super::creo::dialog_header(ui, "Simulationsbericht") {
-                    open = false;
+        let (mut save, mut clear, mut close) = (false, false, false);
+        open &= dlgkit::Dlg::new("sim_report", "Simulationsbericht").at(pos2(470.0, 170.0)).resizable([540.0, 480.0]).show(ctx, |ui| {
+            ui.label(RichText::new(&title).strong().size(14.5));
+            egui::ScrollArea::vertical().max_height(430.0).show(ui, |ui| {
+                ui.add_space(4.0);
+                if let Some(h) = self.sim.out.as_ref().and_then(|o| o.thermal_history.as_ref()) {
+                    ui.label(RichText::new("Temperatur im Volumenmittel").strong());
+                    heat_curve(ui, h, h.initial_mean_c);
                 }
+                ui.label(RichText::new("Ergebnisse").strong());
+                egui::Grid::new("sim_rep_sum").min_row_height(20.0).num_columns(2).striped(true).spacing([18.0, 5.0]).show(ui, |ui| {
+                    for (k, v) in &summary {
+                        ui.label(k);
+                        ui.label(v);
+                        ui.end_row();
+                    }
+                });
                 ui.add_space(6.0);
-                ui.label(RichText::new(&title).strong().size(14.5));
-                egui::ScrollArea::vertical().max_height(430.0).show(ui, |ui| {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new("Ergebnisse").strong());
-                    egui::Grid::new("sim_rep_sum").num_columns(2).striped(true).spacing([18.0, 5.0]).show(ui, |ui| {
-                        for (k, v) in &summary {
-                            ui.label(k);
-                            ui.label(v);
-                            ui.end_row();
-                        }
-                    });
+                ui.label(RichText::new("Randbedingungen und Lasten").strong());
+                for i in &items {
+                    ui.label(format!("•  {}", i));
+                }
+                if !warnings.is_empty() {
                     ui.add_space(6.0);
-                    ui.label(RichText::new("Randbedingungen und Lasten").strong());
-                    for i in &items {
-                        ui.label(format!("•  {}", i));
+                    ui.label(RichText::new("Hinweise").strong());
+                    for w in &warnings {
+                        ui.label(RichText::new(format!("⚠  {}", w)).color(Color32::from_rgb(150, 90, 0)));
                     }
-                    if !warnings.is_empty() {
-                        ui.add_space(6.0);
-                        ui.label(RichText::new("Hinweise").strong());
-                        for w in &warnings {
-                            ui.label(RichText::new(format!("⚠  {}", w)).color(Color32::from_rgb(150, 90, 0)));
-                        }
-                    }
-                    if !self.sim.history.is_empty() {
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("Gesammelte Daten ({} Läufe)", self.sim.history.len())).strong());
-                            if ui.small_button("Leeren").clicked() {
-                                clear = true;
-                            }
-                        });
-                        for (i, (n, rows)) in self.sim.history.iter().enumerate() {
-                            let key: Vec<String> = rows
-                                .iter()
-                                .filter(|r| {
-                                    r.0.starts_with("Max.") || r.0.starts_with("Mode") || r.0.starts_with("Min.") || r.0.starts_with("Druckabfall") || r.0.starts_with("Kraft auf")
-                                })
-                                .map(|r| format!("{} {}", r.0, r.1))
-                                .collect();
-                            ui.label(RichText::new(format!("{}.  {}: {}", i + 1, n, key.join("; "))).size(12.0));
-                        }
-                    }
-                });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.add(egui::Button::new("Als HTML speichern").min_size(vec2(140.0, 26.0))).clicked() {
-                        save = true;
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(egui::Button::new("Schließen").min_size(vec2(90.0, 26.0))).clicked() {
-                            open = false;
+                }
+                if !self.sim.history.is_empty() {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("Gesammelte Daten ({} Läufe)", self.sim.history.len())).strong());
+                        if ui.small_button("Leeren").clicked() {
+                            clear = true;
                         }
                     });
-                });
+                    for (i, (n, rows)) in self.sim.history.iter().enumerate() {
+                        let key: Vec<String> = rows
+                            .iter()
+                            .filter(|r| {
+                                r.0.starts_with("Max.") || r.0.starts_with("Mode") || r.0.starts_with("Min.") || r.0.starts_with("Druckabfall") || r.0.starts_with("Kraft auf")
+                            })
+                            .map(|r| format!("{} {}", r.0, r.1))
+                            .collect();
+                        ui.label(RichText::new(format!("{}.  {}: {}", i + 1, n, key.join("; "))).size(12.0));
+                    }
+                }
             });
+            match dlgkit::footer(ui, &[("Als HTML speichern", true)], &[("Schließen", true)]) {
+                Some("Schließen") => close = true,
+                Some(_) => save = true,
+                None => {}
+            }
+        });
         if clear {
             self.sim.history.clear();
         }
         if save {
             self.sim_save_report();
         }
-        if !open {
+        if !open || close {
             self.sim.report_open = false;
         }
     }
@@ -1982,6 +2114,16 @@ impl App {
             h += &format!("<li>{}</li>", esc(i));
         }
         h += "</ul>";
+        if let Some(history) = self.sim.out.as_ref().and_then(|o| o.thermal_history.as_ref()) {
+            h += "<h2>Zeitverlauf</h2><table><tr><th>t (s)</th><th>Min. (°C)</th><th>Mittel (°C)</th><th>Max. (°C)</th><th>Speicherung (W)</th><th>Bilanzfehler (W)</th><th>Rel. Restfehler</th></tr>";
+            for s in &history.steps {
+                h += &format!(
+                    "<tr><td>{}</td><td>{:.6}</td><td>{:.6}</td><td>{:.6}</td><td>{:.6e}</td><td>{:.3e}</td><td>{:.3e}</td></tr>",
+                    s.time_s, s.min_c, s.mean_c, s.max_c, s.storage_w, s.imbalance_w, s.relative_residual
+                );
+            }
+            h += "</table>";
+        }
         if !warnings.is_empty() {
             h += "<h2>Hinweise</h2><ul>";
             for w in &warnings {
@@ -2008,7 +2150,7 @@ impl App {
         }
         h += "<p style=\"color:#888;margin-top:30px\">Erzeugt mit SolidWork Live-Simulation (Voxel-Finite-Elemente bzw. Lattice-Boltzmann).</p></body></html>";
         let p = self.sim_file("html");
-        match std::fs::write(&p, h) {
+        match crate::model::fileio::write_atomic(&p, h) {
             Ok(_) => self.say(format!("Simulationsbericht gespeichert: {}", p.display()), MsgKind::Success),
             Err(e) => self.say(format!("Bericht konnte nicht gespeichert werden: {}", e), MsgKind::Error),
         }
@@ -2017,6 +2159,10 @@ impl App {
     /// Abfrage ▸ Numerische Ergebnisse exportieren: one CSV row per mesh node (or fluid cell).
     pub fn sim_export_csv(&mut self) {
         let Some(out) = self.sim.out.clone() else { return };
+        if out.partial || (!self.sim.viewing_saved && self.sim_key() != Some(self.sim.out_key)) {
+            self.say("Export erfordert ein aktuelles, vollständiges Ergebnis.", MsgKind::Warning);
+            return;
+        }
         let mut s = out.table.0.join(";");
         s.push('\n');
         for r in &out.table.1 {
@@ -2024,7 +2170,7 @@ impl App {
             s.push('\n');
         }
         let p = self.sim_file("csv");
-        match std::fs::write(&p, s) {
+        match crate::model::fileio::write_atomic(&p, s) {
             Ok(_) => self.say(format!("{} Zeilen exportiert: {}", out.table.1.len(), p.display()), MsgKind::Success),
             Err(e) => self.say(format!("Export fehlgeschlagen: {}", e), MsgKind::Error),
         }
@@ -2037,50 +2183,37 @@ impl App {
         let mut open = true;
         let (mut save, mut show, mut delete) = (false, None, None);
         let can_save = self.sim.out.as_ref().is_some_and(|o| !o.partial) && !self.sim.viewing_saved;
-        egui::Window::new("Gespeicherte Analyse").id(egui::Id::new("sim_saved")).title_bar(false).collapsible(false).resizable(false).default_pos(pos2(470.0, 190.0)).show(
-            ctx,
-            |ui| {
-                if super::creo::dialog_header(ui, "Gespeicherte Analyse") {
-                    open = false;
-                }
-                ui.set_width(470.0);
-                ui.add_space(6.0);
-                if self.sim.saved.is_empty() {
-                    ui.label(RichText::new("Noch keine Analyse gespeichert. Ein Ergebnis lässt sich hier festhalten und später mit neuen Ständen vergleichen.").color(LABEL));
-                }
-                for (i, s) in self.sim.saved.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        let key: Vec<String> =
-                            s.out.summary.iter().filter(|r| r.0.starts_with("Max.") || r.0.starts_with("Mode 1")).take(2).map(|r| format!("{} {}", r.0, r.1)).collect();
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(&s.name).strong());
-                            ui.label(RichText::new(format!("{} · {}", s.when, key.join(", "))).size(12.0).color(LABEL));
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Löschen").clicked() {
-                                delete = Some(i);
-                            }
-                            if ui.button("Anzeigen").clicked() {
-                                show = Some(i);
-                            }
-                        });
-                    });
-                    ui.separator();
-                }
-                ui.add_space(4.0);
+        let mut close = false;
+        open &= dlgkit::Dlg::new("sim_saved", "Gespeicherte Analyse").at(pos2(470.0, 190.0)).width(470.0).show(ctx, |ui| {
+            if self.sim.saved.is_empty() {
+                ui.label(RichText::new("Noch keine Analyse gespeichert. Ein Ergebnis lässt sich hier festhalten und später mit neuen Ständen vergleichen.").color(LABEL));
+            }
+            for (i, s) in self.sim.saved.iter().enumerate() {
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(can_save, egui::Button::new("Aktuelle Analyse speichern").min_size(vec2(190.0, 26.0))).clicked() {
-                        save = true;
-                    }
+                    let key: Vec<String> =
+                        s.out.summary.iter().filter(|r| r.0.starts_with("Max.") || r.0.starts_with("Mode 1")).take(2).map(|r| format!("{} {}", r.0, r.1)).collect();
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&s.name).strong());
+                        ui.label(RichText::new(format!("{} · {}", s.when, key.join(", "))).size(12.0).color(LABEL));
+                    });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(egui::Button::new("Schließen").min_size(vec2(90.0, 26.0))).clicked() {
-                            open = false;
+                        if ui.button("Löschen").clicked() {
+                            delete = Some(i);
+                        }
+                        if ui.button("Anzeigen").clicked() {
+                            show = Some(i);
                         }
                     });
                 });
-                ui.label(RichText::new("Gespeicherte Analysen gelten für diese Sitzung.").size(11.5).color(LABEL));
-            },
-        );
+                ui.separator();
+            }
+            ui.label(RichText::new("Gespeicherte Analysen gelten für diese Sitzung.").size(11.5).color(LABEL));
+            match dlgkit::footer(ui, &[("Aktuelle Analyse speichern", can_save)], &[("Schließen", true)]) {
+                Some("Schließen") => close = true,
+                hit => save |= hit.is_some(),
+            }
+        });
+        open &= !close;
         if save {
             if let (Some(out), Some(st)) = (self.sim.out.clone(), self.sim_study()) {
                 let n = self.sim.saved.len() + 1;
@@ -2112,7 +2245,10 @@ impl App {
     /// Studie ▸ Vorhandene Simulation importieren: the studies of another part file.
     fn sim_import(&mut self) {
         let dir = self.save_dir(self.path.as_ref());
-        let Some(p) = rfd::FileDialog::new().set_title("Vorhandene Simulation importieren").set_directory(dir).add_filter("SolidWork-Teil", &["pfprt"]).pick_file() else { return };
+        self.pick(super::creo::PickMode::Open, "Vorhandene Simulation importieren", "SolidWork-Teil (.swprt)", crate::filetypes::PART_OPEN, Some(dir), "", |app, p| app.sim_import_from(p));
+    }
+
+    fn sim_import_from(&mut self, p: std::path::PathBuf) {
         let other = match std::fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str::<ModelData>(&s).map_err(|e| e.to_string())) {
             Ok(d) => d,
             Err(e) => {
@@ -2140,7 +2276,15 @@ impl App {
     /// Solves the active study on this thread (demo scenes and tests).
     pub fn sim_solve_blocking(&mut self) {
         let Some(study) = self.sim_study().cloned() else { return };
-        match run::run_blocking(&SimInput { topo: self.result.topo.clone(), study, fidelity: self.sim.fidelity }) {
+        if study.kind == StudyKind::TransientThermal && (!self.result.errors.is_empty() || !self.result.param_errors.is_empty()) {
+            self.say("Vor der Wärmeberechnung Regenerierungsfehler beheben.", MsgKind::Error);
+            return;
+        }
+        let bodies = match self.sim_bodies(study.kind) {
+            Ok(b) => b,
+            Err(e) => { self.say(e, MsgKind::Error); return; }
+        };
+        match run::run_with_bodies(&SimInput { topo: self.sim_topo(), study, fidelity: self.sim.fidelity }, bodies.as_ref()) {
             Ok(o) => {
                 let key = self.sim_key().unwrap_or(1);
                 self.sim_take(o, key);
@@ -2183,7 +2327,7 @@ impl App {
                 st.environment.wind_m_s = [4.0, 0.0, 0.0];
             }
             StudyKind::Modal => add(ItemKind::Fixed, face(-V3::Y), &|_| {}),
-            StudyKind::Thermal => {
+            StudyKind::Thermal | StudyKind::TransientThermal | StudyKind::LayeredThermal => {
                 add(ItemKind::Temperature, face(V3::Y), &|i| i.value = 120.0);
                 add(ItemKind::Convection, face(-V3::Y), &|i| {
                     i.value = 400.0;
@@ -2220,7 +2364,7 @@ impl SimUi {
     fn study_empty(&self, st: Option<&Study>) -> bool {
         match st {
             None => true,
-            Some(s) => s.items.is_empty() && !matches!(s.kind, StudyKind::Modal | StudyKind::RealWorld),
+            Some(s) => s.items.is_empty() && s.transient.as_ref().is_none_or(|t| t.source_w_m3 == 0.0) && !matches!(s.kind, StudyKind::Modal | StudyKind::RealWorld),
         }
     }
 }

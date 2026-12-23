@@ -1,13 +1,21 @@
 //! Application state and controller logic.
 
+pub mod acts;
 pub mod analysis;
+pub mod anim;
 pub mod annot3d;
 pub mod apps;
 pub mod apps2;
+pub mod doc_icons;
+pub mod toolfiles;
+pub mod projectfiles;
+pub mod appswitch;
 pub mod artarget;
 pub mod assembly;
 pub mod assembler;
 pub mod blech;
+pub mod breadboard;
+pub mod breadboard_ext;
 pub mod camera;
 pub mod cnc;
 pub mod pcb;
@@ -24,7 +32,9 @@ pub mod drawing;
 pub mod drawui;
 pub mod draft2d;
 pub mod edgeloop;
+pub mod engineering;
 pub mod export;
+pub mod featkeys;
 pub mod featuretab;
 pub mod gdt;
 pub mod flex;
@@ -34,13 +44,16 @@ pub mod gizmo;
 pub mod home;
 pub mod gfxbar;
 pub mod icons;
+pub mod formatedit;
 pub mod idea;
+pub mod keymap;
 pub mod livesim;
 pub mod mechanism;
 pub mod minibar;
 pub mod modelcmds;
 pub mod modelgrid;
 pub mod navigator;
+pub mod navinput;
 pub mod nozzle_swap;
 pub mod filament_swap;
 pub mod pick;
@@ -48,10 +61,14 @@ pub mod print3d;
 pub mod print_gl;
 pub mod print_models;
 pub mod settings;
+pub mod themes;
+pub mod settings_input;
 pub mod publish;
+pub mod question;
 pub mod render;
 pub mod ribbon;
 pub mod sketcher;
+pub mod stresstest;
 pub mod tipps;
 pub mod tipps_rules;
 pub mod toolsdlg;
@@ -60,6 +77,10 @@ pub mod ui;
 pub mod viewport;
 pub mod webview;
 pub mod weld;
+pub mod prefs;
+pub mod openfiles;
+mod pagebar;
+pub mod windows;
 
 use crate::kernel::math::*;
 use crate::model::features::*;
@@ -99,6 +120,8 @@ pub enum PickTarget {
     Surface,
     /// Rundung "Durch Kurve": the driving curve (an edge on one of the surfaces)
     RoundCurve,
+    /// Drehen: the axis, an axis or a straight / circular edge
+    RevolveAxis,
     /// Bohrung, radial / diameter placement: the plane the angle is measured from
     HoleAngleRef,
     /// Bohrung "Auf Punkt": a datum point
@@ -107,6 +130,16 @@ pub enum PickTarget {
     HoleOrient,
     /// Kantenfase, Wert "Referenz": the datum point the distance runs to
     ChamferRef,
+    /// Profil, Seite 2 "Bis zur ausgewählten": a plane, planar face or datum point
+    DepthRef2,
+    /// Profil "Durch bis": a planar or cylindrical face of the part
+    UntilFace,
+    /// Schale, Nicht-Standard-Dicke: faces (planar or curved) with their own thickness
+    ShellOther,
+    /// Schale: ausgeschlossene Flächen (their features stay solid)
+    ShellExclude,
+    /// Punktmuster: datum points carrying instances
+    PatternPoints,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -116,6 +149,8 @@ pub enum Slot {
     Section,
     Blend(usize),
     Pattern,
+    /// Zug: zusätzliche Leitkurve n (0-based), on the trajectory's plane
+    Rail(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -322,6 +357,8 @@ pub struct App {
     /// the window title last sent to the OS (`set_title`)
     pub(crate) window_title: String,
     pub idea: Option<idea::IdeaSession>,
+    pub format: Option<formatedit::FormatSession>,
+    pub format_files: formatedit::FormatFiles,
     pub data: ModelData,
     pub result: RegenResult,
     pub context: Option<RegenResult>,
@@ -371,6 +408,48 @@ pub struct App {
     pub loop_declined: Vec<V3>,
     pub measure: bool,
     pub tab: Tab,
+    /// the tab a full-window tool (Slicer, CNC, …) was opened from; its "schließen" goes back there
+    pub tool_return: Option<Tab>,
+    /// opened from another window (`--new-window`)
+    pub extra_window: bool,
+    /// further windows may be started (not in tests, which look at `asked_windows`)
+    pub can_spawn: bool,
+    pub asked_windows: Vec<windows::Launch>,
+    /// what the other windows know about this one
+    pub registry: Option<openfiles::Registry>,
+    /// windows started here a moment ago, which may not have registered their file yet
+    starting: Vec<(u32, PathBuf, std::time::Instant)>,
+    windows_opened: usize,
+    /// left, top, width and height of this window
+    win_place: Option<[f32; 4]>,
+    /// the model shown only because a project or drawing file needs it: opening that model
+    /// itself gets a window of its own
+    guest_model: Option<PathBuf>,
+    /// STEP, STL … file the unsaved part was read from
+    source_file: Option<PathBuf>,
+    /// the DWG, DXF or SVG file in the 2D-Konstruktion
+    d2_source: Option<PathBuf>,
+    /// project files of the tools: (type, file, what they belong to)
+    tool_docs: Vec<(&'static str, PathBuf, String)>,
+    /// the user agreed to close this window
+    close_confirmed: bool,
+    /// the question before closing is open: unsaved work still to ask about
+    pub close_ask: Option<Vec<windows::Unsaved>>,
+    close_key: Option<windows::SaveAnswer>,
+    /// what the user is asked now, then what comes after it
+    pub questions: Vec<question::Question>,
+    /// mouse, trackpad and keyboard: settings and what the settings pages show
+    pub input: settings_input::InputUi,
+    /// the settings as last read or written (see prefs)
+    prefs: prefs::Map,
+    /// the tool that has `camera` now (None: the model), see appswitch
+    pub(crate) view_owner: Option<Tab>,
+    /// the model waits for a fit while a tool is shown
+    model_fit: bool,
+    /// an opened component library (.swlib)
+    pub lib_view: Option<projectfiles::LibView>,
+    /// an opened project (.swproj)
+    pub proj_view: Option<projectfiles::ProjView>,
     pub windows: Windows,
     pub dirty: bool,
     /// The part as last opened or saved: Undo/Redo back to it is not an unsaved change.
@@ -482,6 +561,28 @@ impl App {
             loop_declined: vec![],
             measure: false,
             tab: Tab::Model,
+            tool_return: None,
+            extra_window: false,
+            can_spawn: false,
+            asked_windows: vec![],
+            registry: None,
+            starting: vec![],
+            windows_opened: 0,
+            win_place: None,
+            guest_model: None,
+            source_file: None,
+            d2_source: None,
+            tool_docs: vec![],
+            close_confirmed: false,
+            close_ask: None,
+            close_key: None,
+            questions: vec![],
+            input: Default::default(),
+            prefs: Default::default(),
+            view_owner: None,
+            model_fit: false,
+            lib_view: None,
+            proj_view: None,
             windows: Windows::default(),
             dirty: false,
             saved: None,
@@ -538,6 +639,8 @@ impl App {
             mech: Default::default(),
             blech: Default::default(),
             idea: None,
+            format: None,
+            format_files: Default::default(),
             round_set: 0,
             asm: None,
             new_dialog: None,
@@ -869,8 +972,12 @@ impl App {
             self.say("KEs werden in Teilen erzeugt: eine Komponente öffnen (Rechtsklick ▸ Öffnen), um KEs hinzuzufügen.", MsgKind::Warning);
             return;
         }
-        if self.editor.is_some() && !self.ask_cancel_feature() {
-            return;
+        if self.editor.is_some() {
+            // (runs this again once the unfinished feature is gone)
+            if self.editor_has_work() {
+                return self.ask_drop_feature(|app| app.start_feature(kind));
+            }
+            self.cancel_feature();
         }
         let sel = self.selection.clone();
         // the clicked face also counts when the KE filter selected its feature instead
@@ -1329,16 +1436,21 @@ impl App {
     }
 
     /// Abbrechen / Esc on a feature tab: asks first when there is work to lose.
-    /// Returns true when the feature was cancelled.
-    pub fn ask_cancel_feature(&mut self) -> bool {
+    pub fn ask_cancel_feature(&mut self) {
         if self.editor_has_work() {
-            let name = self.editor.as_ref().map(|e| e.feature.name.clone()).unwrap_or_default();
-            if !confirm_discard_work(&name, "Die Eingaben für dieses KE gehen verloren.") {
-                return false;
-            }
+            self.ask_drop_feature(|_| {});
+        } else {
+            self.cancel_feature();
         }
-        self.cancel_feature();
-        true
+    }
+
+    /// Cancels the feature being edited if the user agrees, then goes on with `then`.
+    fn ask_drop_feature(&mut self, then: impl FnOnce(&mut App) + 'static) {
+        let name = self.editor.as_ref().map(|e| e.feature.name.clone()).unwrap_or_default();
+        self.ask_drop_work(&name, "Die Eingaben für dieses KE gehen verloren.", |app| {
+            app.cancel_feature();
+            then(app);
+        });
     }
 
     pub fn cancel_feature(&mut self) {
@@ -1408,6 +1520,14 @@ impl App {
             None => "1 Element wählen".into(),
             Some(PlaneRef::Datum(id)) => self.data.feature(*id).map(|f| f.name.clone()).unwrap_or("Fehlt".into()),
             Some(PlaneRef::Face(_)) => "Fläche".into(),
+        }
+    }
+
+    /// Name of an end reference: a datum point, or a plane / face.
+    pub fn end_ref_name(&self, p: &Option<PlaneRef>, point: Option<u64>) -> String {
+        match point {
+            Some(id) => self.data.feature(id).map(|f| f.name.clone()).unwrap_or("Fehlt".into()),
+            None => self.plane_name(p),
         }
     }
 
@@ -1573,9 +1693,22 @@ impl App {
                         done = true;
                     }
                 }
+                (FeatureKind::DatumPoint(d), Some(p), _) => {
+                    d.plane = Some(p);
+                    done = true;
+                }
+                (FeatureKind::DatumPlane(d), Some(p), _) if target == PickTarget::Plane2 && d.kind == PlaneKind::Midplane => {
+                    d.reference2 = Some(p);
+                    done = true;
+                }
                 (FeatureKind::DatumPlane(d), Some(p), _) => {
                     d.reference = Some(p);
-                    done = true;
+                    // Mittelebene: the second plane is picked next
+                    if d.kind == PlaneKind::Midplane && d.reference2.is_none() {
+                        next_target = Some(PickTarget::Plane2);
+                    } else {
+                        done = true;
+                    }
                 }
                 (FeatureKind::Hole(d), Some(p), _) => {
                     d.plane = Some(p);
@@ -1619,9 +1752,63 @@ impl App {
                 }
                 _ => warn = Some("Eine Bezugsebene oder eine ebene Fläche als Versatzreferenz wählen."),
             },
+            PickTarget::UntilFace => match (any_face, &mut ed.feature.kind) {
+                (Some(fr), FeatureKind::Extrude(d)) => {
+                    d.until_face = Some(fr);
+                    done = true;
+                }
+                _ => warn = Some("Eine ebene oder zylindrische Fläche des Teils wählen."),
+            },
+            PickTarget::DepthRef2 if matches!(ed.feature.kind, FeatureKind::Revolve(_)) => match (item, plane, &mut ed.feature.kind) {
+                (Pick::Point(id), _, FeatureKind::Revolve(d)) => {
+                    d.to_point2 = Some(id);
+                    d.to_ref2 = None;
+                    done = true;
+                }
+                (_, Some(p), FeatureKind::Revolve(d)) => {
+                    d.to_ref2 = Some(p);
+                    d.to_point2 = None;
+                    done = true;
+                }
+                _ => warn = Some("Eine Ebene durch die Drehachse, eine ebene Fläche oder einen Bezugspunkt wählen."),
+            },
+            PickTarget::DepthRef if matches!(ed.feature.kind, FeatureKind::Revolve(_)) => match (item, plane, &mut ed.feature.kind) {
+                (Pick::Point(id), _, FeatureKind::Revolve(d)) => {
+                    d.to_point = Some(id);
+                    d.to_ref = None;
+                    done = true;
+                }
+                (_, Some(p), FeatureKind::Revolve(d)) => {
+                    d.to_ref = Some(p);
+                    d.to_point = None;
+                    done = true;
+                }
+                _ => warn = Some("Eine Ebene durch die Drehachse, eine ebene Fläche oder einen Bezugspunkt wählen."),
+            },
+            PickTarget::DepthRef2 => match (item, plane, &mut ed.feature.kind) {
+                (Pick::Point(id), _, FeatureKind::Extrude(d)) => {
+                    d.to_point2 = Some(id);
+                    d.to_ref2 = None;
+                    done = true;
+                }
+                (_, Some(p), FeatureKind::Extrude(d)) => {
+                    d.to_ref2 = Some(p);
+                    d.to_point2 = None;
+                    done = true;
+                }
+                _ => warn = Some("Eine Bezugsebene, ebene Fläche oder einen Bezugspunkt wählen."),
+            },
             PickTarget::DepthRef => match (plane, &mut ed.feature.kind) {
+                (_, FeatureKind::Extrude(d)) if matches!(item, Pick::Point(_)) => {
+                    if let Pick::Point(id) = item {
+                        d.to_point = Some(id);
+                        d.to_ref = None;
+                    }
+                    done = true;
+                }
                 (Some(p), FeatureKind::Extrude(d)) => {
                     d.to_ref = Some(p);
+                    d.to_point = None;
                     done = true;
                 }
                 (Some(p), FeatureKind::Hole(d)) => {
@@ -1629,6 +1816,28 @@ impl App {
                     done = true;
                 }
                 _ => warn = Some("Eine Bezugsebene oder eine ebene Fläche wählen."),
+            },
+            PickTarget::Edges if matches!(ed.feature.kind, FeatureKind::DatumAxis(_) | FeatureKind::DatumPoint(_)) => match (edge, &mut ed.feature.kind) {
+                (Some(er), FeatureKind::DatumAxis(d)) => {
+                    d.edge = Some(er);
+                    done = true;
+                }
+                (Some(er), FeatureKind::DatumPoint(d)) => {
+                    d.edge = Some(er);
+                    done = true;
+                }
+                _ => warn = Some("Eine Kante wählen."),
+            },
+            PickTarget::Faces if matches!(ed.feature.kind, FeatureKind::DatumAxis(_) | FeatureKind::DatumPlane(_)) => match (any_face, &mut ed.feature.kind) {
+                (Some(fr), FeatureKind::DatumAxis(d)) => {
+                    d.face = Some(fr);
+                    done = true;
+                }
+                (Some(fr), FeatureKind::DatumPlane(d)) => {
+                    d.face = Some(fr);
+                    done = true;
+                }
+                _ => warn = Some("Eine Zylinder- oder Kegelfläche wählen."),
             },
             PickTarget::Edges => match edge {
                 Some(er) => {
@@ -1696,11 +1905,28 @@ impl App {
                     d.axis = Some(AxisRef::Axis(id));
                     done = true;
                 }
+                (Pick::Axis(id), FeatureKind::DatumPoint(d)) => {
+                    d.axis = Some(AxisRef::Axis(id));
+                    done = true;
+                }
                 (Pick::Axis(id), FeatureKind::Hole(d)) => {
                     d.axis_ref = Some(AxisRef::Axis(id));
                     done = true;
                 }
                 _ => warn = Some("Eine Achse wählen."),
+            },
+            PickTarget::RevolveAxis => match (item, edge, &mut ed.feature.kind) {
+                (Pick::Axis(id), _, FeatureKind::Revolve(d)) if self.result.axis(id).map(|a| a.feature) != Some(ed.feature.id) => {
+                    d.axis = Some(AxisRef::Axis(id));
+                    d.axis_edge = None;
+                    done = true;
+                }
+                (_, Some(er), FeatureKind::Revolve(d)) => {
+                    d.axis_edge = Some(er);
+                    d.axis = None;
+                    done = true;
+                }
+                _ => warn = Some("Eine Achse oder eine gerade bzw. kreisförmige Kante (nicht die eigene Achse) wählen."),
             },
             PickTarget::RoundCurve => match (edge, &mut ed.feature.kind) {
                 (Some(er), FeatureKind::Round(d)) => {
@@ -1720,6 +1946,27 @@ impl App {
                     done = true;
                 }
                 _ => warn = Some("Eine Bezugsebene oder eine ebene Fläche wählen."),
+            },
+            PickTarget::ShellExclude => match (any_face, &mut ed.feature.kind) {
+                (Some(fr), FeatureKind::Shell(d)) => {
+                    if let Some(i) = d.excluded.iter().position(|o| (o.point - fr.point).length() < 1e-6 && o.normal.dot(fr.normal) > 0.999) {
+                        d.excluded.remove(i);
+                    } else {
+                        d.excluded.push(fr);
+                    }
+                }
+                _ => warn = Some("Eine Fläche wählen."),
+            },
+            PickTarget::ShellOther => match (any_face, &mut ed.feature.kind) {
+                (Some(fr), FeatureKind::Shell(d)) => {
+                    if let Some(i) = d.other.iter().position(|o| (o.face.point - fr.point).length() < 1e-6 && o.face.normal.dot(fr.normal) > 0.999) {
+                        d.other.remove(i);
+                    } else {
+                        let t = d.thickness.clone();
+                        d.other.push(ShellFaceThickness { face: fr, thickness: t });
+                    }
+                }
+                _ => warn = Some("Eine Fläche wählen."),
             },
             PickTarget::ChamferRef => match (item, &mut ed.feature.kind) {
                 (Pick::Point(id), FeatureKind::Chamfer(d)) => {
@@ -1754,8 +2001,27 @@ impl App {
                     _ => warn = Some("Eine Achse oder eine Standardbezugsebene wählen."),
                 }
             }
+            PickTarget::PatternPoints => match (item, &mut ed.feature.kind) {
+                (Pick::Point(id), FeatureKind::Pattern(d)) => toggle(&mut d.point_ids, id),
+                _ => warn = Some("Einen Bezugspunkt wählen."),
+            },
             PickTarget::Points => match (item, &mut ed.feature.kind) {
                 (Pick::Point(id), FeatureKind::Curve(d)) => toggle(&mut d.points, id),
+                (Pick::Point(id), FeatureKind::DatumAxis(d)) => {
+                    toggle(&mut d.points, id);
+                    d.points.truncate(2);
+                    done = d.points.len() == 2;
+                }
+                (Pick::Point(id), FeatureKind::DatumPlane(d)) => {
+                    if d.kind == PlaneKind::ThreePoints {
+                        toggle(&mut d.points, id);
+                        d.points.truncate(3);
+                        done = d.points.len() == 3;
+                    } else {
+                        d.points = vec![id];
+                        done = true;
+                    }
+                }
                 _ => warn = Some("Einen Bezugspunkt wählen."),
             },
             PickTarget::Surface => match (thread, &mut ed.feature.kind) {
@@ -1809,7 +2075,7 @@ impl App {
     pub fn thread_init(&self, f: usize) -> Option<ThreadDef> {
         let r = self.displayed();
         let t = &r.topo;
-        if t.faces.get(f).map_or(true, |x| x.planar) {
+        if t.faces.get(f).is_none_or(|x| x.planar) {
             return None;
         }
         let (_, _, rad, len, internal) = regen::thread_cylinder(t, f, false)?;
@@ -1861,7 +2127,7 @@ impl App {
                     self.route_pick(Pick::Plane(id), t);
                     return;
                 }
-                PickTarget::Axis | PickTarget::Direction if self.displayed().axis(id).is_some() => {
+                PickTarget::Axis | PickTarget::Direction | PickTarget::RevolveAxis if self.displayed().axis(id).is_some() => {
                     self.route_pick(Pick::Axis(id), t);
                     return;
                 }
@@ -1898,6 +2164,7 @@ impl App {
             (FeatureKind::Sketch(d), _) => Some(d.sketch.clone()),
             (FeatureKind::Sweep(d), Slot::Section) => Some(d.section.clone()),
             (FeatureKind::Sweep(d), Slot::Blend(_)) => Some(d.section2.clone()),
+            (FeatureKind::Sweep(d), Slot::Rail(i)) => Some(d.trajectories.get(i).cloned().unwrap_or_default()),
             (FeatureKind::Sweep(d), _) => Some(d.trajectory.clone()),
             (FeatureKind::Blend(d), Slot::Blend(i)) => Some(d.sections.get(i).cloned().unwrap_or_default()),
             (FeatureKind::Blend(d), _) => d.sections.first().cloned(),
@@ -1952,8 +2219,15 @@ impl App {
         let mut ghosts: Vec<Vec<V2>> = vec![];
         let mut title = "Skizze".to_string();
         match (&ed.feature.kind, slot) {
+            (FeatureKind::Sweep(d), Slot::Rail(i)) => {
+                // on the trajectory's plane, with the trajectory shown
+                if let Ok((pts, _)) = d.trajectory.trajectory() {
+                    ghosts.push(pts);
+                }
+                title = format!("Zusätzliche Leitkurve {}", i + 1);
+            }
             (FeatureKind::Sweep(d), Slot::Section) => {
-                let Ok((pts, _)) = d.trajectory.trajectory() else {
+                let Ok((pts, closed)) = d.trajectory.trajectory() else {
                     self.say("Zuerst die Leitkurve skizzieren.", MsgKind::Warning);
                     return;
                 };
@@ -1962,7 +2236,7 @@ impl App {
                     return;
                 }
                 let path: Vec<V3> = pts.iter().map(|p| frame.to_world(*p)).collect();
-                frame = regen::sweep_section_frame(&path);
+                frame = ctx.sweep_section_plane(d, &path, closed);
                 title = "Zugquerschnitt".into();
             }
             (FeatureKind::Sweep(d), Slot::Blend(_)) => {
@@ -2032,10 +2306,13 @@ impl App {
         }
         let refs: Vec<[V2; 2]> = named.iter().map(|r| r.1).collect();
         let requirement = match (&ed.feature.kind, slot) {
-            (FeatureKind::Revolve(_), _) | (FeatureKind::Hole(_), _) => sketcher::Requirement::Revolve,
-            (FeatureKind::Sweep(_), Slot::Trajectory) => sketcher::Requirement::Trajectory,
+            (FeatureKind::Revolve(d), _) => sketcher::Requirement::RevolveFeature { external_axis: d.axis.is_some() || d.axis_edge.is_some(), thin: d.thin },
+            (FeatureKind::Hole(_), _) => sketcher::Requirement::Revolve,
+            (FeatureKind::Sweep(_), Slot::Trajectory | Slot::Rail(_)) => sketcher::Requirement::Trajectory,
             (FeatureKind::Rib(_), _) => sketcher::Requirement::Trajectory,
             (FeatureKind::Helix(_), Slot::Trajectory) => sketcher::Requirement::Helix,
+            // Volumen-Spiralzug: the tool section needs its own centerline, like a revolve
+            (FeatureKind::Helix(d), Slot::Section) if d.volume => sketcher::Requirement::Revolve,
             (FeatureKind::Blend(d), Slot::Blend(0)) if d.rotational => sketcher::Requirement::Revolve,
             (FeatureKind::Sketch(_), _) => sketcher::Requirement::Any,
             (FeatureKind::Surface(d), _) if d.op == SurfOp::Project => sketcher::Requirement::Any,
@@ -2059,6 +2336,9 @@ impl App {
             self.say("Schnitt muss geometrische Elemente für dieses KE enthalten.", MsgKind::Info);
         } else {
             self.say(format!("Skizzierer — {}. Geschlossene Querschnitte zeichnen; Bedingungen und Bemaßungen werden live gelöst.", title), MsgKind::Prompt);
+        }
+        if let Some(s) = &mut self.sketch {
+            s.start_with_axis();
         }
     }
 
@@ -2084,10 +2364,11 @@ impl App {
     /// Abbrechen in the sketcher: asks first when something was drawn, so one click next to
     /// OK cannot throw a sketch away.
     pub fn ask_cancel_sketch(&mut self) {
-        if self.sketch.as_ref().is_some_and(|s| s.has_changes()) && !confirm_discard_work("Skizze", "Die Änderungen an dieser Skizze gehen verloren.") {
-            return;
+        if self.sketch.as_ref().is_some_and(|s| s.has_changes()) {
+            self.ask_drop_work("Skizze", "Die Änderungen an dieser Skizze gehen verloren.", |app| app.cancel_sketch());
+        } else {
+            self.cancel_sketch();
         }
-        self.cancel_sketch();
     }
 
     pub fn cancel_sketch(&mut self) {
@@ -2121,6 +2402,12 @@ impl App {
             (FeatureKind::Sketch(d), _) => d.sketch = s,
             (FeatureKind::Sweep(d), Slot::Section) => d.section = s,
             (FeatureKind::Sweep(d), Slot::Blend(_)) => d.section2 = s,
+            (FeatureKind::Sweep(d), Slot::Rail(i)) => {
+                while d.trajectories.len() <= i {
+                    d.trajectories.push(Sketch::default());
+                }
+                d.trajectories[i] = s;
+            }
             (FeatureKind::Sweep(d), _) => d.trajectory = s,
             (FeatureKind::Pattern(d), _) => d.sketch = s,
             (FeatureKind::Rib(d), _) => d.sketch = s,
@@ -2247,7 +2534,7 @@ impl App {
         let children: Vec<String> = d.all.as_ref().map(|a| a.iter().filter(|id| !d.ids.contains(id)).map(name).collect()).unwrap_or_default();
         let ready = d.all.is_some();
         let (mut ok, mut cancel) = (false, false);
-        let open = dlgkit::cwin_top(ctx, "delete_ask", "Löschen", false, eframe::egui::pos2(520.0, 240.0), 420.0, |ui| {
+        let open = dlgkit::cwin_top(ctx, "delete_ask", "Löschen", eframe::egui::pos2(520.0, 240.0), 420.0, |ui| {
             dlgkit::pad(ui, 14.0, |ui| {
                 ui.label(RichText::new(format!("⚠  {} löschen?", picked.join(", "))).size(14.0).strong());
                 ui.add_space(4.0);
@@ -2261,17 +2548,11 @@ impl App {
                     let more = if children.len() > shown.len() { format!(" und {} weitere", children.len() - shown.len()) } else { String::new() };
                     ui.label(format!("Dabei werden auch {} abhängige Kind-KE(s) gelöscht: {}{}.", children.len(), shown.join(", "), more));
                 }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if dlgkit::btn(ui, "Abbrechen", 100.0, 0) {
-                            cancel = true;
-                        }
-                        if dlgkit::btn(ui, "Löschen", 100.0, if ready { 1 } else { 2 }) {
-                            ok = true;
-                        }
-                    });
-                });
+                match dlgkit::footer(ui, &[], &[("Löschen", ready), ("Abbrechen", true)]) {
+                    Some("Löschen") => ok = true,
+                    Some("Abbrechen") => cancel = true,
+                    _ => {}
+                }
             });
         });
         let keys = !ctx.wants_keyboard_input();
@@ -2382,7 +2663,8 @@ impl App {
     }
 
     pub fn new_part_named(&mut self, name: &str) {
-        self.idea = None;
+        self.source_file = None;
+        self.close_pages();
         self.leave_home();
         self.editor = None;
         self.sketch = None;
@@ -2406,6 +2688,10 @@ impl App {
             self.save_idea(save_as);
             return;
         }
+        if self.format.is_some() {
+            self.save_format(save_as);
+            return;
+        }
         if self.drawing_active() {
             self.save_drawing(save_as);
             return;
@@ -2418,7 +2704,7 @@ impl App {
             self.say("Vor dem Speichern das aktive KE abschließen.", MsgKind::Warning);
             return;
         }
-        let (cur, file) = (self.path.clone(), format!("{}.pfprt", self.data.name.to_lowercase()));
+        let (cur, file) = (self.path.clone(), format!("{}.swprt", self.data.name.to_lowercase()));
         let path = self.save_target(cur.as_ref(), save_as, &file, creo::SaveKind::Part);
         if let Some(p) = path {
             self.save_part_to(p);
@@ -2427,7 +2713,7 @@ impl App {
 
     /// Writes the part to `p` and makes it the part's file.
     pub fn save_part_to(&mut self, p: PathBuf) {
-        match serde_json::to_string_pretty(&self.data).map_err(|e| e.to_string()).and_then(|s| std::fs::write(&p, s).map_err(|e| e.to_string())) {
+        match serde_json::to_string_pretty(&self.data).map_err(|e| e.to_string()).and_then(|s| crate::model::fileio::write_atomic(&p, s).map_err(|e| e.to_string())) {
             Ok(_) => {
                 self.say(format!("{} gespeichert.", p.display()), MsgKind::Success);
                 self.add_recent(&p);
@@ -2454,12 +2740,23 @@ impl App {
 
     pub fn load(&mut self, p: PathBuf) {
         self.trail(format!("open {}", p.display()));
+        self.guest_model = None;
         if !self.creo.home {
             self.remember_in_session();
         }
         self.session_opened(&p);
-        if p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("prti")) {
+        let ext = crate::filetypes::path_ext(&p);
+        if p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("prti")) || ext == Some(crate::filetypes::NOTEBOOK) {
             self.load_idea(p);
+            return;
+        }
+        if ext == Some(crate::filetypes::FORMAT) {
+            self.load_format(p);
+            return;
+        }
+        // project files of the tools (Slicer, CNC, Simulation, Leiterplatte, Animation)
+        if crate::filetypes::is_tool_file(&p.to_string_lossy()) {
+            self.open_tool_file(&p);
             return;
         }
         let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
@@ -2468,7 +2765,7 @@ impl App {
             return;
         }
         let neutral = creo::is_neutral_file(&name) && !drawimport::is_drawing2d(&name);
-        let part = !drawimport::is_drawing2d(&name) && !creo::is_neutral_file(&name) && !p.extension().is_some_and(|e| e == "pfasm" || e == "pfdrw");
+        let part = !drawimport::is_drawing2d(&name) && !creo::is_neutral_file(&name) && !matches!(crate::filetypes::path_ext(&p), Some(crate::filetypes::ASSEMBLY | crate::filetypes::DRAWING));
         if (part || neutral) && self.async_preview {
             self.start_open_job(p, neutral);
             return;
@@ -2482,11 +2779,11 @@ impl App {
             self.open_neutral(&p);
             return;
         }
-        if p.extension().map(|e| e == "pfasm").unwrap_or(false) {
+        if crate::filetypes::path_ext(&p) == Some(crate::filetypes::ASSEMBLY) {
             self.asm_load(p);
             return;
         }
-        if p.extension().map(|e| e == "pfdrw").unwrap_or(false) {
+        if crate::filetypes::path_ext(&p) == Some(crate::filetypes::DRAWING) {
             self.load_drawing(p);
             return;
         }
@@ -2501,7 +2798,9 @@ impl App {
     }
 
     fn read_part(p: &std::path::Path) -> Result<ModelData, String> {
-        std::fs::read_to_string(p).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str::<ModelData>(&s).map_err(|e| e.to_string()))
+        let d = std::fs::read_to_string(p).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str::<ModelData>(&s).map_err(|e| e.to_string()))?;
+        // references from files before owners were recorded get their owners now
+        Ok(regen::anchor_references(&d).0)
     }
 
     /// Reads and regenerates the part on a worker; a part ready within a few frames opens at
@@ -2563,7 +2862,7 @@ impl App {
 
     /// Shows the part read from `p`, already regenerated into `result`.
     fn finish_open(&mut self, p: PathBuf, d: ModelData, cache: regen::Cache, result: RegenResult) {
-        self.idea = None;
+        self.close_pages();
         self.editor = None;
         self.sketch = None;
         self.asm = None;
@@ -2623,50 +2922,62 @@ impl App {
     }
 
     /// Where Speichern writes: the model's file, or — for a new model — straight into the
-    /// Arbeitsverzeichnis like Creo (asking before replacing an existing file). Otherwise
-    /// (Speichern unter, or the user keeps the existing file) SolidWork's own "Speichern unter"
-    /// explorer opens and finishes the save itself; then this returns None.
+    /// Arbeitsverzeichnis like Creo. None when that would replace a file, or for Speichern
+    /// unter: then the question or SolidWork's own explorer opens and finishes the save itself.
     pub fn save_target(&mut self, current: Option<&PathBuf>, save_as: bool, file_name: &str, kind: creo::SaveKind) -> Option<PathBuf> {
         if !save_as {
             if let Some(p) = current {
-                return Some(p.clone());
+                // always a .sw* file: an older .pf* file or an imported model is saved next to it
+                let ext = file_name.rsplit_once('.').map(|x| x.1).unwrap_or_default();
+                let np = if ext.is_empty() { p.clone() } else { crate::filetypes::current_path(p, ext) };
+                if np == *p {
+                    return Some(np);
+                }
+                let shown = np.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let note = format!("Wird als {} gespeichert, {} bleibt unverändert.", shown, p.display());
+                if np.exists() {
+                    self.ask_replace("Speichern", &np.clone(), move |app| {
+                        app.say(note, MsgKind::Info);
+                        app.save_to(kind, np);
+                    });
+                    return None;
+                }
+                self.say(note, MsgKind::Info);
+                return Some(np);
             }
             let _ = std::fs::create_dir_all(&self.work_dir);
             let p = self.work_dir.join(file_name);
-            let replace = || ask("Speichern", &format!("{} existiert bereits im Arbeitsverzeichnis. Ersetzen?", file_name), "Ersetzen", "Abbrechen");
-            if !p.exists() || replace() {
+            if !p.exists() {
                 return Some(p);
             }
+            // kept: another name for this one
+            let name = file_name.to_string();
+            self.ask_replace_or("Speichern", format!("{} existiert bereits im Arbeitsverzeichnis. Ersetzen?", name), move |app, yes| {
+                if yes {
+                    app.save_to(kind, p);
+                } else {
+                    app.browse_save(None, &name, kind);
+                }
+            });
+            return None;
         }
-        let dir = self.save_dir(current);
-        self.browse(creo::BrowsePurpose::SaveAs(kind), dir, file_name.rsplit_once('.').map(|x| x.0).unwrap_or(file_name));
+        self.browse_save(current, file_name, kind);
         None
     }
-}
 
-/// A question with German button names (rfd's own Yes/No/OK/Cancel sets are English on
-/// macOS). True only for `yes`; the other button, or closing the dialog, is no.
-pub fn ask(title: &str, text: &str, yes: &str, no: &str) -> bool {
-    let r = rfd::MessageDialog::new()
-        .set_title(title)
-        .set_description(text)
-        .set_level(rfd::MessageLevel::Warning)
-        .set_buttons(rfd::MessageButtons::OkCancelCustom(yes.to_string(), no.to_string()))
-        .show();
-    matches!(r, rfd::MessageDialogResult::Custom(ref c) if c == yes)
-}
+    fn browse_save(&mut self, current: Option<&PathBuf>, file_name: &str, kind: creo::SaveKind) {
+        let dir = self.save_dir(current);
+        self.browse(creo::BrowsePurpose::SaveAs(kind), dir, file_name.rsplit_once('.').map(|x| x.0).unwrap_or(file_name));
+    }
 
-/// "Verwerfen" or "Weiter bearbeiten" for unfinished work; true to throw it away.
-/// Keeping the work is the default button, so Enter never throws a sketch away.
-pub fn confirm_discard_work(what: &str, detail: &str) -> bool {
-    let (keep, discard) = ("Weiter bearbeiten".to_string(), "Verwerfen".to_string());
-    let r = rfd::MessageDialog::new()
-        .set_title("Abbrechen")
-        .set_description(format!("{} abbrechen?\n\n{}", what, detail))
-        .set_level(rfd::MessageLevel::Warning)
-        .set_buttons(rfd::MessageButtons::OkCancelCustom(keep, discard.clone()))
-        .show();
-    matches!(r, rfd::MessageDialogResult::Custom(ref c) if *c == discard)
+    fn save_to(&mut self, kind: creo::SaveKind, p: PathBuf) {
+        match kind {
+            creo::SaveKind::Part => self.save_part_to(p),
+            creo::SaveKind::Assembly => self.asm_save_to(p),
+            creo::SaveKind::Drawing => self.save_drawing_to(p),
+            creo::SaveKind::Format => self.save_format_to(p),
+        }
+    }
 }
 
 pub fn toggle(v: &mut Vec<u64>, id: u64) {
@@ -2687,16 +2998,22 @@ pub fn prompt_for(t: PickTarget) -> &'static str {
         PickTarget::Axis => "Eine Achse wählen.",
         PickTarget::Direction => "Eine Achse wählen oder eine Standardbezugsebene für deren Normale.",
         PickTarget::Features => "Volumen-KEs im Modellbaum oder am Modell wählen.",
-        PickTarget::DepthRef => "Eine Ebene oder ebene Fläche als Profilende wählen.",
+        PickTarget::DepthRef => "Eine Ebene, ebene Fläche oder einen Bezugspunkt als Profilende wählen.",
         PickTarget::HoleOffsetX => "Eine Bezugsebene oder ebene Fläche für den ersten Bohrungsversatz wählen.",
         PickTarget::HoleOffsetY => "Eine Bezugsebene oder ebene Fläche für den zweiten Bohrungsversatz wählen.",
         PickTarget::Points => "Bezugspunkte in der Reihenfolge der Kurve wählen (Klicken zum Hinzufügen/Entfernen).",
         PickTarget::Surface => "Eine zylindrische Fläche (Bohrung oder Welle) für das Gewinde wählen.",
         PickTarget::RoundCurve => "Eine Kante oder Kurve als Steuerkurve der Rundung wählen.",
+        PickTarget::RevolveAxis => "Eine Achse oder eine gerade/kreisförmige Kante als Drehachse wählen.",
         PickTarget::HoleAngleRef => "Eine Ebene wählen, von der aus der Winkel der Bohrung gemessen wird.",
         PickTarget::HolePoint => "Einen Bezugspunkt für die Bohrung wählen.",
         PickTarget::HoleOrient => "Eine Ebene für die Bohrungsorientierung wählen.",
         PickTarget::ChamferRef => "Einen Bezugspunkt wählen, bis zu dem der Fasenabstand reicht.",
+        PickTarget::UntilFace => "Die Fläche wählen, bis zu der das Profil reicht (eben oder zylindrisch).",
+        PickTarget::DepthRef2 => "Endreferenz der zweiten Seite wählen: Ebene, ebene Fläche oder Bezugspunkt.",
+        PickTarget::ShellOther => "Flächen mit eigener Wanddicke wählen (Klicken zum Hinzufügen/Entfernen).",
+        PickTarget::PatternPoints => "Bezugspunkte für das Punktmuster wählen (Klicken zum Hinzufügen/Entfernen).",
+        PickTarget::ShellExclude => "Flächen ausschließen: ihre KEs (Zapfen, Rippe …) bleiben massiv (Klicken zum Hinzufügen/Entfernen).",
     }
 }
 

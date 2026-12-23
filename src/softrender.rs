@@ -12,6 +12,12 @@ pub struct Image {
 
 /// Isometric-ish view direction (camera at +X +Y +Z).
 pub fn render(r: &RegenResult, w: usize, h: usize, color: [f32; 3]) -> Image {
+    render_in(r, w, h, color, None)
+}
+
+/// Like [`render`], framed on `frame` instead of the model's own box: every picture of an
+/// animation then uses the same scale and centre.
+pub fn render_in(r: &RegenResult, w: usize, h: usize, color: [f32; 3], frame: Option<crate::kernel::math::BBox>) -> Image {
     let topo = &r.topo;
     let mut img = Image { w, h, rgb: vec![[0; 3]; w * h] };
     for y in 0..h {
@@ -24,7 +30,9 @@ pub fn render(r: &RegenResult, w: usize, h: usize, color: [f32; 3]) -> Image {
     let view = safe_norm(V3::new(1.0, 0.8, 1.2), V3::Z);
     let right = safe_norm(V3::Y.cross(view), V3::X);
     let up = view.cross(right);
-    let b = if topo.bbox.is_empty() {
+    let b = if let Some(f) = frame.filter(|f| !f.is_empty()) {
+        f
+    } else if topo.bbox.is_empty() {
         let mut b = crate::kernel::math::BBox::default();
         b.add(V3::splat(-50.0));
         b.add(V3::splat(50.0));

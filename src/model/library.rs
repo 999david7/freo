@@ -147,7 +147,7 @@ fn extrude(sketch: Sketch, depth: f64) -> FeatureKind {
 }
 
 fn param(m: &mut ModelData, name: &str, v: f64, note: &str) {
-    m.parameters.push(Parameter { name: name.into(), expr: format!("{v}"), note: note.into() });
+    m.parameters.push(Parameter { name: name.into(), expr: format!("{v}"), note: note.into(), kind: Default::default(), unit: String::new() });
 }
 
 const PLA: f64 = 1.24e-6;
@@ -163,7 +163,7 @@ pub fn enclosure(w: f64, d: f64, h: f64, wall: f64) -> Result<ModelData, String>
     param(&mut m, "TIEFE", d, "Außenmaß Z");
     param(&mut m, "HOEHE", h, "Außenhöhe");
     feature(&mut m, "Block", extrude(Sketch::rect(w, d, 0.0, 0.0), h));
-    feature(&mut m, "Schale", FeatureKind::Shell(ShellDef { faces: vec![FaceRef { point: V3::new(0.0, h, 0.0), normal: V3::Y }], thickness: Dim::v(wall) }));
+    feature(&mut m, "Schale", FeatureKind::Shell(ShellDef::new(vec![FaceRef { point: V3::new(0.0, h, 0.0), normal: V3::Y, owner: None, key: None }], Dim::v(wall))));
     Ok(m)
 }
 

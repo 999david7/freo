@@ -1,0 +1,106 @@
+{
+  "target": 250000,
+  "areas": [
+    {
+      "name": "Numerik und Prädikate",
+      "files": ["src/kernel/mod.rs", "src/kernel/math.rs", "src/kernel/fasthash.rs", "src/kernel/linalg.rs", "src/kernel/roots.rs", "src/kernel/quadrature.rs", "src/kernel/predicates.rs", "src/kernel/polygon2d.rs", "src/kernel/hull.rs", "src/kernel/bvh.rs"],
+      "done": "adaptive orient/incircle-Prädikate, SVD/QR, Quadratur, BVH, konvexe Hüllen",
+      "open": "robuste 3D-Prädikate im Boolean nutzen, Intervallarithmetik, dünnbesetzte Löser"
+    },
+    {
+      "name": "Analytische Kurven und Flächen",
+      "files": ["src/kernel/brep/geom.rs", "src/kernel/brep/profile.rs"],
+      "done": "Ebene, Zylinder, Kegel, Kugel, Torus, Gerade, Kreis, Ellipse, exakter Versatz",
+      "open": "exakte Rotations- und Extrusionsflächen von Splines (heute Polylinien), Regelflächen, Schraubflächen"
+    },
+    {
+      "name": "NURBS und Freiform",
+      "files": ["src/kernel/spline.rs", "src/kernel/corner.rs"],
+      "done": "Auswertung, Interpolation, Teilkurven, G2/G3-Ecken",
+      "open": "Freiformflächen als B-rep-Fläche im Produktpfad, Lofts, Sweeps, Approximation mit Fehlerschranke"
+    },
+    {
+      "name": "Schnitt, Projektion, Kurvenverfolgung",
+      "files": ["src/kernel/ssi", "src/kernel/intersect.rs"],
+      "done": "analytische Schnitte, Marching, getrimmte Flächen, Kurvengraph",
+      "tests": "tests/ssi_kernel.rs",
+      "open": "NURBS–NURBS mit garantierten Zweigen, Berührschnitte, Kurve–Fläche exakt"
+    },
+    {
+      "name": "B-rep-Topologie und Körperaufbau",
+      "files": ["src/kernel/brep/mod.rs", "src/kernel/brep/topo.rs", "src/kernel/brep/make.rs", "src/kernel/brep/primitives.rs", "src/kernel/brep/query.rs", "src/kernel/builders.rs"],
+      "done": "Extrusion und Rotation exakt; Sweep, Loft, Schraube nur als Polygone",
+      "tests": "tests/exact_booleans.rs",
+      "open": "exakte Sweeps, Lofts und verjüngte Extrusionen, Schalen als eigene Topologiestufe, vollständige Invariantenprüfung"
+    },
+    {
+      "name": "Booleans",
+      "files": ["src/kernel/brep/boolean.rs", "src/kernel/csg.rs"],
+      "done": "exakt für analytische Flächen, Polygon-CSG als Rückfall",
+      "tests": "tests/brep_boolean.rs",
+      "open": "Freiformflächen, nicht-mannigfaltige Ergebnisse, Netze unveränderter Flächen wiederverwenden"
+    },
+    {
+      "name": "Heilung und Toleranzen",
+      "files": ["src/kernel/brep/heal.rs", "src/model/exact_snap.rs"],
+      "done": "lose Flächen zu Körpern nähen: Lücken und Splitterkanten bis 0,01 mm schließen, T-Stöße teilen, Nähte entfernen, Flächen ausrichten, Fehler mit Ort; Ecken nach Polygon-Booleans auf exakte Flächen setzen",
+      "tests": "tests/step_heal.rs, tests/exact_booleans.rs",
+      "open": "Toleranz je Ecke und Kante im Körper, Splitterflächen, fehlende Flächen ergänzen, geschlossene Freiformflächen mit Naht"
+    },
+    {
+      "name": "Rundungen und Fasen",
+      "files": ["src/kernel/brep/blend.rs"],
+      "done": "konstante Rundung und Fase an geraden und kreisförmigen Kanten exakt",
+      "tests": "tests/brep_boolean.rs",
+      "open": "Eckübergänge, variable und volle Rundungen, Kanten zwischen beliebigen Flächen"
+    },
+    {
+      "name": "Versatz, Schale, Schräge",
+      "files": ["src/kernel/brep/offset.rs"],
+      "done": "Schale (innen, außen, Dicke je Fläche) und Formschräge exakt, solange keine Fläche verschwindet",
+      "tests": "tests/exact_shell_draft.rs, tests/shell_options.rs",
+      "open": "verschwindende und sich teilende Flächen, ausgeschlossene Flächen, Aufdicken von Sammelflächen"
+    },
+    {
+      "name": "Tessellation und Netze",
+      "files": ["src/kernel/brep/tess.rs", "src/kernel/triangulate.rs", "src/kernel/cdt.rs", "src/kernel/mesh.rs"],
+      "done": "wasserdichte Netze exakter Körper, Constrained Delaunay, Netzreduktion",
+      "open": "krümmungsgesteuerte Freiformnetze, inkrementelle Neuvernetzung, Qualitätsgarantien"
+    },
+    {
+      "name": "Parametrik, Regeneration, Referenzen",
+      "files": ["src/model/regen.rs", "src/model/features.rs", "src/model/expr.rs", "src/kernel/topology.rs"],
+      "done": "KE-Folge, Beziehungen, Muster, Referenzen über Erzeugerschlüssel",
+      "tests": "tests/topological_naming.rs, tests/reference_owners.rs, tests/regen_cache.rs",
+      "open": "Topologieabbildung durch exakte Booleans (geteilt, vereint), Abhängigkeitsgraph statt linearer Folge"
+    },
+    {
+      "name": "Skizzen und Bedingungslöser",
+      "files": ["src/sketch/sketch.rs", "src/sketch/solver.rs"],
+      "done": "Levenberg–Marquardt für 2D-Skizzen, geschlossene Profile",
+      "tests": "tests/sketch_and_patterns.rs",
+      "open": "Zerlegung in Teilsysteme, Freiheitsgrad- und Konfliktdiagnose, 3D-Skizzen"
+    },
+    {
+      "name": "CAD-Import und -Export",
+      "files": ["src/model/step_import.rs", "src/model/step_import/exact.rs", "src/model/step_export.rs"],
+      "done": "STEP-Import als exakter Körper (Netz als Rückfall), STEP-Export mit exakten Flächen",
+      "tests": "tests/step_heal.rs, tests/step_exact.rs, tests/export_formats.rs",
+      "open": "mehrere sich berührende Körper exakt, IGES- und SAT-Flächen, AP242-PMI"
+    },
+    {
+      "name": "Direktmodellierung, Blech, Flächen",
+      "files": ["src/model/flex.rs", "src/model/sheet.rs", "src/model/surfaces.rs", "src/draft/kernel3d.rs"],
+      "done": "Flächen verschieben, Blech mit Abwicklung, Sammelflächen – alle auf Polygonen",
+      "tests": "tests/flex_direct.rs, tests/sheetmetal.rs, tests/surface_features.rs",
+      "open": "auf exakte Körper umstellen (`brep::offset::with_surfaces` ist die Grundlage)"
+    },
+    {
+      "name": "Analyse und Ansichten",
+      "files": ["src/model/massprops.rs", "src/model/exact_faces.rs", "src/kernel/hlr.rs"],
+      "done": "Masseneigenschaften und Querschnitte auf exakten Flächen, verdeckte Kanten",
+      "tests": "tests/analysis.rs",
+      "open": "exakte Silhouetten, Krümmungs- und Wandstärkenanalyse auf B-rep"
+    }
+  ]
+}

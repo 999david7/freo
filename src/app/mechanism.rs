@@ -167,10 +167,6 @@ const AXES: [Component3; 4] = [Component3::X, Component3::Y, Component3::Z, Comp
 const PLOT_COLORS: [Color32; 6] =
     [Color32::from_rgb(38, 104, 198), Color32::from_rgb(214, 56, 44), Color32::from_rgb(48, 150, 60), Color32::from_rgb(200, 130, 20), Color32::from_rgb(140, 84, 196), Color32::from_rgb(40, 150, 160)];
 
-fn mech_window<'a>(title: &'a str, id: &str) -> egui::Window<'a> {
-    egui::Window::new(RichText::new(title).strong()).id(egui::Id::new(id)).collapsible(false).resizable(false)
-}
-
 impl App {
     // ---------------------------------------------------------------- access
 
@@ -424,6 +420,12 @@ impl App {
             }
         });
         let _ = (nm, na);
+        self.tool_file_group(ui, crate::filetypes::ANIM, !busy && self.mech().is_some_and(|m| !m.is_empty()));
+        group(ui, "Video", |ui| {
+            if rich_tip(large(ui, Icon::MechPlayback, "Als GIF\nexportieren", nr > 0 && !busy, false), Icon::MechPlayback, "Als GIF exportieren", "Die Analyse als GIF-Animation speichern, die sich endlos wiederholt – zum Zeigen in Präsentationen, Chats und auf Webseiten.").clicked() {
+                self.mech_export_gif();
+            }
+        });
         group(ui, "Schließen", |ui| {
             if large(ui, Icon::Close, "Schließen", true, false).on_hover_text("Mechanismus schließen und zur Baugruppe zurückkehren").clicked() {
                 self.mech_close();
@@ -573,7 +575,7 @@ impl App {
         });
     }
 
-    fn mech_toggle_playback(&mut self) {
+    pub(super) fn mech_toggle_playback(&mut self) {
         if self.mech.play.is_some() {
             self.mech.play = None;
             self.asm_regenerate(false);
@@ -705,12 +707,9 @@ impl App {
             let (Some(ctx), Some(m)) = (self.mech_ctx(), self.mech().cloned()) else { return true };
             let s = Solver::new(&m, &ctx);
             let mut st = s.state(&ctx);
-            match s.drag(&mut st, g.body, g.local, target, &[]) {
-                Ok(_) => {
-                    let bodies = s.bodies.clone();
-                    self.mech_store(&bodies, &st.pl);
-                }
-                Err(_) => {}
+            if s.drag(&mut st, g.body, g.local, target, &[]).is_ok() {
+                let bodies = s.bodies.clone();
+                self.mech_store(&bodies, &st.pl);
             }
             return true;
         }
@@ -920,7 +919,7 @@ impl App {
         let names: HashMap<u64, String> = self.asm.as_ref().map(|a| a.data.components.iter().map(|c| (c.id, self.mech_body_label(c.id))).collect()).unwrap_or_default();
         let name = |id: u64| if id == GROUND { "Grund".to_string() } else { names.get(&id).cloned().unwrap_or_default() };
         let dof = self.mech.dof;
-        egui::Window::new(RichText::new("Mechanismusbaum").strong()).id(egui::Id::new("mech_tree")).open(&mut open).default_pos(pos2(8.0, 170.0)).default_width(300.0).resizable(true).show(ctx, |ui| {
+        open &= dlgkit::Dlg::new("mech_tree", "Mechanismusbaum").at(pos2(8.0, 170.0)).resizable([320.0, 460.0]).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("{} beweglich(e) Körper", m.moving().len())));
                 if let Some(d) = dof {
@@ -1051,13 +1050,13 @@ impl App {
         let kind = mm::JOINT_KINDS[d.kind];
         let refs = self.mech_refs(d.a, d.b, kind);
         let (mut ok, mut cancel) = (false, false);
-        mech_window(if d.edit.is_some() { "Verbindung editieren" } else { "Verbindung definieren" }, "mech_joint").default_pos(pos2(340.0, 170.0)).show(ctx, |ui| {
+        cancel |= !dlgkit::Dlg::new("mech_joint", if d.edit.is_some() { "Verbindung editieren" } else { "Verbindung definieren" }).at(pos2(340.0, 170.0)).width(460.0).show(ctx, |ui| {
             egui::Grid::new("mj_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                 ui.label("Name");
-                ui.text_edit_singleline(&mut d.name);
+                ui.add(dlgkit::edit(&mut d.name));
                 ui.end_row();
                 ui.label("Typ");
-                egui::ComboBox::from_id_salt("mj_kind").selected_text(kind.name()).width(200.0).show_ui(ui, |ui| {
+                dlgkit::list("mj_kind").selected_text(kind.name()).width(200.0).show_ui(ui, |ui| {
                     for (i, k) in mm::JOINT_KINDS.iter().enumerate() {
                         ui.selectable_value(&mut d.kind, i, k.name()).on_hover_text(k.hint());
                     }
@@ -1067,7 +1066,7 @@ impl App {
                     ui.label(lab);
                     let cur = if which == 0 { d.a } else { d.b };
                     let ci = comps.iter().position(|c| *c == cur).unwrap_or(0);
-                    egui::ComboBox::from_id_salt(("mj_body", which)).selected_text(labels[ci].clone()).width(200.0).show_ui(ui, |ui| {
+                    dlgkit::list(("mj_body", which)).selected_text(labels[ci].clone()).width(200.0).show_ui(ui, |ui| {
                         for (i, c) in comps.iter().enumerate() {
                             let mut v = cur;
                             if ui.selectable_value(&mut v, *c, &labels[i]).clicked() {
@@ -1083,7 +1082,7 @@ impl App {
                 }
                 ui.label(if kind.needs_axis() { "Achse" } else { "Punkt" });
                 let cur = if d.reference < refs.len() { refs[d.reference].label.clone() } else { "Benutzerdefiniert / im Grafikfenster gewählt".into() };
-                egui::ComboBox::from_id_salt("mj_ref").selected_text(cur).width(260.0).show_ui(ui, |ui| {
+                dlgkit::list("mj_ref").selected_text(cur).width(260.0).show_ui(ui, |ui| {
                     for (i, r) in refs.iter().enumerate() {
                         if ui.selectable_label(d.reference == i, &r.label).clicked() {
                             d.reference = i;
@@ -1094,12 +1093,12 @@ impl App {
                 });
                 ui.end_row();
                 ui.label("Ursprung (x; y; z)");
-                if ui.text_edit_singleline(&mut d.origin).changed() {
+                if ui.add(dlgkit::edit(&mut d.origin)).changed() {
                     d.reference = usize::MAX;
                 }
                 ui.end_row();
                 ui.label(if kind == JointKind::Planar { "Ebenennormale" } else { "Richtung" });
-                if ui.add_enabled(kind.needs_axis(), egui::TextEdit::singleline(&mut d.axis)).changed() {
+                if ui.add_enabled(kind.needs_axis(), dlgkit::edit(&mut d.axis)).changed() {
                     d.reference = usize::MAX;
                 }
                 ui.end_row();
@@ -1113,25 +1112,19 @@ impl App {
                 for (i, c) in coords.iter().enumerate() {
                     ui.horizontal(|ui| {
                         let (on, lo, hi) = &mut d.limits[i];
-                        ui.checkbox(on, format!("{} [{}]", c.name(), c.unit()));
-                        ui.add_enabled(*on, egui::TextEdit::singleline(lo).desired_width(56.0));
+                        dlgkit::check(ui, on, format!("{} [{}]", c.name(), c.unit()));
+                        ui.add_enabled(*on, dlgkit::edit(lo).desired_width(56.0));
                         ui.label("bis");
-                        ui.add_enabled(*on, egui::TextEdit::singleline(hi).desired_width(56.0));
+                        ui.add_enabled(*on, dlgkit::edit(hi).desired_width(56.0));
                     });
                 }
             }
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.add_enabled(d.a != d.b, egui::Button::new("OK")).clicked() {
-                    ok = true;
-                }
-                if ui.button("Abbrechen").clicked() {
-                    cancel = true;
-                }
-                if d.a == d.b {
-                    ui.label(RichText::new("Zwei verschiedene Körper wählen.").color(Color32::from_rgb(200, 36, 28)));
-                }
-            });
+            if d.a == d.b {
+                dlgkit::error(ui, "Zwei verschiedene Körper wählen.");
+            }
+            let (o, c) = dlgkit::ok_cancel(ui, "OK", d.a != d.b);
+            ok |= o;
+            cancel |= c;
         });
         if cancel {
             self.mech.joint = None;
@@ -1179,12 +1172,12 @@ impl App {
         let Some(m) = self.mech().cloned() else { return };
         let cands: Vec<u32> = m.joints.iter().filter(|j| matches!(j.kind, JointKind::Pin | JointKind::Cylinder | JointKind::Slider)).map(|j| j.id).collect();
         let (mut ok, mut cancel) = (false, false);
-        mech_window("Zahnradpaar", "mech_gear").default_pos(pos2(340.0, 170.0)).show(ctx, |ui| {
+        cancel |= !dlgkit::Dlg::new("mech_gear", "Zahnradpaar").at(pos2(340.0, 170.0)).width(400.0).show(ctx, |ui| {
             egui::Grid::new("mg").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                 for (lab, which) in [("Rad 1 (Verbindung)", 0), ("Rad 2 (Verbindung)", 1)] {
                     ui.label(lab);
                     let cur = if which == 0 { d.ja } else { d.jb };
-                    egui::ComboBox::from_id_salt(("mg_j", which)).selected_text(self.joint_label(cur)).width(220.0).show_ui(ui, |ui| {
+                    dlgkit::list(("mg_j", which)).selected_text(self.joint_label(cur)).width(220.0).show_ui(ui, |ui| {
                         for j in &cands {
                             if ui.selectable_label(cur == *j, self.joint_label(*j)).clicked() {
                                 if which == 0 {
@@ -1199,18 +1192,17 @@ impl App {
                     let slider = m.joint(cur).is_some_and(|j| j.kind == JointKind::Slider);
                     ui.label(if slider { "Zahnstange" } else { "Teilkreisradius [mm]" });
                     let t = if which == 0 { &mut d.ra } else { &mut d.rb };
-                    ui.add_enabled(!slider, egui::TextEdit::singleline(t).desired_width(80.0));
+                    ui.add_enabled(!slider, dlgkit::edit(t).desired_width(80.0));
                     ui.end_row();
                 }
             });
-            ui.checkbox(&mut d.internal, "Innenverzahnung / gleicher Drehsinn");
+            dlgkit::check(ui, &mut d.internal, "Innenverzahnung / gleicher Drehsinn");
             if let (Some(a), Some(b)) = (num(&d.ra), num(&d.rb)) {
                 ui.label(RichText::new(format!("Übersetzung i = {}", fmt(a / b.max(1e-9)))).italics());
             }
-            ui.horizontal(|ui| {
-                ok = ui.add_enabled(d.ja != d.jb, egui::Button::new("OK")).clicked();
-                cancel = ui.button("Abbrechen").clicked();
-            });
+            let (o, c) = dlgkit::ok_cancel(ui, "OK", d.ja != d.jb);
+            ok |= o;
+            cancel |= c;
         });
         if cancel {
             self.mech.gear = None;
@@ -1235,10 +1227,10 @@ impl App {
         let pins: Vec<u32> = m.joints.iter().filter(|j| j.kind == JointKind::Pin).map(|j| j.id).collect();
         let bodies: Vec<u64> = self.asm.as_ref().map(|a| a.data.components.iter().map(|c| c.id).collect()).unwrap_or_default();
         let (mut ok, mut cancel, mut repoint) = (false, false, false);
-        mech_window("Kurvenpaar", "mech_cam").default_pos(pos2(340.0, 170.0)).show(ctx, |ui| {
+        cancel |= !dlgkit::Dlg::new("mech_cam", "Kurvenpaar").at(pos2(340.0, 170.0)).width(440.0).show(ctx, |ui| {
             egui::Grid::new("mc").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                 ui.label("Kurvenscheibe (Drehachse)");
-                egui::ComboBox::from_id_salt("mc_j").selected_text(self.joint_label(d.joint)).width(220.0).show_ui(ui, |ui| {
+                dlgkit::list("mc_j").selected_text(self.joint_label(d.joint)).width(220.0).show_ui(ui, |ui| {
                     for j in &pins {
                         if ui.selectable_label(d.joint == *j, self.joint_label(*j)).clicked() {
                             d.joint = *j;
@@ -1248,7 +1240,7 @@ impl App {
                 });
                 ui.end_row();
                 ui.label("Stößel");
-                egui::ComboBox::from_id_salt("mc_f").selected_text(self.mech_body_label(d.follower)).width(220.0).show_ui(ui, |ui| {
+                dlgkit::list("mc_f").selected_text(self.mech_body_label(d.follower)).width(220.0).show_ui(ui, |ui| {
                     for b in &bodies {
                         if ui.selectable_label(d.follower == *b, self.mech_body_label(*b)).clicked() {
                             d.follower = *b;
@@ -1259,28 +1251,27 @@ impl App {
                 ui.end_row();
                 ui.label("Kontur");
                 ui.horizontal(|ui| {
-                    ui.radio_value(&mut d.from_geometry, false, "Exzenterscheibe");
-                    ui.radio_value(&mut d.from_geometry, true, "Aus der Geometrie");
+                    dlgkit::choice_value(ui, &mut d.from_geometry, false, "Exzenterscheibe");
+                    dlgkit::choice_value(ui, &mut d.from_geometry, true, "Aus der Geometrie");
                 });
                 ui.end_row();
                 ui.label("Scheibenradius [mm]");
-                ui.add_enabled(!d.from_geometry, egui::TextEdit::singleline(&mut d.radius).desired_width(80.0));
+                ui.add_enabled(!d.from_geometry, dlgkit::edit(&mut d.radius).desired_width(80.0));
                 ui.end_row();
                 ui.label("Exzentrizität [mm]");
-                ui.add_enabled(!d.from_geometry, egui::TextEdit::singleline(&mut d.offset).desired_width(80.0));
+                ui.add_enabled(!d.from_geometry, dlgkit::edit(&mut d.offset).desired_width(80.0));
                 ui.end_row();
                 ui.label("Rollenradius [mm]");
-                ui.add(egui::TextEdit::singleline(&mut d.roller).desired_width(80.0));
+                ui.add(dlgkit::edit(&mut d.roller).desired_width(80.0));
                 ui.end_row();
                 ui.label("Rollenmittelpunkt (Welt)");
-                ui.text_edit_singleline(&mut d.point);
+                ui.add(dlgkit::edit(&mut d.point));
                 ui.end_row();
             });
             ui.label(RichText::new("Die Exzentrizität wird entlang der x-Richtung der Drehachse in der aktuellen Lage gemessen.").italics().color(Color32::from_rgb(92, 98, 108)));
-            ui.horizontal(|ui| {
-                ok = ui.button("OK").clicked();
-                cancel = ui.button("Abbrechen").clicked();
-            });
+            let (o, c) = dlgkit::ok_cancel(ui, "OK", true);
+            ok |= o;
+            cancel |= c;
         });
         if cancel {
             self.mech.cam = None;
@@ -1334,10 +1325,10 @@ impl App {
         d.coord = d.coord.min(coords.len().saturating_sub(1));
         let unit = coords.get(d.coord).map(|c| c.unit()).unwrap_or("");
         let (mut ok, mut cancel) = (false, false);
-        mech_window(if d.edit.is_some() { "Servomotor editieren" } else { "Servomotor" }, "mech_motor").default_pos(pos2(340.0, 170.0)).show(ctx, |ui| {
+        cancel |= !dlgkit::Dlg::new("mech_motor", if d.edit.is_some() { "Servomotor editieren" } else { "Servomotor" }).at(pos2(340.0, 170.0)).width(420.0).show(ctx, |ui| {
             egui::Grid::new("mm").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                 ui.label("Angetriebene Verbindung");
-                egui::ComboBox::from_id_salt("mm_j").selected_text(self.joint_label(d.joint)).width(220.0).show_ui(ui, |ui| {
+                dlgkit::list("mm_j").selected_text(self.joint_label(d.joint)).width(220.0).show_ui(ui, |ui| {
                     for j in &cands {
                         if ui.selectable_label(d.joint == *j, self.joint_label(*j)).clicked() {
                             d.joint = *j;
@@ -1347,7 +1338,7 @@ impl App {
                 });
                 ui.end_row();
                 ui.label("Bewegungsachse");
-                egui::ComboBox::from_id_salt("mm_c").selected_text(coords.get(d.coord).map(|c| c.name()).unwrap_or("-")).show_ui(ui, |ui| {
+                dlgkit::list("mm_c").selected_text(coords.get(d.coord).map(|c| c.name()).unwrap_or("-")).show_ui(ui, |ui| {
                     for (i, c) in coords.iter().enumerate() {
                         ui.selectable_value(&mut d.coord, i, c.name());
                     }
@@ -1355,12 +1346,12 @@ impl App {
                 ui.end_row();
                 ui.label("Vorgabe");
                 ui.horizontal(|ui| {
-                    ui.radio_value(&mut d.velocity, false, "Position");
-                    ui.radio_value(&mut d.velocity, true, "Geschwindigkeit");
+                    dlgkit::choice_value(ui, &mut d.velocity, false, "Position");
+                    dlgkit::choice_value(ui, &mut d.velocity, true, "Geschwindigkeit");
                 });
                 ui.end_row();
                 ui.label("Verlauf");
-                egui::ComboBox::from_id_salt("mm_p").selected_text(PROFILES[d.profile]).show_ui(ui, |ui| {
+                dlgkit::list("mm_p").selected_text(PROFILES[d.profile]).show_ui(ui, |ui| {
                     for (i, p) in PROFILES.iter().enumerate() {
                         ui.selectable_value(&mut d.profile, i, *p);
                     }
@@ -1370,21 +1361,21 @@ impl App {
                 match d.profile {
                     0 => {
                         ui.label(format!("Wert [{}]", u));
-                        ui.add(egui::TextEdit::singleline(&mut d.a).desired_width(80.0));
+                        ui.add(dlgkit::edit(&mut d.a).desired_width(80.0));
                         ui.end_row();
                     }
                     1 => {
                         ui.label(format!("Anfangswert [{}]", u));
-                        ui.add(egui::TextEdit::singleline(&mut d.a).desired_width(80.0));
+                        ui.add(dlgkit::edit(&mut d.a).desired_width(80.0));
                         ui.end_row();
                         ui.label(format!("Steigung [{}/s]", u));
-                        ui.add(egui::TextEdit::singleline(&mut d.b).desired_width(80.0));
+                        ui.add(dlgkit::edit(&mut d.b).desired_width(80.0));
                         ui.end_row();
                     }
                     2 => {
                         for (l, t) in [("Amplitude", &mut d.amp), ("Periode [s]", &mut d.period), ("Phase [°]", &mut d.phase), ("Mittelwert", &mut d.a)] {
                             ui.label(if l == "Amplitude" || l == "Mittelwert" { format!("{} [{}]", l, u) } else { l.to_string() });
-                            ui.add(egui::TextEdit::singleline(t).desired_width(80.0));
+                            ui.add(dlgkit::edit(t).desired_width(80.0));
                             ui.end_row();
                         }
                     }
@@ -1399,13 +1390,13 @@ impl App {
             let prof = motor_profile(&d);
             let pts: Vec<[f64; 2]> = (0..=80).map(|i| {
                 let t = i as f64 * 0.05;
-                [t, if d.velocity { prof.value(t) } else { prof.value(t) }]
+                // in velocity mode the profile is the velocity itself
+                [t, prof.value(t)]
             }).collect();
             plot(ui, &[(String::from(if d.velocity { "Geschwindigkeit" } else { "Position" }), pts, PLOT_COLORS[0])], 300.0, 110.0, None, "s");
-            ui.horizontal(|ui| {
-                ok = ui.add_enabled(!cands.is_empty(), egui::Button::new("OK")).clicked();
-                cancel = ui.button("Abbrechen").clicked();
-            });
+            let (o, c) = dlgkit::ok_cancel(ui, "OK", !cands.is_empty());
+            ok |= o;
+            cancel |= c;
         });
         if cancel {
             self.mech.motor = None;
@@ -1437,25 +1428,25 @@ impl App {
         let Some(mut d) = self.mech.analysis.clone() else { return };
         let Some(m) = self.mech().cloned() else { return };
         let (mut run, mut save, mut cancel) = (false, false, false);
-        mech_window("Mechanismusanalyse", "mech_analysis").default_pos(pos2(340.0, 170.0)).show(ctx, |ui| {
+        cancel |= !dlgkit::Dlg::new("mech_analysis", "Mechanismusanalyse").at(pos2(340.0, 170.0)).width(460.0).show(ctx, |ui| {
             egui::Grid::new("ma").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                 ui.label("Name");
-                ui.text_edit_singleline(&mut d.name);
+                ui.add(dlgkit::edit(&mut d.name));
                 ui.end_row();
                 ui.label("Typ");
                 ui.label("Kinematik (Position, Geschwindigkeit, Beschleunigung)");
                 ui.end_row();
                 ui.label("Startzeit [s]");
-                ui.add(egui::TextEdit::singleline(&mut d.start).desired_width(70.0));
+                ui.add(dlgkit::edit(&mut d.start).desired_width(70.0));
                 ui.end_row();
                 ui.label("Endzeit [s]");
-                ui.add(egui::TextEdit::singleline(&mut d.end).desired_width(70.0));
+                ui.add(dlgkit::edit(&mut d.end).desired_width(70.0));
                 ui.end_row();
                 ui.label("Bildrate [1/s]");
-                ui.add(egui::TextEdit::singleline(&mut d.rate).desired_width(70.0));
+                ui.add(dlgkit::edit(&mut d.rate).desired_width(70.0));
                 ui.end_row();
                 ui.label("Durchdringung");
-                egui::ComboBox::from_id_salt("ma_i").selected_text(INTERF[d.interference].name()).width(220.0).show_ui(ui, |ui| {
+                dlgkit::list("ma_i").selected_text(INTERF[d.interference].name()).width(220.0).show_ui(ui, |ui| {
                     for (i, x) in INTERF.iter().enumerate() {
                         ui.selectable_value(&mut d.interference, i, x.name());
                     }
@@ -1479,15 +1470,15 @@ impl App {
             for (id, on) in &mut d.motors {
                 let mo = m.motors.iter().find(|x| x.id == *id);
                 if let Some(mo) = mo {
-                    ui.checkbox(on, format!("{} → {}", mo.name, m.joint(mo.joint).map(|j| j.name.as_str()).unwrap_or("?")));
+                    dlgkit::check(ui, on, format!("{} → {}", mo.name, m.joint(mo.joint).map(|j| j.name.as_str()).unwrap_or("?")));
                 }
             }
-            ui.separator();
-            ui.horizontal(|ui| {
-                run = ui.add_enabled(d.motors.iter().any(|x| x.1), egui::Button::new("Ausführen")).clicked();
-                save = ui.button("OK").clicked();
-                cancel = ui.button("Abbrechen").clicked();
-            });
+            match dlgkit::footer(ui, &[("Ausführen", d.motors.iter().any(|x| x.1))], &[("OK", true), ("Abbrechen", true)]) {
+                Some("Ausführen") => run = true,
+                Some("OK") => save = true,
+                Some(_) => cancel = true,
+                None => {}
+            }
         });
         if cancel {
             self.mech.analysis = None;
@@ -1568,7 +1559,7 @@ impl App {
         let mut open = true;
         let mut set: Option<(u32, usize, f64)> = None;
         let mut vals = self.mech.drag_values.clone();
-        egui::Window::new(RichText::new("Ziehen").strong()).id(egui::Id::new("mech_drag")).open(&mut open).default_pos(pos2(340.0, 170.0)).default_width(320.0).show(ctx, |ui| {
+        open &= dlgkit::Dlg::new("mech_drag", "Ziehen").at(pos2(340.0, 170.0)).width(420.0).show(ctx, |ui| {
             ui.label("Einen beweglichen Körper im Grafikfenster greifen und ziehen, oder eine Gelenkachse einstellen:");
             ui.add_space(4.0);
             egui::Grid::new("md").num_columns(3).spacing([8.0, 4.0]).show(ui, |ui| {
@@ -1617,102 +1608,96 @@ impl App {
         let mut open = true;
         let mut export = false;
         let central = ctx.available_rect();
-        egui::Window::new(RichText::new(format!("Wiedergabe – {}", p.analysis)).strong())
-            .id(egui::Id::new("mech_play"))
-            .open(&mut open)
-            .default_pos(pos2(central.center().x - 260.0, central.bottom() - 190.0))
-            .default_width(520.0)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.button("⏮").on_hover_text("Anfang").clicked() {
+        open &= dlgkit::Dlg::new("mech_play", format!("Wiedergabe – {}", p.analysis)).palette().at(pos2(central.center().x - 280.0, central.bottom() - 220.0)).width(560.0).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("⏮").on_hover_text("Anfang").clicked() {
+                    p.frame = 0.0;
+                    p.playing = false;
+                }
+                if ui.button("◀").on_hover_text("Bild zurück").clicked() {
+                    p.frame = (p.frame.round() - 1.0).max(0.0);
+                    p.playing = false;
+                }
+                if ui.button(if p.playing { "⏸" } else { "▶" }).on_hover_text(if p.playing { "Anhalten" } else { "Abspielen" }).clicked() {
+                    if !p.playing && p.frame >= (n - 1) as f32 {
                         p.frame = 0.0;
-                        p.playing = false;
                     }
-                    if ui.button("◀").on_hover_text("Bild zurück").clicked() {
-                        p.frame = (p.frame.round() - 1.0).max(0.0);
-                        p.playing = false;
-                    }
-                    if ui.button(if p.playing { "⏸" } else { "▶" }).on_hover_text(if p.playing { "Anhalten" } else { "Abspielen" }).clicked() {
-                        if !p.playing && p.frame >= (n - 1) as f32 {
-                            p.frame = 0.0;
-                        }
-                        p.playing = !p.playing;
-                    }
-                    if ui.button("▶|").on_hover_text("Bild vor").clicked() {
-                        p.frame = (p.frame.round() + 1.0).min((n - 1) as f32);
-                        p.playing = false;
-                    }
-                    if ui.button("⏭").on_hover_text("Ende").clicked() {
-                        p.frame = (n - 1) as f32;
-                        p.playing = false;
-                    }
-                    ui.separator();
-                    ui.label("Tempo");
-                    egui::ComboBox::from_id_salt("mp_speed").selected_text(format!("{}×", fmt(p.speed as f64))).width(60.0).show_ui(ui, |ui| {
-                        for s in [0.1f32, 0.25, 0.5, 1.0, 2.0, 4.0] {
-                            ui.selectable_value(&mut p.speed, s, format!("{}×", fmt(s as f64)));
-                        }
-                    });
-                    ui.checkbox(&mut p.repeat, "Wiederholen");
-                });
-                // timeline with interference marks
-                let f = (p.frame.round() as usize).min(n.saturating_sub(1));
-                let w = ui.available_width().max(300.0);
-                let (rect, resp) = ui.allocate_exact_size(vec2(w, 34.0), Sense::click_and_drag());
-                let pa = ui.painter();
-                let bar = egui::Rect::from_min_max(pos2(rect.left() + 6.0, rect.top() + 12.0), pos2(rect.right() - 6.0, rect.top() + 20.0));
-                pa.rect_filled(bar, 3.0, Color32::from_rgb(214, 219, 225));
-                let x_of = |i: f32| bar.left() + bar.width() * if n > 1 { i / (n - 1) as f32 } else { 0.0 };
-                for h in &run.hits {
-                    let x = x_of(h.frame as f32);
-                    pa.line_segment([pos2(x, bar.top() - 3.0), pos2(x, bar.bottom() + 3.0)], Stroke::new(2.0_f32, Color32::from_rgb(220, 40, 30)));
+                    p.playing = !p.playing;
                 }
-                for s in &run.stops {
-                    let x = x_of(s.0 as f32);
-                    pa.circle_filled(pos2(x, bar.bottom() + 6.0), 2.0, Color32::from_rgb(200, 130, 20));
+                if ui.button("▶|").on_hover_text("Bild vor").clicked() {
+                    p.frame = (p.frame.round() + 1.0).min((n - 1) as f32);
+                    p.playing = false;
                 }
-                let filled = egui::Rect::from_min_max(bar.min, pos2(x_of(p.frame), bar.max.y));
-                pa.rect_filled(filled, 3.0, Color32::from_rgb(90, 140, 210));
-                pa.circle_filled(pos2(x_of(p.frame), bar.center().y), 7.0, Color32::from_rgb(38, 104, 198));
-                if let Some(pos) = resp.interact_pointer_pos() {
-                    if resp.dragged() || resp.clicked() {
-                        p.frame = (((pos.x - bar.left()) / bar.width()).clamp(0.0, 1.0) * (n.saturating_sub(1)) as f32).round();
-                        p.playing = false;
-                    }
+                if ui.button("⏭").on_hover_text("Ende").clicked() {
+                    p.frame = (n - 1) as f32;
+                    p.playing = false;
                 }
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("t = {} s", fmt(run.times.get(f).copied().unwrap_or(0.0)))).monospace());
-                    ui.label(format!("Bild {} / {}", f + 1, n));
-                    let here: Vec<_> = run.hits.iter().filter(|h| h.frame == f).collect();
-                    if here.is_empty() {
-                        ui.label(RichText::new("keine Durchdringung").color(Color32::from_rgb(20, 130, 50)));
-                    } else {
-                        for h in here {
-                            ui.label(RichText::new(format!("⚠ {} ↔ {}: {} mm³", self.mech_body_label(h.a), self.mech_body_label(h.b), fmt(h.volume))).color(Color32::from_rgb(200, 36, 28)));
-                        }
+                ui.separator();
+                ui.label("Tempo");
+                dlgkit::list("mp_speed").selected_text(format!("{}×", fmt(p.speed as f64))).width(60.0).show_ui(ui, |ui| {
+                    for s in [0.1f32, 0.25, 0.5, 1.0, 2.0, 4.0] {
+                        ui.selectable_value(&mut p.speed, s, format!("{}×", fmt(s as f64)));
                     }
                 });
-                if let Some(msg) = &run.message {
-                    ui.label(RichText::new(msg).color(Color32::from_rgb(190, 120, 0)));
-                }
-                let pairs = run.hit_pairs();
-                if !pairs.is_empty() {
-                    ui.collapsing(format!("Durchdringungen ({} Paar(e))", pairs.len()), |ui| {
-                        for (a, b, v, fr) in pairs {
-                            if ui.link(format!("{} ↔ {}: max. {} mm³ bei t = {} s", self.mech_body_label(a), self.mech_body_label(b), fmt(v), fmt(run.times[fr]))).clicked() {
-                                p.frame = fr as f32;
-                                p.playing = false;
-                            }
-                        }
-                    });
-                }
-                ui.horizontal(|ui| {
-                    if ui.button("Bewegung als CSV kopieren").clicked() {
-                        export = true;
-                    }
-                });
+                dlgkit::check(ui, &mut p.repeat, "Wiederholen");
             });
+            // timeline with interference marks
+            let f = (p.frame.round() as usize).min(n.saturating_sub(1));
+            let w = ui.available_width().max(300.0);
+            let (rect, resp) = ui.allocate_exact_size(vec2(w, 34.0), Sense::click_and_drag());
+            let pa = ui.painter();
+            let bar = egui::Rect::from_min_max(pos2(rect.left() + 6.0, rect.top() + 12.0), pos2(rect.right() - 6.0, rect.top() + 20.0));
+            pa.rect_filled(bar, 3.0, Color32::from_rgb(214, 219, 225));
+            let x_of = |i: f32| bar.left() + bar.width() * if n > 1 { i / (n - 1) as f32 } else { 0.0 };
+            for h in &run.hits {
+                let x = x_of(h.frame as f32);
+                pa.line_segment([pos2(x, bar.top() - 3.0), pos2(x, bar.bottom() + 3.0)], Stroke::new(2.0_f32, Color32::from_rgb(220, 40, 30)));
+            }
+            for s in &run.stops {
+                let x = x_of(s.0 as f32);
+                pa.circle_filled(pos2(x, bar.bottom() + 6.0), 2.0, Color32::from_rgb(200, 130, 20));
+            }
+            let filled = egui::Rect::from_min_max(bar.min, pos2(x_of(p.frame), bar.max.y));
+            pa.rect_filled(filled, 3.0, Color32::from_rgb(90, 140, 210));
+            pa.circle_filled(pos2(x_of(p.frame), bar.center().y), 7.0, Color32::from_rgb(38, 104, 198));
+            if let Some(pos) = resp.interact_pointer_pos() {
+                if resp.dragged() || resp.clicked() {
+                    p.frame = (((pos.x - bar.left()) / bar.width()).clamp(0.0, 1.0) * (n.saturating_sub(1)) as f32).round();
+                    p.playing = false;
+                }
+            }
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("t = {} s", fmt(run.times.get(f).copied().unwrap_or(0.0)))).monospace());
+                ui.label(format!("Bild {} / {}", f + 1, n));
+                let here: Vec<_> = run.hits.iter().filter(|h| h.frame == f).collect();
+                if here.is_empty() {
+                    ui.label(RichText::new("keine Durchdringung").color(Color32::from_rgb(20, 130, 50)));
+                } else {
+                    for h in here {
+                        ui.label(RichText::new(format!("⚠ {} ↔ {}: {} mm³", self.mech_body_label(h.a), self.mech_body_label(h.b), fmt(h.volume))).color(Color32::from_rgb(200, 36, 28)));
+                    }
+                }
+            });
+            if let Some(msg) = &run.message {
+                ui.label(RichText::new(msg).color(Color32::from_rgb(190, 120, 0)));
+            }
+            let pairs = run.hit_pairs();
+            if !pairs.is_empty() {
+                ui.collapsing(format!("Durchdringungen ({} Paar(e))", pairs.len()), |ui| {
+                    for (a, b, v, fr) in pairs {
+                        if ui.link(format!("{} ↔ {}: max. {} mm³ bei t = {} s", self.mech_body_label(a), self.mech_body_label(b), fmt(v), fmt(run.times[fr]))).clicked() {
+                            p.frame = fr as f32;
+                            p.playing = false;
+                        }
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Bewegung als CSV kopieren").clicked() {
+                    export = true;
+                }
+            });
+        });
         if export {
             let mut s = String::from("t");
             for (j, c) in &run.coord_keys {
@@ -1759,10 +1744,10 @@ impl App {
         let mut plotted = self.mech.plotted.clone();
         plotted.retain(|i| *i < m.measures.len());
         let cursor = self.mech.play.as_ref().filter(|p| p.analysis == run_name).and_then(|p| m.result(&p.analysis).and_then(|r| r.times.get(p.frame.round() as usize).copied()));
-        egui::Window::new(RichText::new("Messungen").strong()).id(egui::Id::new("mech_measures")).open(&mut open).default_pos(pos2(900.0, 170.0)).default_width(460.0).show(ctx, |ui| {
+        open &= dlgkit::Dlg::new("mech_measures", "Messungen").at(pos2(900.0, 170.0)).width(480.0).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Ergebnis");
-                egui::ComboBox::from_id_salt("mme_run").selected_text(if run_name.is_empty() { "–".to_string() } else { run_name.clone() }).show_ui(ui, |ui| {
+                dlgkit::list("mme_run").selected_text(if run_name.is_empty() { "–".to_string() } else { run_name.clone() }).show_ui(ui, |ui| {
                     for r in &m.results {
                         ui.selectable_value(&mut run_name, r.analysis.clone(), &r.analysis);
                     }
@@ -1783,7 +1768,7 @@ impl App {
                 ui.end_row();
                 for (i, me) in m.measures.iter().enumerate() {
                     let mut on = plotted.contains(&i);
-                    if ui.checkbox(&mut on, "").changed() {
+                    if dlgkit::check(ui, &mut on, "").changed() {
                         if on {
                             plotted.push(i);
                         } else {
@@ -1880,10 +1865,10 @@ impl App {
         let Some(m) = self.mech().cloned() else { return };
         let bodies: Vec<u64> = self.asm.as_ref().map(|a| a.data.components.iter().map(|c| c.id).collect()).unwrap_or_default();
         let (mut ok, mut cancel) = (false, false);
-        mech_window("Messung definieren", "mech_measure").default_pos(pos2(560.0, 220.0)).show(ctx, |ui| {
+        cancel |= !dlgkit::Dlg::new("mech_measure", "Messung definieren").at(pos2(560.0, 220.0)).width(400.0).show(ctx, |ui| {
             egui::Grid::new("mmd").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                 ui.label("Art");
-                egui::ComboBox::from_id_salt("mmd_k").selected_text(["Punkt", "Gelenkachse", "Abstand zweier Punkte"][d.kind]).show_ui(ui, |ui| {
+                dlgkit::list("mmd_k").selected_text(["Punkt", "Gelenkachse", "Abstand zweier Punkte"][d.kind]).show_ui(ui, |ui| {
                     for (i, n) in ["Punkt", "Gelenkachse", "Abstand zweier Punkte"].iter().enumerate() {
                         ui.selectable_value(&mut d.kind, i, *n);
                     }
@@ -1892,7 +1877,7 @@ impl App {
                 match d.kind {
                     1 => {
                         ui.label("Verbindung");
-                        egui::ComboBox::from_id_salt("mmd_j").selected_text(self.joint_label(d.joint)).show_ui(ui, |ui| {
+                        dlgkit::list("mmd_j").selected_text(self.joint_label(d.joint)).show_ui(ui, |ui| {
                             for j in m.joints.iter().filter(|j| !j.kind.coords().is_empty()) {
                                 ui.selectable_value(&mut d.joint, j.id, self.joint_label(j.id));
                             }
@@ -1901,7 +1886,7 @@ impl App {
                         let coords = m.joint(d.joint).map(|j| j.kind.coords().to_vec()).unwrap_or_default();
                         d.coord = d.coord.min(coords.len().saturating_sub(1));
                         ui.label("Achse");
-                        egui::ComboBox::from_id_salt("mmd_c").selected_text(coords.get(d.coord).map(|c| c.name()).unwrap_or("-")).show_ui(ui, |ui| {
+                        dlgkit::list("mmd_c").selected_text(coords.get(d.coord).map(|c| c.name()).unwrap_or("-")).show_ui(ui, |ui| {
                             for (i, c) in coords.iter().enumerate() {
                                 ui.selectable_value(&mut d.coord, i, c.name());
                             }
@@ -1914,7 +1899,7 @@ impl App {
                             ui.label(if k == 0 { "Körper" } else { "Körper 2" });
                             let cur = if k == 0 { d.comp } else { d.comp2 };
                             let mut pick = None;
-                            egui::ComboBox::from_id_salt(("mmd_b", k)).selected_text(self.mech_body_label(cur)).show_ui(ui, |ui| {
+                            dlgkit::list(("mmd_b", k)).selected_text(self.mech_body_label(cur)).show_ui(ui, |ui| {
                                 for b in &bodies {
                                     if ui.selectable_label(cur == *b, self.mech_body_label(*b)).clicked() {
                                         pick = Some(*b);
@@ -1933,12 +1918,12 @@ impl App {
                             }
                             ui.end_row();
                             ui.label("Punkt im Teil (x; y; z)");
-                            ui.text_edit_singleline(if k == 0 { &mut d.point } else { &mut d.point2 });
+                            ui.add(dlgkit::edit(if k == 0 { &mut d.point } else { &mut d.point2 }));
                             ui.end_row();
                         }
                         if d.kind == 0 {
                             ui.label("Komponente");
-                            egui::ComboBox::from_id_salt("mmd_ax").selected_text(AXES[d.axis].name()).show_ui(ui, |ui| {
+                            dlgkit::list("mmd_ax").selected_text(AXES[d.axis].name()).show_ui(ui, |ui| {
                                 for (i, a) in AXES.iter().enumerate() {
                                     ui.selectable_value(&mut d.axis, i, a.name());
                                 }
@@ -1948,17 +1933,16 @@ impl App {
                     }
                 }
                 ui.label("Größe");
-                egui::ComboBox::from_id_salt("mmd_q").selected_text(QUANT[d.quantity].name()).show_ui(ui, |ui| {
+                dlgkit::list("mmd_q").selected_text(QUANT[d.quantity].name()).show_ui(ui, |ui| {
                     for (i, q) in QUANT.iter().enumerate() {
                         ui.selectable_value(&mut d.quantity, i, q.name());
                     }
                 });
                 ui.end_row();
             });
-            ui.horizontal(|ui| {
-                ok = ui.button("OK").clicked();
-                cancel = ui.button("Abbrechen").clicked();
-            });
+            let (o, c) = dlgkit::ok_cancel(ui, "OK", true);
+            ok |= o;
+            cancel |= c;
         });
         if cancel {
             self.mech.measure_dlg = None;
@@ -2216,6 +2200,98 @@ impl App {
                 self.mech_read_drag_values();
             }
             _ => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------- GIF export
+
+impl App {
+    /// Wiedergabe ▸ Als GIF exportieren: asks for the file.
+    pub fn mech_export_gif(&mut self) {
+        let base = self.asm.as_ref().map(|a| a.data.name.to_lowercase()).unwrap_or_else(|| "animation".into());
+        let dir = self.save_dir(self.path.as_ref());
+        self.pick(super::creo::PickMode::Save, "Animation als GIF exportieren", "GIF-Animation (.gif)", &["gif"], Some(dir), &format!("{base}.gif"), |app, mut p| {
+            if p.extension().is_none_or(|e| !e.eq_ignore_ascii_case("gif")) {
+                p.set_extension("gif");
+            }
+            match app.mech_export_gif_to(&p, 640, 480) {
+                Ok(n) => app.say(format!("Animation exportiert ({n} Bilder): {}", p.display()), MsgKind::Success),
+                Err(e) => app.say(format!("GIF-Export fehlgeschlagen: {e}"), MsgKind::Error),
+            }
+        });
+    }
+
+    /// Renders the analysis being played (or the latest one) frame by frame into an animated GIF
+    /// that loops. Every frame uses the same framing. Returns the number of pictures.
+    pub fn mech_export_gif_to(&mut self, path: &std::path::Path, w: usize, h: usize) -> Result<usize, String> {
+        use image::codecs::gif::{GifEncoder, Repeat};
+        let name = self.mech.play.as_ref().map(|p| p.analysis.clone()).or_else(|| self.mech().and_then(|m| m.results.last()).map(|r| r.analysis.clone()));
+        let run = name.and_then(|n| self.mech().and_then(|m| m.result(&n)).cloned()).ok_or("zuerst eine Analyse ausführen")?;
+        let ctx = self.mech_ctx().ok_or("kein Mechanismus offen")?;
+        let n = run.times.len();
+        if n == 0 {
+            return Err("die Analyse hat keine Bilder".into());
+        }
+        // at most 150 pictures, evenly spread over the run
+        let step = n.div_ceil(150).max(1);
+        let frames: Vec<usize> = (0..n).step_by(step).collect();
+        // first pass: the box around every pose, so the picture does not jump
+        let mut bb = crate::kernel::math::BBox::default();
+        for &f in &frames {
+            self.mech_show(&mm::frame_placements(&run, f, &ctx));
+            bb.add_box(&self.result.topo.bbox);
+        }
+        let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+        let mut enc = GifEncoder::new_with_speed(std::io::BufWriter::new(file), 10);
+        enc.set_repeat(Repeat::Infinite).map_err(|e| e.to_string())?;
+        let color = [0.62, 0.70, 0.80];
+        for (i, &f) in frames.iter().enumerate() {
+            self.mech_show(&mm::frame_placements(&run, f, &ctx));
+            let img = crate::softrender::render_in(&self.result, w, h, color, Some(bb));
+            let mut rgba = Vec::with_capacity(w * h * 4);
+            for px in &img.rgb {
+                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            let buf = image::RgbaImage::from_raw(w as u32, h as u32, rgba).ok_or("Bildpuffer")?;
+            let next = frames.get(i + 1).copied().unwrap_or(n - 1);
+            let dt_ms = if next > f { ((run.times[next] - run.times[f]) * 1000.0).round() as u32 } else { 100 };
+            let delay = image::Delay::from_numer_denom_ms(dt_ms.clamp(20, 2000), 1);
+            enc.encode_frame(image::Frame::from_parts(buf, 0, 0, delay)).map_err(|e| e.to_string())?;
+        }
+        drop(enc);
+        // back to what was shown before
+        match self.mech.play.as_ref().and_then(|p| p.shown) {
+            Some(f) if f < n => self.mech_show(&mm::frame_placements(&run, f, &ctx)),
+            _ => self.asm_regenerate(false),
+        }
+        Ok(frames.len())
+    }
+}
+
+#[cfg(test)]
+mod gif_tests {
+    use super::*;
+
+    #[test]
+    fn analysis_exports_as_looping_gif() {
+        let dir = tempfile::tempdir().unwrap();
+        let asm_path = dir.path().join("kurbel.swasm");
+        std::fs::write(&asm_path, serde_json::to_string(&demo_assembly()).unwrap()).unwrap();
+        let mut app = App::new(None);
+        app.async_preview = false;
+        app.load(asm_path);
+        app.mech_open();
+        app.mech_demo("play");
+        assert!(app.mech().is_some_and(|m| !m.results.is_empty()), "demo produced no result");
+        let gif = dir.path().join("kurbel.gif");
+        let n = app.mech_export_gif_to(&gif, 160, 120).unwrap();
+        assert!(n > 1);
+        let bytes = std::fs::read(&gif).unwrap();
+        assert_eq!(&bytes[..6], b"GIF89a");
+        // SW_GIF_OUT=path keeps a copy to look at
+        if let Some(out) = std::env::var_os("SW_GIF_OUT") {
+            let _ = std::fs::copy(&gif, out);
         }
     }
 }

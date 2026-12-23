@@ -288,3 +288,92 @@ fn blech_tab_through_the_ui_calls() {
         assert_eq!(r.sheet.as_ref().unwrap().bends.len(), 6);
     }
 }
+
+fn hem(wall: usize, edge: usize, len: f64, gap: f64) -> SheetOp {
+    let mut def = SheetDef::hem(wall, edge);
+    if let SheetOp::Hem(h) = &mut def.op {
+        h.length = Dim::v(len);
+        h.gap = Dim::v(gap);
+    }
+    def.op
+}
+
+fn jog(y: f64, offset: f64, angle: f64, down: bool) -> SheetOp {
+    let mut def = SheetDef::jog(0);
+    if let SheetOp::Jog(j) = &mut def.op {
+        j.x = Dim::v(50.0);
+        j.y = Dim::v(y);
+        j.offset = Dim::v(offset);
+        j.angle = Dim::v(angle);
+        j.down = down;
+    }
+    def.op
+}
+
+#[test]
+fn hem_folds_back_onto_the_wall() {
+    // open hem: gap 1 (inner radius 0.5), t 1, overall length 6
+    let r = run(vec![wall(100.0, 50.0, 1.0, 2.0, 0.5), hem(0, 0, 6.0, 1.0)]);
+    let s = size(&r);
+    assert!((s.y - 3.0).abs() < 1e-6, "wall + gap + folded leg: {}", s.y);
+    assert!((s.z - 51.5).abs() < 0.02, "the fold sticks out by r + t: {}", s.z);
+    assert!((s.x - 100.0).abs() < 1e-6);
+    let b = r.sheet.as_ref().unwrap();
+    let expect = 50.0 + ba(180.0, 0.5, 0.5, 1.0) + (6.0 - 0.5 - 1.0);
+    assert!((b.flat_size().y - expect).abs() < 1e-3, "{} vs {expect}", b.flat_size().y);
+    let v = signed_volume(&r.polys);
+    assert!((v - b.flat_pattern().area()).abs() / v < 0.005, "volume {v}");
+    // the folded leg is parallel to the wall: its flat faces have normals ±Y
+    let up = r.topo.faces.iter().filter(|f| f.planar && f.normal.y > 0.999).count();
+    assert!(up >= 2, "wall top and leg top");
+    // closed hem: the leg lies on the wall
+    let c = run(vec![wall(100.0, 50.0, 1.0, 2.0, 0.5), hem(0, 0, 6.0, 0.0)]);
+    assert!((size(&c).y - 2.0).abs() < 1e-6, "{}", size(&c).y);
+    // too short for the fold
+    let mut m = ModelData::new_part("B");
+    m.features.push(feat(100, wall(100.0, 50.0, 1.0, 2.0, 0.5)));
+    m.features.push(feat(101, hem(0, 0, 1.2, 1.0)));
+    assert!(!regen::run(&m).errors.is_empty());
+}
+
+#[test]
+fn jog_offsets_the_wall_parallel() {
+    for (angle, offset) in [(45.0, 10.0), (90.0, 10.0), (30.0, 6.0)] {
+        let r = run(vec![wall(100.0, 60.0, 2.0, 2.0, 0.5), jog(30.0, offset, angle, false)]);
+        let b = r.sheet.as_ref().unwrap();
+        assert_eq!(b.bends.len(), 2);
+        assert_eq!(b.bends[0].angle, -b.bends[1].angle);
+        let s = size(&r);
+        assert!((s.y - (offset + 2.0)).abs() < 0.02, "{angle}°: height {} instead of {}", s.y, offset + 2.0);
+        // the flat pattern is still the 100 × 60 blank
+        assert!((b.flat_size() - V2::new(100.0, 60.0)).length() < 1e-3);
+        let v = signed_volume(&r.polys);
+        assert!((v - 2.0 * 6000.0).abs() / v < 0.005, "volume {v}");
+        let run_len = sheet::jog_run(offset, angle, 2.0, 2.0);
+        assert!(run_len > 0.0);
+    }
+    let d = run(vec![wall(100.0, 60.0, 2.0, 2.0, 0.5), jog(30.0, 10.0, 45.0, true)]);
+    assert!((d.topo.bbox.min.y + 10.0).abs() < 0.02, "{}", d.topo.bbox.min.y);
+    // offset smaller than the two bends need at 90°: 2 · (r + t/2) = 6
+    let mut m = ModelData::new_part("B");
+    m.features.push(feat(100, wall(100.0, 60.0, 2.0, 2.0, 0.5)));
+    m.features.push(feat(101, jog(30.0, 5.0, 90.0, false)));
+    let e = regen::run(&m).errors;
+    assert!(!e.is_empty());
+}
+
+#[test]
+fn hem_and_jog_through_the_ui_calls() {
+    let mut a = App::new(None);
+    a.new_part_named("PANEL");
+    a.blech_open();
+    a.blech_wall();
+    a.finish_feature();
+    a.blech_hem();
+    assert!(a.editor.is_some());
+    a.finish_feature();
+    a.blech_jog();
+    a.finish_feature();
+    assert!(a.result.errors.is_empty(), "{:?}", a.result.errors);
+    assert_eq!(a.result.sheet.as_ref().unwrap().bends.len(), 3);
+}

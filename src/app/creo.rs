@@ -89,7 +89,7 @@ pub fn is_creo_kind(name: &str, kind: &str) -> bool {
 
 pub fn is_neutral_file(name: &str) -> bool {
     let n = name.to_lowercase();
-    // 2D drawings (DXF, DWG) open as a part built from their views
+    // 2D drawings (DXF, DWG) open in the 2D-Konstruktion
     [".stp", ".step", ".p21", ".stl", ".obj", ".dxf", ".dwg"].iter().any(|e| n.ends_with(e))
 }
 
@@ -98,9 +98,9 @@ impl OpenKind {
     fn label(self) -> &'static str {
         match self {
             OpenKind::All => "Alle unterstützten Dateien",
-            OpenKind::Part => "Teil (.pfprt, Creo .prt)",
-            OpenKind::Assembly => "Baugruppe (.pfasm, Creo .asm)",
-            OpenKind::Drawing => "Zeichnung (.pfdrw, Creo .drw)",
+            OpenKind::Part => "Teil (.swprt, Creo .prt)",
+            OpenKind::Assembly => "Baugruppe (.swasm, Creo .asm)",
+            OpenKind::Drawing => "Zeichnung (.swdrw, Creo .drw)",
             OpenKind::Import => "Importierbar (.stp, .step, .stl, .obj, .prt, .dxf, .dwg)",
             OpenKind::Step => "STEP (.stp, .step)",
             OpenKind::Mesh => "Netz (.stl, .obj)",
@@ -110,10 +110,10 @@ impl OpenKind {
     pub fn accepts(self, name: &str) -> bool {
         let n = name.to_lowercase();
         match self {
-            OpenKind::All => n.ends_with(".prti") || n.ends_with(".pfprt") || n.ends_with(".pfasm") || n.ends_with(".pfdrw") || is_neutral_file(&n) || is_creo_file(&n),
-            OpenKind::Part => n.ends_with(".pfprt") || is_creo_kind(&n, "prt"),
-            OpenKind::Assembly => n.ends_with(".pfasm") || is_creo_kind(&n, "asm"),
-            OpenKind::Drawing => n.ends_with(".pfdrw") || is_creo_kind(&n, "drw"),
+            OpenKind::All => n.ends_with(".prti") || crate::filetypes::is_tool_file(&n) || crate::filetypes::is_part(&n) || crate::filetypes::is_assembly(&n) || crate::filetypes::is_drawing(&n) || is_neutral_file(&n) || is_creo_file(&n),
+            OpenKind::Part => crate::filetypes::is_part(&n) || is_creo_kind(&n, "prt"),
+            OpenKind::Assembly => crate::filetypes::is_assembly(&n) || is_creo_kind(&n, "asm"),
+            OpenKind::Drawing => crate::filetypes::is_drawing(&n) || is_creo_kind(&n, "drw"),
             OpenKind::Import => is_neutral_file(&n) || is_creo_file(&n),
             OpenKind::Step => n.ends_with(".stp") || n.ends_with(".step") || n.ends_with(".p21"),
             OpenKind::Mesh => n.ends_with(".stl") || n.ends_with(".obj"),
@@ -272,7 +272,7 @@ pub fn spotlight(q: SpotQuery, kind: OpenKind) -> std::sync::mpsc::Receiver<Vec<
         let args: Vec<String> = match &q {
             SpotQuery::Name(t) => vec!["-name".into(), t.clone()],
             SpotQuery::Models => {
-                let pats = ["*.prt", "*.prt.*", "*.asm", "*.asm.*", "*.drw", "*.drw.*", "*.stp", "*.step", "*.pfprt", "*.pfasm", "*.pfdrw", "*.prti"];
+                let pats = ["*.prt", "*.prt.*", "*.asm", "*.asm.*", "*.drw", "*.drw.*", "*.stp", "*.step", "*.swprt", "*.swasm", "*.swdrw", "*.pfprt", "*.pfasm", "*.pfdrw", "*.swslice", "*.swcam", "*.swsim", "*.swsch", "*.swanim", "*.swmat", "*.swlib", "*.swrnd", "*.swwire", "*.swbom", "*.swproj", "*.swtpl", "*.swmacro", "*.swfrm", "*.swnote", "*.prti"];
                 vec![pats.iter().map(|p| format!("kMDItemFSName == \"{}\"c", p)).collect::<Vec<_>>().join(" || ")]
             }
         };
@@ -296,7 +296,7 @@ pub fn spotlight(q: SpotQuery, kind: OpenKind) -> std::sync::mpsc::Receiver<Vec<
             })
             .map(|p| (std::fs::metadata(&p).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH), p))
             .collect();
-        out.sort_by(|a, b| b.0.cmp(&a.0));
+        out.sort_by_key(|a| std::cmp::Reverse(a.0));
         out.dedup_by(|a, b| a.1 == b.1);
         let _ = tx.send(out.into_iter().take(400).map(|x| x.1).collect());
     });
@@ -394,7 +394,7 @@ pub(super) fn creo_check(ui: &mut egui::Ui, value: &mut bool, label: &str) -> bo
     let w = ui.fonts(|fo| fo.layout_no_wrap(label.to_string(), font.clone(), TEXT).size().x);
     let (r, resp) = ui.allocate_exact_size(vec2(w + 34.0, 24.0), Sense::click());
     let b = Rect::from_center_size(pos2(r.left() + 10.0, r.center().y), vec2(15.0, 15.0));
-    check_box(ui.painter(), b, *value);
+    check_box_t(ui.painter(), b, super::anim::toggle(ui.ctx(), resp.id.with(label), *value));
     ui.painter().text(pos2(r.left() + 30.0, r.center().y), Align2::LEFT_CENTER, label, font, TEXT);
     if resp.clicked() {
         *value = !*value;
@@ -403,14 +403,14 @@ pub(super) fn creo_check(ui: &mut egui::Ui, value: &mut bool, label: &str) -> bo
 }
 
 pub(super) fn check_box(p: &egui::Painter, b: Rect, on: bool) {
+    check_box_t(p, b, if on { 1.0 } else { 0.0 });
+}
+
+/// `check_box` with its tick drawn up to `t` (0 … 1).
+pub(super) fn check_box_t(p: &egui::Painter, b: Rect, t: f32) {
     p.rect_filled(b, 1.0, Color32::WHITE);
     p.rect_stroke(b, 1.0, Stroke::new(1.0_f32, Color32::from_rgb(90, 96, 104)), egui::StrokeKind::Inside);
-    if on {
-        p.add(egui::Shape::line(
-            vec![b.left_center() + vec2(3.0, 0.0), b.center_bottom() + vec2(-1.0, -3.5), b.right_top() + vec2(-3.0, 3.0)],
-            Stroke::new(1.8_f32, Color32::from_rgb(40, 44, 50)),
-        ));
-    }
+    super::anim::tick(p, b, t, Color32::from_rgb(40, 44, 50));
 }
 
 /// Creo's titled group box (a frame with its caption set into the top border).
@@ -512,46 +512,6 @@ pub fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Title bar of SolidWork's dialogs, drawn here (instead of egui's) so the close × can turn red,
-/// get a red outline and grow while the pointer is on it. Returns true when × was clicked.
-pub fn dialog_header(ui: &mut egui::Ui, title: &str) -> bool {
-    const BAR: f32 = 30.0;
-    let m = ui.style().spacing.window_margin;
-    let inner = ui.max_rect();
-    let top = inner.top() - m.top as f32;
-    let bar = Rect::from_min_max(pos2(inner.left() - m.left as f32, top), pos2(inner.right() + m.right as f32, top + BAR));
-    let p = ui.ctx().layer_painter(ui.layer_id());
-    let cr = ui.visuals().window_corner_radius;
-    p.rect_filled(bar, egui::CornerRadius { nw: cr.nw, ne: cr.ne, sw: 0, se: 0 }, Color32::from_rgb(228, 240, 252));
-    p.line_segment([bar.left_bottom(), bar.right_bottom()], Stroke::new(1.0_f32, Color32::from_rgb(170, 178, 188)));
-    p.text(bar.center(), Align2::CENTER_CENTER, title, FontId::proportional(15.0), TEXT);
-    let c = pos2(bar.right() - 20.0, bar.center().y);
-    let resp = ui.interact(Rect::from_center_size(c, vec2(28.0, 26.0)), ui.id().with("dialog_close"), Sense::click()).on_hover_text("Schließen");
-    // FREO_DEMO_CLOSE_HOVER shows the hover look in demo screenshots
-    let hovered = resp.hovered() || std::env::var_os("FREO_DEMO_CLOSE_HOVER").is_some();
-    let t = ui.ctx().animate_bool_with_time(resp.id, hovered, 0.12);
-    let red = Color32::from_rgb(214, 48, 40);
-    let lerp = |a: Color32, b: Color32| {
-        Color32::from_rgb(
-            (a.r() as f32 + (b.r() as f32 - a.r() as f32) * t) as u8,
-            (a.g() as f32 + (b.g() as f32 - a.g() as f32) * t) as u8,
-            (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t) as u8,
-        )
-    };
-    let half = 4.5 + 1.8 * t;
-    if t > 0.01 {
-        let r = Rect::from_center_size(c, vec2(2.0 * half + 9.0, 2.0 * half + 9.0));
-        p.rect(r, 3.0, Color32::from_rgba_unmultiplied(214, 48, 40, (28.0 * t) as u8), Stroke::new(1.4_f32, red.gamma_multiply(t)), egui::StrokeKind::Inside);
-    }
-    let st = Stroke::new(1.3 + 0.5 * t, lerp(Color32::from_rgb(70, 74, 80), red));
-    p.line_segment([c + vec2(-half, -half), c + vec2(half, half)], st);
-    p.line_segment([c + vec2(-half, half), c + vec2(half, -half)], st);
-    let tw = ui.fonts(|f| f.layout_no_wrap(title.to_string(), FontId::proportional(15.0), TEXT).size().x);
-    ui.set_min_width(tw + 80.0);
-    ui.add_space((BAR - m.top as f32 + 4.0).max(0.0));
-    resp.clicked()
-}
-
 /// Opens a file or folder with the program the system uses for it.
 pub fn open_path(p: &Path) {
     #[cfg(target_os = "macos")]
@@ -602,6 +562,7 @@ pub enum SaveKind {
     Part,
     Assembly,
     Drawing,
+    Format,
 }
 
 /// What SolidWork's explorer dialog is choosing a path for.
@@ -617,10 +578,33 @@ pub enum BrowsePurpose {
     Trail,
     /// Serververwaltung ▸ Hinzufügen ▸ Ordner
     ServerFolder,
+    /// Any other file or folder a command asks for (`App::pick`); what follows waits in `UiState::pick_then`.
+    Pick(PickSpec),
+}
+
+/// Öffnen, Speichern or Ordner wählen for a command, in SolidWork's explorer instead of a macOS panel.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PickSpec {
+    pub mode: PickMode,
+    pub title: String,
+    /// shown as "Typ:" (e.g. "STL (.stl)")
+    pub label: String,
+    /// accepted extensions without the dot; empty: any file
+    pub exts: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickMode {
+    Open,
+    Save,
+    Folder,
 }
 
 impl BrowsePurpose {
-    fn title(&self) -> &'static str {
+    fn title(&self) -> String {
+        if let BrowsePurpose::Pick(s) = self {
+            return s.title.clone();
+        }
         match self {
             BrowsePurpose::WorkDir => "Arbeitsverzeichnis auswählen",
             BrowsePurpose::SaveAs(_) => "Speichern unter",
@@ -630,25 +614,29 @@ impl BrowsePurpose {
             BrowsePurpose::DrawingExport(_) => "Zeichnung exportieren",
             BrowsePurpose::Trail => "Traildatei abspielen",
             BrowsePurpose::ServerFolder => "Freigegebenen Ordner wählen",
+            BrowsePurpose::Pick(_) => unreachable!(),
         }
+        .to_string()
     }
     pub fn folders_only(&self) -> bool {
-        matches!(self, BrowsePurpose::WorkDir | BrowsePurpose::ServerFolder)
+        matches!(self, BrowsePurpose::WorkDir | BrowsePurpose::ServerFolder | BrowsePurpose::Pick(PickSpec { mode: PickMode::Folder, .. }))
     }
     pub fn saving(&self) -> bool {
-        matches!(self, BrowsePurpose::SaveAs(_) | BrowsePurpose::BomCsv(_) | BrowsePurpose::DrawingExport(_))
+        matches!(self, BrowsePurpose::SaveAs(_) | BrowsePurpose::BomCsv(_) | BrowsePurpose::DrawingExport(_) | BrowsePurpose::Pick(PickSpec { mode: PickMode::Save, .. }))
     }
     pub fn exts(&self) -> Vec<String> {
         match self {
             BrowsePurpose::WorkDir | BrowsePurpose::ServerFolder => vec![],
             BrowsePurpose::Trail => vec!["txt".into()],
-            BrowsePurpose::SaveAs(SaveKind::Part) => vec!["pfprt".into()],
-            BrowsePurpose::SaveAs(SaveKind::Assembly) => vec!["pfasm".into()],
-            BrowsePurpose::SaveAs(SaveKind::Drawing) => vec!["pfdrw".into()],
-            BrowsePurpose::Assemble => ["pfprt", "json", "step", "stp", "p21", "stl", "obj"].map(String::from).to_vec(),
-            BrowsePurpose::DrawingModel => vec!["pfprt".into(), "pfasm".into()],
+            BrowsePurpose::SaveAs(SaveKind::Part) => vec!["swprt".into()],
+            BrowsePurpose::SaveAs(SaveKind::Assembly) => vec!["swasm".into()],
+            BrowsePurpose::SaveAs(SaveKind::Drawing) => vec!["swdrw".into()],
+            BrowsePurpose::SaveAs(SaveKind::Format) => vec!["swfrm".into()],
+            BrowsePurpose::Assemble => ["swprt", "pfprt", "json", "step", "stp", "p21", "stl", "obj"].map(String::from).to_vec(),
+            BrowsePurpose::DrawingModel => ["swprt", "swasm", "pfprt", "pfasm"].map(String::from).to_vec(),
             BrowsePurpose::BomCsv(_) => vec!["csv".into()],
             BrowsePurpose::DrawingExport(k) => vec![k.clone()],
+            BrowsePurpose::Pick(s) => s.exts.clone(),
         }
     }
     fn type_label(&self) -> String {
@@ -656,12 +644,14 @@ impl BrowsePurpose {
             BrowsePurpose::WorkDir | BrowsePurpose::ServerFolder => "Ordner".into(),
             BrowsePurpose::Trail => "Traildatei (.txt)".into(),
             BrowsePurpose::Assemble => "Teil (SolidWork, STEP, STL, OBJ)".into(),
-            BrowsePurpose::SaveAs(SaveKind::Part) => "SolidWork-Teil (.pfprt)".into(),
-            BrowsePurpose::SaveAs(SaveKind::Assembly) => "SolidWork-Baugruppe (.pfasm)".into(),
-            BrowsePurpose::SaveAs(SaveKind::Drawing) => "SolidWork-Zeichnung (.pfdrw)".into(),
-            BrowsePurpose::DrawingModel => "SolidWork-Modelle (.pfprt, .pfasm)".into(),
+            BrowsePurpose::SaveAs(SaveKind::Part) => "SolidWork-Teil (.swprt)".into(),
+            BrowsePurpose::SaveAs(SaveKind::Assembly) => "SolidWork-Baugruppe (.swasm)".into(),
+            BrowsePurpose::SaveAs(SaveKind::Drawing) => "SolidWork-Zeichnung (.swdrw)".into(),
+            BrowsePurpose::SaveAs(SaveKind::Format) => "SolidWork-Format (.swfrm)".into(),
+            BrowsePurpose::DrawingModel => "SolidWork-Modelle (.swprt, .swasm)".into(),
             BrowsePurpose::BomCsv(_) => "CSV (.csv)".into(),
             BrowsePurpose::DrawingExport(k) => format!("{} (.{})", k.to_uppercase(), k),
+            BrowsePurpose::Pick(s) => s.label.clone(),
         }
     }
     fn ok_label(&self) -> &'static str {
@@ -670,6 +660,8 @@ impl BrowsePurpose {
             BrowsePurpose::Trail => "Abspielen",
             BrowsePurpose::Assemble => "Zusammenbauen",
             BrowsePurpose::DrawingModel => "Öffnen",
+            BrowsePurpose::Pick(PickSpec { mode: PickMode::Open, .. }) => "Öffnen",
+            BrowsePurpose::Pick(PickSpec { mode: PickMode::Folder, .. }) => "Auswählen",
             _ => "Speichern",
         }
     }
@@ -706,6 +698,10 @@ impl FileBrowser {
 
 #[derive(Default)]
 pub struct UiState {
+    /// What runs with the path chosen in a `BrowsePurpose::Pick` explorer (`App::pick`).
+    pub pick_then: Option<Box<dyn FnOnce(&mut super::App, PathBuf)>>,
+    /// (menu command, text) of a file read for `App::load_text`, until that command takes it.
+    pub loaded_text: Option<(String, String)>,
     /// Startseite: no model open, like Creo right after start.
     pub home: bool,
     pub ribbon_min: bool,
@@ -742,6 +738,8 @@ pub struct UiState {
     pub browser: Option<FileBrowser>,
     /// the chosen Arbeitsverzeichnis is used again at the next start
     pub keep_work_dir: bool,
+    /// the app theme SolidWork starts with
+    pub theme_std: super::themes::Theme,
     pub fs_action: Option<FsAction>,
     pub fs: FsCtx,
     /// entry selected in the navigator's folder browser
@@ -755,6 +753,8 @@ pub struct UiState {
     pub mini_ui: super::minibar::MiniUi,
     /// Unterdrücken dialog while open
     pub suppress: Option<super::minibar::SuppressDlg>,
+    /// Referenzen ersetzen dialog while open
+    pub replace_refs: Option<super::minibar::ReplaceRefsDlg>,
     /// Startseite: session, servers, display and colour dialogs, trail files, quick access
     pub hm: super::home::HomeUi,
     /// Flexible Modellierung: Geometrieregel dialog
@@ -807,7 +807,7 @@ impl App {
             let last = self.recent.first().cloned();
             if large(ui, Icon::LastSession, "Letzte Sitzung\nöffnen", last.is_some(), false).on_hover_text("Die zuletzt geöffnete Datei wieder öffnen").clicked() {
                 if let Some(p) = last {
-                    self.load(p);
+                    self.open_file(p);
                 }
             }
             if large(ui, Icon::WorkDir, "Arbeitsverzeichnis\nauswählen", true, false).clicked() {
@@ -884,7 +884,17 @@ impl App {
     }
 
     /// Opens SolidWork's explorer in `dir` for `purpose` (`name` pre-fills the file name).
+    /// Asks for a file or folder in SolidWork's explorer, then runs `then` with it (nothing on Abbrechen).
+    /// `exts` without dots (empty: any file); `dir` None: the folder last used; `name`: proposed file name.
+    pub fn pick(&mut self, mode: PickMode, title: &str, label: &str, exts: &[&str], dir: Option<PathBuf>, name: &str, then: impl FnOnce(&mut super::App, PathBuf) + 'static) {
+        let dir = dir.filter(|d| d.is_dir()).unwrap_or_else(|| if self.browser_dir.is_dir() { self.browser_dir.clone() } else { self.work_dir.clone() });
+        let spec = PickSpec { mode, title: title.to_string(), label: label.to_string(), exts: exts.iter().map(|e| e.trim_start_matches('.').to_lowercase()).collect() };
+        self.browse(BrowsePurpose::Pick(spec), dir, name);
+        self.creo.pick_then = Some(Box::new(then));
+    }
+
     pub fn browse(&mut self, purpose: BrowsePurpose, dir: PathBuf, name: &str) {
+        self.creo.pick_then = None;
         let dir = if dir.is_dir() { dir } else { home_dir() };
         let keep_at_start = self.creo.keep_work_dir;
         self.creo.browser = Some(FileBrowser { purpose, dir, selected: None, name: name.to_string(), history: vec![], search: String::new(), keep_at_start, focus_name: true });
@@ -901,6 +911,11 @@ impl App {
                 self.trail(format!("workdir {}", path.display()));
             }
             BrowsePurpose::Trail => self.start_trail(path),
+            BrowsePurpose::Pick(_) => {
+                if let Some(then) = self.creo.pick_then.take() {
+                    then(self, path);
+                }
+            }
             BrowsePurpose::ServerFolder => {
                 let d = self.creo.hm.server_dlg.get_or_insert_with(Default::default);
                 d.adding = true;
@@ -909,18 +924,14 @@ impl App {
                 }
                 d.addr = path.display().to_string();
             }
-            BrowsePurpose::SaveAs(SaveKind::Part) => self.save_part_to(path),
-            BrowsePurpose::SaveAs(SaveKind::Assembly) => self.asm_save_to(path),
-            BrowsePurpose::SaveAs(SaveKind::Drawing) => self.save_drawing_to(path),
+            BrowsePurpose::SaveAs(kind) => self.save_to(kind, path),
             BrowsePurpose::Assemble => {
                 if self.in_asm() && !self.placing() {
                     self.assemble_path(path);
                 }
             }
             BrowsePurpose::DrawingModel => {
-                if self.confirm_discard() {
-                    self.load(path);
-                }
+                self.discard_then(|app| app.load(path));
             }
             BrowsePurpose::BomCsv(csv) => match std::fs::write(&path, csv) {
                 Ok(_) => self.say(format!("Stückliste exportiert nach {}.", path.display()), MsgKind::Success),
@@ -940,213 +951,197 @@ impl App {
         let exts = d.purpose.exts();
         let max_h = (ctx.screen_rect().height() - 200.0).clamp(240.0, 380.0);
         let title = d.purpose.title();
-        egui::Window::new(title)
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
-            .fixed_size([900.0, max_h + 150.0])
-            .order(egui::Order::Foreground)
-            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .show(ctx, |ui| {
-                if dialog_header(ui, title) {
-                    x_open = false;
+        let title = title.as_str();
+        x_open &= dlgkit::Dlg::new("file_browser", title).top().width(900.0).show(ctx, |ui| {
+            // address bar
+            ui.horizontal(|ui| {
+                if super::ribbon::icon_button(ui, Icon::Undo, "Zurück", !d.history.is_empty(), false, 14.0).clicked() {
+                    if let Some(b) = d.history.pop() {
+                        d.dir = b;
+                        d.selected = None;
+                    }
                 }
-                // address bar
-                ui.horizontal(|ui| {
-                    if super::ribbon::icon_button(ui, Icon::Undo, "Zurück", !d.history.is_empty(), false, 14.0).clicked() {
-                        if let Some(b) = d.history.pop() {
-                            d.dir = b;
-                            d.selected = None;
-                        }
+                if super::ribbon::icon_button(ui, Icon::Up, "Übergeordneter Ordner", d.dir.parent().is_some(), false, 14.0).clicked() {
+                    if let Some(p) = d.dir.parent().map(Path::to_path_buf) {
+                        d.history.push(d.dir.clone());
+                        d.dir = p;
+                        d.selected = None;
                     }
-                    if super::ribbon::icon_button(ui, Icon::Up, "Übergeordneter Ordner", d.dir.parent().is_some(), false, 14.0).clicked() {
-                        if let Some(p) = d.dir.parent().map(Path::to_path_buf) {
-                            d.history.push(d.dir.clone());
-                            d.dir = p;
-                            d.selected = None;
-                        }
-                    }
-                    egui::Frame::NONE.fill(Color32::WHITE).stroke(Stroke::new(1.0_f32, BORDER)).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
-                        ui.set_width((ui.available_width() - 190.0).max(200.0));
-                        egui::ScrollArea::horizontal()
-                            .id_salt("browse_crumbs")
-                            .stick_to_right(true)
-                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 2.0;
-                                    let comps: Vec<PathBuf> = d.dir.ancestors().map(Path::to_path_buf).collect::<Vec<_>>().into_iter().rev().collect();
-                                    for c in &comps {
-                                        let n = c.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Macintosh HD".into());
-                                        if ui.add(egui::Button::new(RichText::new(n).size(12.5)).frame(false)).clicked() {
-                                            d.history.push(d.dir.clone());
-                                            d.dir = c.clone();
-                                            d.selected = None;
-                                        }
-                                        ui.label(RichText::new("▸").size(10.0).color(LABEL));
+                }
+                egui::Frame::NONE.fill(Color32::WHITE).stroke(Stroke::new(1.0_f32, BORDER)).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
+                    ui.set_width((ui.available_width() - 190.0).max(200.0));
+                    egui::ScrollArea::horizontal()
+                        .id_salt("browse_crumbs")
+                        .stick_to_right(true)
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                let comps: Vec<PathBuf> = d.dir.ancestors().map(Path::to_path_buf).collect::<Vec<_>>().into_iter().rev().collect();
+                                for c in &comps {
+                                    let n = c.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Macintosh HD".into());
+                                    if ui.add(egui::Button::new(RichText::new(n).size(12.5)).frame(false)).clicked() {
+                                        d.history.push(d.dir.clone());
+                                        d.dir = c.clone();
+                                        d.selected = None;
                                     }
-                                })
-                            });
-                    });
-                    ui.add(egui::TextEdit::singleline(&mut d.search).hint_text("Suchen...").desired_width(170.0));
-                });
-                ui.horizontal(|ui| {
-                    ui.menu_button("Organisieren ▾", |ui| {
-                        fs_menu(ui, &d.dir, d.selected.as_deref(), &fx, &mut fs_act);
-                    });
-                    if ui.button("Neuer Ordner").clicked() {
-                        fs_act = Some(FsAction::NewFolder(d.dir.clone()));
-                    }
-                });
-                ui.separator();
-                ui.horizontal_top(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(200.0);
-                        ui.set_min_height(max_h);
-                        ui.label(RichText::new("▾  Gemeinsame Ordner").strong().size(13.0));
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        for (icon, label, path) in &folders {
-                            let (r, _) = Self::paint_row(ui, 1, *icon, label, if path.is_some() { TEXT } else { DIM_TEXT }, false, path.as_ref() == Some(&d.dir), None);
-                            if r.clicked() {
-                                if let Some(p) = path {
-                                    d.history.push(d.dir.clone());
-                                    d.dir = p.clone();
-                                    d.selected = None;
+                                    ui.label(RichText::new("▸").size(10.0).color(LABEL));
                                 }
+                            })
+                        });
+                });
+                ui.add(dlgkit::edit(&mut d.search).hint_text("Suchen...").desired_width(170.0));
+            });
+            ui.horizontal(|ui| {
+                ui.menu_button("Organisieren ▾", |ui| {
+                    fs_menu(ui, &d.dir, d.selected.as_deref(), &fx, &mut fs_act);
+                });
+                if ui.button("Neuer Ordner").clicked() {
+                    fs_act = Some(FsAction::NewFolder(d.dir.clone()));
+                }
+            });
+            ui.separator();
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(200.0);
+                    ui.set_min_height(max_h);
+                    ui.label(RichText::new("▾  Gemeinsame Ordner").strong().size(13.0));
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for (icon, label, path) in &folders {
+                        let (r, _) = Self::paint_row(ui, 1, *icon, label, if path.is_some() { TEXT } else { DIM_TEXT }, false, path.as_ref() == Some(&d.dir), None);
+                        if r.clicked() {
+                            if let Some(p) = path {
+                                d.history.push(d.dir.clone());
+                                d.dir = p.clone();
+                                d.selected = None;
                             }
                         }
-                    });
-                    ui.add_space(6.0);
-                    egui::Frame::NONE.fill(Color32::from_rgb(245, 250, 253)).stroke(Stroke::new(1.0_f32, BORDER)).show(ui, |ui| {
-                        ui.set_min_size(vec2(ui.available_width(), max_h));
-                        let q = d.search.to_lowercase();
-                        let mut entries: Vec<(String, bool, PathBuf)> = super::fscache::entries(&d.dir).iter().filter(|(n, dir, _)| {
-                                        !n.starts_with('.')
-                                            && (q.is_empty() || n.to_lowercase().contains(&q))
-                                            && (*dir || d.purpose.folders_only() || exts.iter().any(|e| n.to_lowercase().ends_with(&format!(".{}", e))))
-                                    }).cloned().collect();
-                        entries.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.to_lowercase().cmp(&b.0.to_lowercase())));
-                        egui::ScrollArea::vertical().id_salt("browse_list").auto_shrink([false, false]).max_height(max_h).show(ui, |ui| {
-                            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                                ui.spacing_mut().item_spacing.y = 0.0;
-                                if entries.is_empty() {
-                                    ui.label(
-                                        RichText::new(if d.purpose.folders_only() {
-                                            "  Keine Unterordner – OK wählt diesen Ordner."
-                                        } else {
-                                            "  Keine passenden Dateien in diesem Ordner"
-                                        })
-                                        .color(LABEL),
-                                    );
-                                }
-                                for (name, is_dir, path) in entries {
-                                    // in the folder picker files are only shown for orientation
-                                    let dim = d.purpose.folders_only() && !is_dir;
-                                    let icon = if is_dir {
-                                        Icon::FolderItem
-                                    } else if name.to_lowercase().ends_with(".prti") {
-                                        Icon::Idea
-                                    } else if name.ends_with(".pfasm") {
-                                        Icon::Assembly
-                                    } else if name.ends_with(".pfdrw") {
-                                        Icon::Drawing
-                                    } else if name.ends_with(".pfprt") {
-                                        Icon::Part
-                                    } else {
-                                        Icon::FileItem
-                                    };
-                                    let (r, _) = Self::paint_row(ui, 0, icon, &name, if dim { DIM_TEXT } else { TEXT }, false, d.selected.as_ref() == Some(&path), None);
-                                    if (r.clicked() || r.secondary_clicked()) && !dim {
-                                        d.selected = Some(path.clone());
-                                        if !is_dir {
-                                            d.name = name.clone();
-                                        }
-                                    }
-                                    if r.double_clicked() {
-                                        if is_dir {
-                                            d.history.push(d.dir.clone());
-                                            d.dir = path.clone();
-                                            d.selected = None;
-                                        } else if !dim && !d.purpose.saving() {
-                                            finish = Some(path.clone());
-                                        }
-                                    }
-                                    r.context_menu(|ui| fs_menu(ui, &d.dir, Some(&path), &fx, &mut fs_act));
-                                }
-                                let h = ui.available_height();
-                                let bg = ui.allocate_response(vec2(ui.available_width(), if h.is_finite() { h.clamp(40.0, 2000.0) } else { 120.0 }), Sense::click());
-                                super::ui::no_hand(ui.ctx(), bg.id);
-                                if bg.clicked() {
-                                    d.selected = None;
-                                }
-                                bg.context_menu(|ui| fs_menu(ui, &d.dir, None, &fx, &mut fs_act));
-                            });
-                        });
-                    });
+                    }
                 });
                 ui.add_space(6.0);
-                if d.purpose.folders_only() {
-                    let t = d.target().unwrap_or_default();
-                    ui.horizontal(|ui| {
-                        ui.label("Ordner:");
-                        ui.label(RichText::new(t.display().to_string()).strong());
-                    });
-                    ui.checkbox(&mut d.keep_at_start, "Auch beim nächsten Start von SolidWork verwenden");
-                } else {
-                    ui.horizontal(|ui| {
-                        ui.label("Dateiname:");
-                        let out = egui::TextEdit::singleline(&mut d.name).desired_width(320.0).show(ui);
-                        let r = out.response;
-                        if d.focus_name && d.purpose.saving() {
-                            // the proposed name is selected, so typing a new one replaces it
-                            if !r.has_focus() {
-                                r.request_focus();
+                egui::Frame::NONE.fill(Color32::from_rgb(245, 250, 253)).stroke(Stroke::new(1.0_f32, BORDER)).show(ui, |ui| {
+                    ui.set_min_size(vec2(ui.available_width(), max_h));
+                    let q = d.search.to_lowercase();
+                    let mut entries: Vec<(String, bool, PathBuf)> = super::fscache::entries(&d.dir).iter().filter(|(n, dir, _)| {
+                                    !n.starts_with('.')
+                                        && (q.is_empty() || n.to_lowercase().contains(&q))
+                                        && (*dir || d.purpose.folders_only() || exts.is_empty() || exts.iter().any(|e| n.to_lowercase().ends_with(&format!(".{}", e))))
+                                }).cloned().collect();
+                    entries.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+                    egui::ScrollArea::vertical().id_salt("browse_list").auto_shrink([false, false]).max_height(max_h).show(ui, |ui| {
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            if entries.is_empty() {
+                                ui.label(
+                                    RichText::new(if d.purpose.folders_only() {
+                                        "  Keine Unterordner – OK wählt diesen Ordner."
+                                    } else {
+                                        "  Keine passenden Dateien in diesem Ordner"
+                                    })
+                                    .color(LABEL),
+                                );
                             }
-                            let end = d.name.chars().count();
-                            let mut st = out.state;
-                            st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(end))));
-                            st.store(ui.ctx(), r.id);
-                            d.focus_name = !r.has_focus();
-                        }
-                        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            finish = d.target();
-                        }
-                        if d.purpose.saving() {
-                            if let Some(e) = exts.first() {
-                                ui.label(RichText::new(format!(".{}", e)).color(LABEL));
+                            for (name, is_dir, path) in entries {
+                                // in the folder picker files are only shown for orientation
+                                let dim = d.purpose.folders_only() && !is_dir;
+                                let icon = if is_dir {
+                                    Icon::FolderItem
+                                } else if name.to_lowercase().ends_with(".prti") {
+                                    Icon::Idea
+                                } else if name.to_lowercase().ends_with(".swnote") {
+                                    Icon::Note3d
+                                } else if name.to_lowercase().ends_with(".swfrm") {
+                                    Icon::TitleBlock
+                                } else if crate::filetypes::is_assembly(&name) {
+                                    Icon::Assembly
+                                } else if crate::filetypes::is_drawing(&name) {
+                                    Icon::Drawing
+                                } else if crate::filetypes::is_part(&name) {
+                                    Icon::Part
+                                } else {
+                                    Icon::FileItem
+                                };
+                                let (r, _) = Self::paint_file_row(ui, 0, icon, &name, if dim { DIM_TEXT } else { TEXT }, d.selected.as_ref() == Some(&path));
+                                if (r.clicked() || r.secondary_clicked()) && !dim {
+                                    d.selected = Some(path.clone());
+                                    if !is_dir {
+                                        d.name = name.clone();
+                                    }
+                                }
+                                if r.double_clicked() {
+                                    if is_dir {
+                                        d.history.push(d.dir.clone());
+                                        d.dir = path.clone();
+                                        d.selected = None;
+                                    } else if !dim && !d.purpose.saving() {
+                                        finish = Some(path.clone());
+                                    }
+                                }
+                                r.context_menu(|ui| fs_menu(ui, &d.dir, Some(&path), &fx, &mut fs_act));
                             }
-                        }
-                        ui.add_space(12.0);
-                        ui.label("Typ:");
-                        ui.label(RichText::new(d.purpose.type_label()).color(LABEL));
-                    });
-                }
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(egui::Button::new("  Abbrechen  ").min_size(vec2(100.0, 28.0))).clicked() {
-                            keep = false;
-                        }
-                        let target = d.target().filter(|p| {
-                            if d.purpose.folders_only() {
-                                p.is_dir()
-                            } else if d.purpose.saving() {
-                                true
-                            } else {
-                                p.is_file()
+                            let h = ui.available_height();
+                            let bg = ui.allocate_response(vec2(ui.available_width(), if h.is_finite() { h.clamp(40.0, 2000.0) } else { 120.0 }), Sense::click());
+                            super::ui::no_hand(ui.ctx(), bg.id);
+                            if bg.clicked() {
+                                d.selected = None;
                             }
+                            bg.context_menu(|ui| fs_menu(ui, &d.dir, None, &fx, &mut fs_act));
                         });
-                        if ui
-                            .add_enabled(
-                                target.is_some(),
-                                egui::Button::new(RichText::new(d.purpose.ok_label()).strong()).min_size(vec2(110.0, 28.0)).fill(Color32::from_rgb(200, 232, 250)),
-                            )
-                            .clicked()
-                        {
-                            finish = target;
-                        }
                     });
                 });
             });
+            ui.add_space(6.0);
+            if d.purpose.folders_only() {
+                let t = d.target().unwrap_or_default();
+                ui.horizontal(|ui| {
+                    ui.label("Ordner:");
+                    ui.label(RichText::new(t.display().to_string()).strong());
+                });
+                dlgkit::check(ui, &mut d.keep_at_start, "Auch beim nächsten Start von SolidWork verwenden");
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label("Dateiname:");
+                    let out = dlgkit::edit(&mut d.name).desired_width(320.0).show(ui);
+                    let r = out.response;
+                    if d.focus_name && d.purpose.saving() {
+                        // the proposed name is selected, so typing a new one replaces it
+                        if !super::dlgkit::holds_keys(ui, &r) {
+                            r.request_focus();
+                        }
+                        let end = d.name.chars().count();
+                        let mut st = out.state;
+                        st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(end))));
+                        st.store(ui.ctx(), r.id);
+                        d.focus_name = !super::dlgkit::holds_keys(ui, &r);
+                    }
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        finish = d.target();
+                    }
+                    if d.purpose.saving() {
+                        if let Some(e) = exts.first() {
+                            ui.label(RichText::new(format!(".{}", e)).color(LABEL));
+                        }
+                    }
+                    ui.add_space(12.0);
+                    ui.label("Typ:");
+                    ui.label(RichText::new(d.purpose.type_label()).color(LABEL));
+                });
+            }
+            let target = d.target().filter(|p| {
+                if d.purpose.folders_only() {
+                    p.is_dir()
+                } else if d.purpose.saving() {
+                    true
+                } else {
+                    p.is_file()
+                }
+            });
+            let (go, no) = dlgkit::ok_cancel(ui, d.purpose.ok_label(), target.is_some());
+            if go {
+                finish = target;
+            }
+            keep &= !no;
+        });
         if !ctx.wants_keyboard_input() && ctx.input(|i| i.modifiers.command && (i.key_pressed(egui::Key::Backspace) || i.key_pressed(egui::Key::Delete))) {
             if let Some(p) = d.selected.clone().filter(|p| p.exists()) {
                 fs_act = Some(FsAction::Trash(p));
@@ -1157,19 +1152,26 @@ impl App {
         }
         if let Some(p) = finish {
             let exists = p.is_file() && d.purpose.saving();
-            let ok = !exists || super::ask(title, &format!("{} existiert bereits. Ersetzen?", p.display()), "Ersetzen", "Abbrechen");
-            if ok {
-                let (purpose, keep_start) = (d.purpose.clone(), d.keep_at_start);
-                if !d.purpose.folders_only() {
-                    self.browser_dir = d.dir.clone();
+            let (purpose, keep_start, dir) = (d.purpose.clone(), d.keep_at_start, d.dir.clone());
+            let file = p.clone();
+            let go = move |app: &mut App| {
+                app.creo.browser = None;
+                if !purpose.folders_only() {
+                    app.browser_dir = dir;
                 }
-                self.finish_browse(purpose, p, keep_start);
-                return;
+                app.finish_browse(purpose, p, keep_start);
+            };
+            if !exists {
+                return go(self);
             }
+            // the explorer waits behind the question
+            self.ask_replace(title, &file, go);
         }
         let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.creo.name_dialog.is_none();
         if keep && x_open && !esc {
             self.creo.browser = Some(d);
+        } else {
+            self.creo.pick_then = None;
         }
     }
 
@@ -1290,120 +1292,108 @@ impl App {
         let n = self.creo.annot.list.len();
         sel = sel.min(n - 1);
         let builtin = self.creo.annot.list[sel].builtin;
-        egui::Window::new("Anmerkungsebenen-Manager").id(egui::Id::new("annot_manager")).title_bar(false).collapsible(false).resizable(false).default_pos(pos2(420.0, 120.0)).show(
-            ctx,
-            |ui| {
-                if dialog_header(ui, "Anmerkungsebenen-Manager") {
-                    open = false;
+        open &= dlgkit::Dlg::new("annot_manager", "Anmerkungsebenen-Manager").at(pos2(420.0, 120.0)).width(460.0).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                let b = |t: &str| egui::Button::new(RichText::new(t).size(14.0)).min_size(vec2(80.0, 30.0));
+                if ui.add_enabled(self.creo.annot.active != sel, b("Einstellen")).on_hover_text("Die gewählte Ebene als aktive Anmerkungsebene festlegen").clicked() {
+                    set = true;
                 }
-                ui.set_width(460.0);
-                ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 16.0;
-                    let b = |t: &str| egui::Button::new(RichText::new(t).size(14.0)).min_size(vec2(80.0, 30.0));
-                    if ui.add_enabled(self.creo.annot.active != sel, b("Einstellen")).on_hover_text("Die gewählte Ebene als aktive Anmerkungsebene festlegen").clicked() {
-                        set = true;
+                if ui.add(b("Neu")).on_hover_text("Eine Anmerkungsebene aus der aktuellen Ansicht erzeugen").clicked() {
+                    new = true;
+                }
+                if ui.add_enabled(!builtin && edit.is_none(), b("Editieren")).on_hover_text("Die gewählte Ebene umbenennen").clicked() {
+                    edit = Some(self.creo.annot.list[sel].name.clone());
+                }
+                if ui.add_enabled(!builtin, b("Löschen")).clicked() {
+                    delete = true;
+                }
+            });
+            ui.add_space(8.0);
+            // plane list: Namen | Galeriedarstellung
+            egui::Frame::NONE.fill(Color32::WHITE).stroke(Stroke::new(1.0_f32, BORDER)).inner_margin(2.0).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let w = ui.available_width();
+                let split = w * 0.57;
+                let (head, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
+                let p = ui.painter();
+                p.line_segment([pos2(head.left() + split, head.top()), pos2(head.left() + split, head.bottom())], Stroke::new(1.0_f32, BORDER));
+                p.line_segment([head.left_bottom(), head.right_bottom()], Stroke::new(1.0_f32, BORDER));
+                p.text(pos2(head.left() + 10.0, head.center().y), Align2::LEFT_CENTER, "Namen", FontId::proportional(14.0), TEXT);
+                p.text(pos2(head.left() + split + (w - split) / 2.0, head.center().y), Align2::CENTER_CENTER, "Galeriedarstellung", FontId::proportional(14.0), TEXT);
+                for i in 0..n {
+                    let (r, resp) = ui.allocate_exact_size(vec2(w, 33.0), Sense::click());
+                    let name_r = Rect::from_min_max(r.min, pos2(r.left() + split, r.bottom())).shrink2(vec2(2.0, 1.0));
+                    let box_r = Rect::from_center_size(pos2(r.left() + split + (w - split) / 2.0, r.center().y), vec2(15.0, 15.0));
+                    let box_hit = ui.interact(box_r.expand(4.0), ui.id().with(("annot_gallery_box", i)), Sense::click());
+                    let p = ui.painter().clone();
+                    p.rect_filled(r.shrink2(vec2(2.0, 1.0)), 0.0, Color32::from_rgb(246, 243, 253));
+                    if i == sel {
+                        p.rect_filled(name_r, 0.0, Color32::from_rgb(178, 226, 250));
                     }
-                    if ui.add(b("Neu")).on_hover_text("Eine Anmerkungsebene aus der aktuellen Ansicht erzeugen").clicked() {
-                        new = true;
-                    }
-                    if ui.add_enabled(!builtin && edit.is_none(), b("Editieren")).on_hover_text("Die gewählte Ebene umbenennen").clicked() {
-                        edit = Some(self.creo.annot.list[sel].name.clone());
-                    }
-                    if ui.add_enabled(!builtin, b("Löschen")).clicked() {
-                        delete = true;
-                    }
-                });
-                ui.add_space(8.0);
-                // plane list: Namen | Galeriedarstellung
-                egui::Frame::NONE.fill(Color32::WHITE).stroke(Stroke::new(1.0_f32, BORDER)).inner_margin(2.0).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    let w = ui.available_width();
-                    let split = w * 0.57;
-                    let (head, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
-                    let p = ui.painter();
-                    p.line_segment([pos2(head.left() + split, head.top()), pos2(head.left() + split, head.bottom())], Stroke::new(1.0_f32, BORDER));
-                    p.line_segment([head.left_bottom(), head.right_bottom()], Stroke::new(1.0_f32, BORDER));
-                    p.text(pos2(head.left() + 10.0, head.center().y), Align2::LEFT_CENTER, "Namen", FontId::proportional(14.0), TEXT);
-                    p.text(pos2(head.left() + split + (w - split) / 2.0, head.center().y), Align2::CENTER_CENTER, "Galeriedarstellung", FontId::proportional(14.0), TEXT);
-                    for i in 0..n {
-                        let (r, resp) = ui.allocate_exact_size(vec2(w, 33.0), Sense::click());
-                        let name_r = Rect::from_min_max(r.min, pos2(r.left() + split, r.bottom())).shrink2(vec2(2.0, 1.0));
-                        let box_r = Rect::from_center_size(pos2(r.left() + split + (w - split) / 2.0, r.center().y), vec2(15.0, 15.0));
-                        let box_hit = ui.interact(box_r.expand(4.0), ui.id().with(("annot_gallery_box", i)), Sense::click());
-                        let p = ui.painter().clone();
-                        p.rect_filled(r.shrink2(vec2(2.0, 1.0)), 0.0, Color32::from_rgb(246, 243, 253));
-                        if i == sel {
-                            p.rect_filled(name_r, 0.0, Color32::from_rgb(178, 226, 250));
-                        }
-                        p.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0_f32, Color32::from_rgb(232, 230, 238)));
-                        p.line_segment([pos2(r.left() + split, r.top()), pos2(r.left() + split, r.bottom())], Stroke::new(1.0_f32, Color32::from_rgb(232, 230, 238)));
-                        let (pname, on) = (self.creo.annot.list[i].name.clone(), self.creo.annot.list[i].gallery);
-                        if i == sel && edit.is_some() {
-                            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(name_r.shrink2(vec2(4.0, 3.0))));
-                            let te = child.add(egui::TextEdit::singleline(edit.as_mut().unwrap()).desired_width(name_r.width() - 10.0));
-                            te.request_focus();
-                            if te.lost_focus() {
-                                if ui.input(|inp| inp.key_pressed(egui::Key::Escape)) {
-                                    edit = None;
-                                } else {
-                                    let v = edit.take().unwrap().trim().to_uppercase();
-                                    if !v.is_empty() && !self.creo.annot.list.iter().enumerate().any(|(k, o)| k != i && o.name == v) {
-                                        self.creo.annot.list[i].name = v;
-                                    } else if !v.is_empty() {
-                                        self.say(format!("Eine Anmerkungsebene namens {} gibt es schon.", v), MsgKind::Warning);
-                                    }
+                    p.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0_f32, Color32::from_rgb(232, 230, 238)));
+                    p.line_segment([pos2(r.left() + split, r.top()), pos2(r.left() + split, r.bottom())], Stroke::new(1.0_f32, Color32::from_rgb(232, 230, 238)));
+                    let (pname, on) = (self.creo.annot.list[i].name.clone(), self.creo.annot.list[i].gallery);
+                    if i == sel && edit.is_some() {
+                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(name_r.shrink2(vec2(4.0, 3.0))));
+                        let te = child.add(egui::TextEdit::singleline(edit.as_mut().unwrap()).desired_width(name_r.width() - 10.0));
+                        te.request_focus();
+                        if te.lost_focus() {
+                            if ui.input(|inp| inp.key_pressed(egui::Key::Escape)) {
+                                edit = None;
+                            } else {
+                                let v = edit.take().unwrap().trim().to_uppercase();
+                                if !v.is_empty() && !self.creo.annot.list.iter().enumerate().any(|(k, o)| k != i && o.name == v) {
+                                    self.creo.annot.list[i].name = v;
+                                } else if !v.is_empty() {
+                                    self.say(format!("Eine Anmerkungsebene namens {} gibt es schon.", v), MsgKind::Warning);
                                 }
                             }
-                        } else {
-                            let font = FontId::proportional(14.5);
-                            p.text(pos2(name_r.left() + 6.0, r.center().y), Align2::LEFT_CENTER, &pname, font, if i == self.creo.annot.active { Color32::BLACK } else { TEXT });
                         }
-                        check_box(&p, box_r, on);
-                        if box_hit.clicked() {
-                            self.creo.annot.list[i].gallery = !on;
-                        } else if resp.clicked() && !(i == sel && edit.is_some()) {
-                            if i != sel {
-                                edit = None;
-                            }
-                            sel = i;
-                        }
-                        if resp.double_clicked() {
-                            set = true;
-                        }
+                    } else {
+                        let font = FontId::proportional(14.5);
+                        p.text(pos2(name_r.left() + 6.0, r.center().y), Align2::LEFT_CENTER, &pname, font, if i == self.creo.annot.active { Color32::BLACK } else { TEXT });
                     }
-                    ui.allocate_space(vec2(w, (300.0 - n as f32 * 33.0).max(20.0)));
-                });
-                ui.add_space(12.0);
-                fieldset(ui, "Modellverhalten", |ui| {
-                    creo_check(ui, &mut self.creo.annot.reorient, "Modell bei Festlegung neu orientieren");
-                });
+                    check_box(&p, box_r, on);
+                    if box_hit.clicked() {
+                        self.creo.annot.list[i].gallery = !on;
+                    } else if resp.clicked() && !(i == sel && edit.is_some()) {
+                        if i != sel {
+                            edit = None;
+                        }
+                        sel = i;
+                    }
+                    if resp.double_clicked() {
+                        set = true;
+                    }
+                }
+                ui.allocate_space(vec2(w, (300.0 - n as f32 * 33.0).max(20.0)));
+            });
+            ui.add_space(12.0);
+            fieldset(ui, "Modellverhalten", |ui| {
+                creo_check(ui, &mut self.creo.annot.reorient, "Modell bei Festlegung neu orientieren");
+            });
+            ui.add_space(10.0);
+            fieldset(ui, "Anmerkungsebenen-Raster", |ui| {
+                creo_check(ui, &mut self.creo.annot.grid, "Ebenenraster anzeigen");
                 ui.add_space(10.0);
-                fieldset(ui, "Anmerkungsebenen-Raster", |ui| {
-                    creo_check(ui, &mut self.creo.annot.grid, "Ebenenraster anzeigen");
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Rasterabstand").size(14.0));
-                        ui.add_space(14.0);
-                        let r = ui.add_enabled(self.creo.annot.grid, egui::TextEdit::singleline(&mut self.creo.annot.grid_text).desired_width(90.0).margin(vec2(8.0, 8.0)));
-                        if r.lost_focus() {
-                            match self.creo.annot.grid_text.trim().replace(',', ".").parse::<f64>() {
-                                Ok(v) if v > 0.0 => self.creo.annot.grid_step = v,
-                                _ => self.say("Der Rasterabstand muss eine positive Zahl sein.", MsgKind::Warning),
-                            }
-                            self.creo.annot.grid_text = format!("{:.6}", self.creo.annot.grid_step);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Rasterabstand").size(14.0));
+                    ui.add_space(14.0);
+                    let r = ui.add_enabled(self.creo.annot.grid, egui::TextEdit::singleline(&mut self.creo.annot.grid_text).desired_width(90.0).margin(vec2(8.0, 8.0)));
+                    if r.lost_focus() {
+                        match self.creo.annot.grid_text.trim().replace(',', ".").parse::<f64>() {
+                            Ok(v) if v > 0.0 => self.creo.annot.grid_step = v,
+                            _ => self.say("Der Rasterabstand muss eine positive Zahl sein.", MsgKind::Warning),
                         }
-                    });
-                });
-                ui.add_space(14.0);
-                ui.separator();
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(egui::Button::new(RichText::new("Schließen").size(14.0)).min_size(vec2(100.0, 30.0))).clicked() {
-                        close = true;
+                        self.creo.annot.grid_text = format!("{:.6}", self.creo.annot.grid_step);
                     }
                 });
-            },
-        );
+            });
+            if dlgkit::footer(ui, &[], &[("Schließen", true)]).is_some() {
+                close = true;
+            }
+        });
         if new {
             let used = |k: usize| self.creo.annot.list.iter().any(|p| p.name == format!("APLANE_{}", k));
             let k = (1..).find(|k| !used(*k)).unwrap();
@@ -1664,314 +1654,301 @@ impl App {
             Some(Err(_)) => d.pending = None,
             None => {}
         }
-        egui::Window::new(if d.insert { "Importieren" } else { "Datei öffnen" })
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
-            .fixed_size([920.0, max_h + 130.0])
-            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .show(ctx, |ui| {
-                if dialog_header(ui, if d.insert { "Importieren" } else { "Datei öffnen" }) {
-                    x_open = false;
+        x_open &= dlgkit::Dlg::new("file_open", if d.insert { "Importieren" } else { "Datei öffnen" }).width(920.0).show(ctx, |ui| {
+            // address bar
+            ui.horizontal(|ui| {
+                let back = d.history.last().cloned();
+                if super::ribbon::icon_button(ui, Icon::Undo, "Zurück", back.is_some(), false, 14.0).clicked() {
+                    if let Some(b) = d.history.pop() {
+                        d.dir = b;
+                    }
                 }
-                // address bar
-                ui.horizontal(|ui| {
-                    let back = d.history.last().cloned();
-                    if super::ribbon::icon_button(ui, Icon::Undo, "Zurück", back.is_some(), false, 14.0).clicked() {
-                        if let Some(b) = d.history.pop() {
-                            d.dir = b;
-                        }
+                if super::ribbon::icon_button(ui, Icon::Up, "Übergeordneter Ordner", d.dir.parent().is_some(), false, 14.0).clicked() {
+                    if let Some(p) = d.dir.parent().map(Path::to_path_buf) {
+                        d.history.push(d.dir.clone());
+                        d.dir = p;
                     }
-                    if super::ribbon::icon_button(ui, Icon::Up, "Übergeordneter Ordner", d.dir.parent().is_some(), false, 14.0).clicked() {
-                        if let Some(p) = d.dir.parent().map(Path::to_path_buf) {
-                            d.history.push(d.dir.clone());
-                            d.dir = p;
-                        }
-                    }
-                    egui::Frame::NONE.fill(Color32::WHITE).stroke(Stroke::new(1.0_f32, BORDER)).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
-                        ui.set_width((ui.available_width() - 190.0).max(200.0));
-                        egui::ScrollArea::horizontal().id_salt("crumbs").stick_to_right(true).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(
-                            ui,
-                            |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 2.0;
-                                    let comps: Vec<PathBuf> = d.dir.ancestors().map(Path::to_path_buf).collect::<Vec<_>>().into_iter().rev().collect();
-                                    for c in comps.iter().skip(comps.len().saturating_sub(5)) {
-                                        let n = c.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Macintosh HD".into());
-                                        if ui.add(egui::Button::new(RichText::new(n).size(12.5)).frame(false)).clicked() {
-                                            d.history.push(d.dir.clone());
-                                            d.dir = c.clone();
-                                        }
-                                        ui.label(RichText::new("▸").size(10.0).color(LABEL));
+                }
+                egui::Frame::NONE.fill(Color32::WHITE).stroke(Stroke::new(1.0_f32, BORDER)).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
+                    ui.set_width((ui.available_width() - 190.0).max(200.0));
+                    egui::ScrollArea::horizontal().id_salt("crumbs").stick_to_right(true).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(
+                        ui,
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                let comps: Vec<PathBuf> = d.dir.ancestors().map(Path::to_path_buf).collect::<Vec<_>>().into_iter().rev().collect();
+                                for c in comps.iter().skip(comps.len().saturating_sub(5)) {
+                                    let n = c.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Macintosh HD".into());
+                                    if ui.add(egui::Button::new(RichText::new(n).size(12.5)).frame(false)).clicked() {
+                                        d.history.push(d.dir.clone());
+                                        d.dir = c.clone();
                                     }
-                                })
-                            },
-                        );
-                    });
-                    let r = ui.add(egui::TextEdit::singleline(&mut d.search).hint_text("Suchen...").desired_width(170.0));
-                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !d.search.trim().is_empty() {
-                        start_name = Some(d.search.trim().to_string());
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.menu_button("Organisieren ▾", |ui| {
-                        fs_menu(ui, &d.dir, d.selected.as_deref(), &fx, &mut fs_act);
-                    });
-                    if ui
-                        .add(egui::Button::new(RichText::new("🔍  Modelle auf diesem Mac finden").color(Color32::from_rgb(20, 90, 190))))
-                        .on_hover_text("Findet Creo- (.prt, .asm, .drw), STEP- und SolidWork-Dateien überall auf dem Mac, auf SD-Karten und USB-Sticks")
-                        .clicked()
-                    {
-                        start_models = true;
-                    }
-                    let q = d.search.trim().to_string();
-                    if ui
-                        .add_enabled(!q.is_empty(), egui::Button::new(format!("„{}“ auf diesem Mac suchen", if q.is_empty() { "…" } else { q.as_str() })))
-                        .on_hover_text("Den Suchbegriff oben rechts überall suchen (Enter im Suchfeld)")
-                        .clicked()
-                    {
-                        start_name = Some(q.clone());
-                    }
-                    for n in ["Ansichten", "Werkzeuge"] {
-                        ui.add_enabled(false, egui::Button::new(format!("{} ▾", n)));
-                    }
-                    ui.add_enabled(false, egui::Button::new("Vorschau"));
-                });
-                ui.separator();
-                let list_h = max_h - 40.0;
-                ui.horizontal_top(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(200.0);
-                        ui.set_min_height(list_h);
-                        ui.label(RichText::new("▾  Gemeinsame Ordner").strong().size(13.0));
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        for (icon, label, path) in &folders {
-                            let active = path.as_ref() == Some(&d.dir);
-                            let (r, _) = Self::paint_row(ui, 1, *icon, label, if path.is_some() { TEXT } else { DIM_TEXT }, false, active && d.found.is_none(), None);
-                            if r.clicked() {
-                                if let Some(p) = path {
-                                    d.history.push(d.dir.clone());
-                                    d.dir = p.clone();
-                                    d.found = None;
+                                    ui.label(RichText::new("▸").size(10.0).color(LABEL));
                                 }
+                            })
+                        },
+                    );
+                });
+                let r = ui.add(dlgkit::edit(&mut d.search).hint_text("Suchen...").desired_width(170.0));
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !d.search.trim().is_empty() {
+                    start_name = Some(d.search.trim().to_string());
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.menu_button("Organisieren ▾", |ui| {
+                    fs_menu(ui, &d.dir, d.selected.as_deref(), &fx, &mut fs_act);
+                });
+                if ui
+                    .add(egui::Button::new(RichText::new("🔍  Modelle auf diesem Mac finden").color(Color32::from_rgb(20, 90, 190))))
+                    .on_hover_text("Findet Creo- (.prt, .asm, .drw), STEP- und SolidWork-Dateien überall auf dem Mac, auf SD-Karten und USB-Sticks")
+                    .clicked()
+                {
+                    start_models = true;
+                }
+                let q = d.search.trim().to_string();
+                if ui
+                    .add_enabled(!q.is_empty(), egui::Button::new(format!("„{}“ auf diesem Mac suchen", if q.is_empty() { "…" } else { q.as_str() })))
+                    .on_hover_text("Den Suchbegriff oben rechts überall suchen (Enter im Suchfeld)")
+                    .clicked()
+                {
+                    start_name = Some(q.clone());
+                }
+                for n in ["Ansichten", "Werkzeuge"] {
+                    ui.add_enabled(false, egui::Button::new(format!("{} ▾", n)));
+                }
+                ui.add_enabled(false, egui::Button::new("Vorschau"));
+            });
+            ui.separator();
+            let list_h = max_h - 40.0;
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(200.0);
+                    ui.set_min_height(list_h);
+                    ui.label(RichText::new("▾  Gemeinsame Ordner").strong().size(13.0));
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for (icon, label, path) in &folders {
+                        let active = path.as_ref() == Some(&d.dir);
+                        let (r, _) = Self::paint_row(ui, 1, *icon, label, if path.is_some() { TEXT } else { DIM_TEXT }, false, active && d.found.is_none(), None);
+                        if r.clicked() {
+                            if let Some(p) = path {
+                                d.history.push(d.dir.clone());
+                                d.dir = p.clone();
+                                d.found = None;
                             }
                         }
-                        ui.add_space(4.0);
-                        let (r, _) = Self::paint_row(
-                            ui,
-                            1,
-                            Icon::Search,
-                            "Modelle auf diesem Mac",
-                            Color32::from_rgb(30, 100, 200),
-                            false,
-                            d.found.as_ref().map(|f| f.0.starts_with("Creo")).unwrap_or(false),
-                            None,
-                        );
-                        if r.on_hover_text("Alle Creo-, STEP- und SolidWork-Dateien auf dem Mac und angeschlossenen Laufwerken finden").clicked() {
-                            start_models = true;
-                        }
-                        ui.add_space(8.0);
-                        ui.label(RichText::new("▸  Netzwerk").strong().size(13.0));
-                        ui.add_space(4.0);
-                        ui.label(RichText::new("▸  Ordnerstruktur").strong().size(13.0));
-                    });
-                    ui.add_space(6.0);
-                    egui::Frame::NONE.fill(Color32::from_rgb(245, 250, 253)).stroke(Stroke::new(1.0_f32, BORDER)).show(ui, |ui| {
-                        ui.set_min_size(vec2(ui.available_width(), list_h));
-                        if d.found.is_some() || d.pending.is_some() {
-                            egui::ScrollArea::vertical().id_salt("open_found").auto_shrink([false, false]).max_height(list_h).show(ui, |ui| {
-                                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                                    ui.horizontal(|ui| {
-                                        let (t, n) = match (&d.found, &d.pending) {
-                                            (_, Some((t, _))) => (t.clone(), None),
-                                            (Some((t, f)), None) => (t.clone(), Some(f.len())),
-                                            _ => (String::new(), None),
-                                        };
-                                        ui.label(RichText::new(format!("  {}", t)).strong());
-                                        match n {
-                                            Some(n) => {
-                                                ui.label(RichText::new(format!("– {} gefunden", n)).color(LABEL));
-                                            }
-                                            None => {
-                                                ui.spinner();
-                                                ui.label(RichText::new("Suche läuft …").color(LABEL));
-                                            }
+                    }
+                    ui.add_space(4.0);
+                    let (r, _) = Self::paint_row(
+                        ui,
+                        1,
+                        Icon::Search,
+                        "Modelle auf diesem Mac",
+                        Color32::from_rgb(30, 100, 200),
+                        false,
+                        d.found.as_ref().map(|f| f.0.starts_with("Creo")).unwrap_or(false),
+                        None,
+                    );
+                    if r.on_hover_text("Alle Creo-, STEP- und SolidWork-Dateien auf dem Mac und angeschlossenen Laufwerken finden").clicked() {
+                        start_models = true;
+                    }
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("▸  Netzwerk").strong().size(13.0));
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("▸  Ordnerstruktur").strong().size(13.0));
+                });
+                ui.add_space(6.0);
+                egui::Frame::NONE.fill(Color32::from_rgb(245, 250, 253)).stroke(Stroke::new(1.0_f32, BORDER)).show(ui, |ui| {
+                    ui.set_min_size(vec2(ui.available_width(), list_h));
+                    if d.found.is_some() || d.pending.is_some() {
+                        egui::ScrollArea::vertical().id_salt("open_found").auto_shrink([false, false]).max_height(list_h).show(ui, |ui| {
+                            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                ui.horizontal(|ui| {
+                                    let (t, n) = match (&d.found, &d.pending) {
+                                        (_, Some((t, _))) => (t.clone(), None),
+                                        (Some((t, f)), None) => (t.clone(), Some(f.len())),
+                                        _ => (String::new(), None),
+                                    };
+                                    ui.label(RichText::new(format!("  {}", t)).strong());
+                                    match n {
+                                        Some(n) => {
+                                            ui.label(RichText::new(format!("– {} gefunden", n)).color(LABEL));
                                         }
-                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            if ui.small_button("× Suche beenden").clicked() {
-                                                leave_search = true;
-                                            }
-                                        });
+                                        None => {
+                                            ui.spinner();
+                                            ui.label(RichText::new("Suche läuft …").color(LABEL));
+                                        }
+                                    }
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.small_button("× Suche beenden").clicked() {
+                                            leave_search = true;
+                                        }
                                     });
-                                    ui.separator();
-                                    ui.spacing_mut().item_spacing.y = 0.0;
-                                    if let Some((_, files)) = &d.found {
-                                        if files.is_empty() {
-                                            ui.label(RichText::new("  Nichts gefunden. Ist die SD-Karte oder der USB-Stick angeschlossen?").color(LABEL));
-                                        }
-                                        for p in files.clone() {
-                                            let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                                            let parent = p.parent().map(Path::to_path_buf).unwrap_or_default();
-                                            let ln = name.to_lowercase();
-                                            let icon = if is_creo_kind(&ln, "asm") || ln.ends_with(".pfasm") {
-                                                Icon::Assembly
-                                            } else if is_creo_kind(&ln, "drw") || ln.ends_with(".pfdrw") {
-                                                Icon::Drawing
-                                            } else if ln.ends_with(".prti") {
-                                                Icon::Idea
-                                            } else if is_neutral_file(&ln) {
-                                                Icon::GetData
-                                            } else {
-                                                Icon::Part
-                                            };
-                                            let (r, _) = Self::paint_row(ui, 0, icon, &name, TEXT, false, d.selected.as_ref() == Some(&p), None);
-                                            // where it lives, dimmed after the name
-                                            let nw = ui.fonts(|f| f.layout_no_wrap(name.clone(), FontId::proportional(12.5), TEXT).size().x);
-                                            let home = home_dir();
-                                            let shown = parent.strip_prefix(&home).map(|r| format!("~/{}", r.display())).unwrap_or_else(|_| parent.display().to_string());
-                                            ui.painter().text(pos2(r.rect.left() + 46.0 + nw, r.rect.center().y), Align2::LEFT_CENTER, shown, FontId::proportional(11.5), LABEL);
-                                            if r.clicked() || r.secondary_clicked() {
-                                                d.selected = Some(p.clone());
-                                                d.name = name.clone();
-                                            }
-                                            if r.double_clicked() {
-                                                load = Some(p.clone());
-                                            }
-                                            let r = r.on_hover_text(p.display().to_string());
-                                            r.context_menu(|ui| {
-                                                menu_spacing(ui);
-                                                if menu_entry(ui, Icon::FolderItem, "Enthaltenden Ordner öffnen", true, false).clicked() {
-                                                    goto = Some(parent.clone());
-                                                    ui.close_menu();
-                                                }
-                                                ui.separator();
-                                                fs_menu(ui, &parent, Some(&p), &fx, &mut fs_act);
-                                            });
-                                        }
-                                    }
                                 });
-                            });
-                        } else {
-                            let q = d.search.to_lowercase();
-                            let mut entries: Vec<(String, bool, PathBuf)> = super::fscache::entries(&d.dir).iter().filter(|(n, dir, _)| !n.starts_with('.') && (*dir || d.kind.accepts(n)) && (q.is_empty() || n.to_lowercase().contains(&q))).cloned().collect();
-                            entries.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.to_lowercase().cmp(&b.0.to_lowercase())));
-                            egui::ScrollArea::vertical().id_salt("open_list").auto_shrink([false, false]).max_height(list_h).show(ui, |ui| {
-                                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                                    ui.spacing_mut().item_spacing.y = 0.0;
-                                    if entries.is_empty() {
-                                        ui.label(RichText::new("  Keine passenden Dateien in diesem Ordner").color(LABEL));
+                                ui.separator();
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                if let Some((_, files)) = &d.found {
+                                    if files.is_empty() {
+                                        ui.label(RichText::new("  Nichts gefunden. Ist die SD-Karte oder der USB-Stick angeschlossen?").color(LABEL));
                                     }
-                                    for (name, is_dir, path) in entries {
+                                    for p in files.clone() {
+                                        let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                                        let parent = p.parent().map(Path::to_path_buf).unwrap_or_default();
                                         let ln = name.to_lowercase();
-                                        let icon = if is_dir {
-                                            Icon::FolderItem
-                                        } else if ln.ends_with(".pfasm") || (is_creo_file(&ln) && ln.contains(".asm")) {
+                                        let icon = if is_creo_kind(&ln, "asm") || crate::filetypes::is_assembly(&ln) {
                                             Icon::Assembly
-                                        } else if ln.ends_with(".pfdrw") || (is_creo_file(&ln) && ln.contains(".drw")) {
+                                        } else if is_creo_kind(&ln, "drw") || crate::filetypes::is_drawing(&ln) {
                                             Icon::Drawing
                                         } else if ln.ends_with(".prti") {
                                             Icon::Idea
+                                        } else if ln.ends_with(".swnote") {
+                                            Icon::Note3d
+                                        } else if ln.ends_with(".swfrm") {
+                                            Icon::TitleBlock
                                         } else if is_neutral_file(&ln) {
                                             Icon::GetData
                                         } else {
                                             Icon::Part
                                         };
-                                        let sel = d.selected.as_ref() == Some(&path);
-                                        let (r, _) = Self::paint_row(ui, 0, icon, &name, TEXT, false, sel, None);
+                                        let (r, _) = Self::paint_file_row(ui, 0, icon, &name, TEXT, d.selected.as_ref() == Some(&p));
+                                        // where it lives, dimmed after the name
+                                        let nw = ui.fonts(|f| f.layout_no_wrap(name.clone(), FontId::proportional(12.5), TEXT).size().x);
+                                        let home = home_dir();
+                                        let shown = parent.strip_prefix(&home).map(|r| format!("~/{}", r.display())).unwrap_or_else(|_| parent.display().to_string());
+                                        ui.painter().text(pos2(r.rect.left() + 46.0 + nw, r.rect.center().y), Align2::LEFT_CENTER, shown, FontId::proportional(11.5), LABEL);
                                         if r.clicked() || r.secondary_clicked() {
-                                            d.selected = Some(path.clone());
-                                            if !is_dir {
-                                                d.name = name.clone();
-                                            }
+                                            d.selected = Some(p.clone());
+                                            d.name = name.clone();
                                         }
                                         if r.double_clicked() {
-                                            if is_dir {
-                                                d.history.push(d.dir.clone());
-                                                d.dir = path.clone();
-                                                d.selected = None;
-                                            } else {
-                                                load = Some(path.clone());
-                                            }
+                                            load = Some(p.clone());
                                         }
-                                        r.context_menu(|ui| fs_menu(ui, &d.dir, Some(&path), &fx, &mut fs_act));
+                                        let r = r.on_hover_text(p.display().to_string());
+                                        r.context_menu(|ui| {
+                                            menu_spacing(ui);
+                                            if menu_entry(ui, Icon::FolderItem, "Enthaltenden Ordner öffnen", true, false).clicked() {
+                                                goto = Some(parent.clone());
+                                                ui.close_menu();
+                                            }
+                                            ui.separator();
+                                            fs_menu(ui, &parent, Some(&p), &fx, &mut fs_act);
+                                        });
                                     }
-                                    // right-click on the empty part of the list
-                                    let h = ui.available_height();
-                                    let rest = vec2(ui.available_width(), if h.is_finite() { h.clamp(40.0, 2000.0) } else { 120.0 });
-                                    let bg = ui.allocate_response(rest, Sense::click());
-                                    super::ui::no_hand(ui.ctx(), bg.id);
-                                    bg.context_menu(|ui| fs_menu(ui, &d.dir, None, &fx, &mut fs_act));
-                                });
+                                }
                             });
-                        }
-                    });
-                });
-                ui.add_space(4.0);
-                // the info line always takes its room, so selecting a file does not move the list
-                // (the second click of a double-click would land on another row)
-                let (name_shown, modified) = match &d.selected {
-                    Some(p) => (d.name.clone(), std::fs::metadata(p)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .map(|t| {
-                            let utc = t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;
-                            let secs = utc + local_offset_secs(utc);
-                            let days = secs.div_euclid(86_400);
-                            let (y, m, dd) = civil_from_days(days);
-                            let rem = secs.rem_euclid(86_400);
-                            format!("{:02}.{:02}.{} {:02}:{:02}", dd, m, y, rem / 3600, rem % 3600 / 60)
-                        })
-                        .unwrap_or_default()),
-                    None => (String::new(), String::new()),
-                };
-                ui.horizontal(|ui| {
-                    if d.selected.is_some() {
-                        ui.label(RichText::new("Dateiname:").strong());
-                        ui.label(name_shown);
-                        ui.label(RichText::new("Änderungsdatum:").strong());
-                        ui.label(modified);
+                        });
                     } else {
-                        // same height as the filled line
-                        ui.label(" ");
+                        let q = d.search.to_lowercase();
+                        let mut entries: Vec<(String, bool, PathBuf)> = super::fscache::entries(&d.dir).iter().filter(|(n, dir, _)| !n.starts_with('.') && (*dir || d.kind.accepts(n)) && (q.is_empty() || n.to_lowercase().contains(&q))).cloned().collect();
+                        entries.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+                        egui::ScrollArea::vertical().id_salt("open_list").auto_shrink([false, false]).max_height(list_h).show(ui, |ui| {
+                            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                if entries.is_empty() {
+                                    ui.label(RichText::new("  Keine passenden Dateien in diesem Ordner").color(LABEL));
+                                }
+                                for (name, is_dir, path) in entries {
+                                    let ln = name.to_lowercase();
+                                    let icon = if is_dir {
+                                        Icon::FolderItem
+                                    } else if crate::filetypes::is_assembly(&ln) || (is_creo_file(&ln) && ln.contains(".asm")) {
+                                        Icon::Assembly
+                                    } else if crate::filetypes::is_drawing(&ln) || (is_creo_file(&ln) && ln.contains(".drw")) {
+                                        Icon::Drawing
+                                    } else if ln.ends_with(".prti") {
+                                        Icon::Idea
+                                    } else if ln.ends_with(".swnote") {
+                                        Icon::Note3d
+                                    } else if ln.ends_with(".swfrm") {
+                                        Icon::TitleBlock
+                                    } else if is_neutral_file(&ln) {
+                                        Icon::GetData
+                                    } else {
+                                        Icon::Part
+                                    };
+                                    let sel = d.selected.as_ref() == Some(&path);
+                                    let (r, _) = Self::paint_file_row(ui, 0, icon, &name, TEXT, sel);
+                                    if r.clicked() || r.secondary_clicked() {
+                                        d.selected = Some(path.clone());
+                                        if !is_dir {
+                                            d.name = name.clone();
+                                        }
+                                    }
+                                    if r.double_clicked() {
+                                        if is_dir {
+                                            d.history.push(d.dir.clone());
+                                            d.dir = path.clone();
+                                            d.selected = None;
+                                        } else {
+                                            load = Some(path.clone());
+                                        }
+                                    }
+                                    r.context_menu(|ui| fs_menu(ui, &d.dir, Some(&path), &fx, &mut fs_act));
+                                }
+                                // right-click on the empty part of the list
+                                let h = ui.available_height();
+                                let rest = vec2(ui.available_width(), if h.is_finite() { h.clamp(40.0, 2000.0) } else { 120.0 });
+                                let bg = ui.allocate_response(rest, Sense::click());
+                                super::ui::no_hand(ui.ctx(), bg.id);
+                                bg.context_menu(|ui| fs_menu(ui, &d.dir, None, &fx, &mut fs_act));
+                            });
+                        });
                     }
                 });
-                ui.horizontal(|ui| {
-                    ui.label("Dateiname:");
-                    ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(280.0));
-                    ui.add_space(12.0);
-                    ui.label("Typ");
-                    egui::ComboBox::from_id_salt("open_kind").width(250.0).selected_text(d.kind.label()).show_ui(ui, |ui| {
-                        for k in OpenKind::ALL {
-                            ui.selectable_value(&mut d.kind, k, k.label());
-                        }
-                    });
-                });
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(egui::Button::new("   Abbrechen   ")).clicked() {
-                            keep = false;
-                        }
-                        let target = if d.found.is_some() {
-                            d.selected.clone()
-                        } else if d.name.is_empty() {
-                            None
-                        } else {
-                            Some(d.dir.join(&d.name))
-                        };
-                        let target = target.filter(|p| p.is_file());
-                        if ui
-                            .add_enabled(
-                                target.is_some(),
-                                egui::Button::new(RichText::new(if d.insert { "    Importieren    " } else { "      Öffnen      " }).strong())
-                                    .fill(Color32::from_rgb(200, 232, 250)),
-                            )
-                            .clicked()
-                        {
-                            load = target;
-                        }
-                    });
+            });
+            ui.add_space(4.0);
+            // the info line always takes its room, so selecting a file does not move the list
+            // (the second click of a double-click would land on another row)
+            let (name_shown, modified) = match &d.selected {
+                Some(p) => (d.name.clone(), std::fs::metadata(p)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .map(|t| {
+                        let utc = t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;
+                        let secs = utc + local_offset_secs(utc);
+                        let days = secs.div_euclid(86_400);
+                        let (y, m, dd) = civil_from_days(days);
+                        let rem = secs.rem_euclid(86_400);
+                        format!("{:02}.{:02}.{} {:02}:{:02}", dd, m, y, rem / 3600, rem % 3600 / 60)
+                    })
+                    .unwrap_or_default()),
+                None => (String::new(), String::new()),
+            };
+            ui.horizontal(|ui| {
+                if d.selected.is_some() {
+                    ui.label(RichText::new("Dateiname:").strong());
+                    ui.label(name_shown);
+                    ui.label(RichText::new("Änderungsdatum:").strong());
+                    ui.label(modified);
+                } else {
+                    // same height as the filled line
+                    ui.label(" ");
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Dateiname:");
+                ui.add(dlgkit::edit(&mut d.name).desired_width(280.0));
+                ui.add_space(12.0);
+                ui.label("Typ");
+                dlgkit::list("open_kind").width(250.0).selected_text(d.kind.label()).show_ui(ui, |ui| {
+                    for k in OpenKind::ALL {
+                        ui.selectable_value(&mut d.kind, k, k.label());
+                    }
                 });
             });
+            let target = if d.found.is_some() {
+                d.selected.clone()
+            } else if d.name.is_empty() {
+                None
+            } else {
+                Some(d.dir.join(&d.name))
+            };
+            let target = target.filter(|p| p.is_file());
+            let (go, no) = dlgkit::ok_cancel(ui, if d.insert { "Importieren" } else { "Öffnen" }, target.is_some());
+            if go {
+                load = target;
+            }
+            keep &= !no;
+        });
         if !ctx.wants_keyboard_input() && ctx.input(|i| i.modifiers.command && (i.key_pressed(egui::Key::Backspace) || i.key_pressed(egui::Key::Delete))) {
             if let Some(p) = d.selected.clone().filter(|p| p.exists()) {
                 fs_act = Some(FsAction::Trash(p));
@@ -2006,8 +1983,8 @@ impl App {
             self.browser_dir = d.dir.clone();
             if d.insert {
                 self.import_into_part(&p);
-            } else if self.confirm_discard() {
-                self.load(p);
+            } else {
+                self.open_file(p);
             }
             return;
         }
@@ -2124,12 +2101,12 @@ impl App {
                     }
                 } else {
                     let n = short(&p).to_lowercase();
-                    let ours = n.ends_with(".prti") || n.ends_with(".pfprt") || n.ends_with(".pfasm") || n.ends_with(".pfdrw") || is_neutral_file(&n) || is_creo_file(&n);
+                    let ours = n.ends_with(".prti") || crate::filetypes::is_tool_file(&n) || crate::filetypes::is_part(&n) || crate::filetypes::is_assembly(&n) || crate::filetypes::is_drawing(&n) || is_neutral_file(&n) || is_creo_file(&n);
                     if !ours {
                         open_path(&p);
-                    } else if is_creo_file(&n) || self.confirm_discard() {
+                    } else {
                         self.creo.open = None;
-                        self.load(p);
+                        self.open_file(p);
                     }
                 }
             }
@@ -2259,54 +2236,41 @@ impl App {
         let (mut keep, mut ok) = (true, false);
         let title = if nd.rename.is_some() { "Umbenennen" } else { "Neuer Ordner" };
         let mut x_open = true;
-        egui::Window::new(title).title_bar(false).collapsible(false).resizable(false).order(egui::Order::Foreground).anchor(Align2::CENTER_CENTER, vec2(0.0, -80.0)).show(
-            ctx,
-            |ui| {
-                if dialog_header(ui, title) {
-                    x_open = false;
+        x_open &= dlgkit::Dlg::new("name_dlg", title).top().width(380.0).show(ctx, |ui| {
+            ui.label(RichText::new(format!("In: {}", nd.parent.display())).size(11.5).color(LABEL));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("Name:");
+                let out = dlgkit::edit(&mut nd.name).desired_width(300.0).show(ui);
+                let r = out.response;
+                if nd.focus {
+                    // whole name selected, so typing replaces it (for a rename: the part before the extension)
+                    r.request_focus();
+                    let end = match (&nd.rename, nd.name.rfind('.')) {
+                        (Some(p), Some(i)) if p.is_file() && i > 0 => nd.name[..i].chars().count(),
+                        _ => nd.name.chars().count(),
+                    };
+                    let mut st = out.state;
+                    st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(end))));
+                    st.store(ui.ctx(), r.id);
+                    nd.focus = false;
                 }
-                ui.set_width(380.0);
-                ui.label(RichText::new(format!("In: {}", nd.parent.display())).size(11.5).color(LABEL));
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label("Name:");
-                    let out = egui::TextEdit::singleline(&mut nd.name).desired_width(300.0).show(ui);
-                    let r = out.response;
-                    if nd.focus {
-                        // whole name selected, so typing replaces it (for a rename: the part before the extension)
-                        r.request_focus();
-                        let end = match (&nd.rename, nd.name.rfind('.')) {
-                            (Some(p), Some(i)) if p.is_file() && i > 0 => nd.name[..i].chars().count(),
-                            _ => nd.name.chars().count(),
-                        };
-                        let mut st = out.state;
-                        st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(end))));
-                        st.store(ui.ctx(), r.id);
-                        nd.focus = false;
-                    }
-                    if r.changed() {
-                        nd.error = None;
-                    }
-                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        ok = true;
-                    }
-                });
-                if let Some(e) = &nd.error {
-                    ui.label(RichText::new(format!("⚠ {}", e)).color(Color32::from_rgb(200, 36, 28)).size(12.0));
+                if r.changed() {
+                    nd.error = None;
                 }
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(egui::Button::new("  Abbrechen  ").min_size(vec2(90.0, 26.0))).clicked() {
-                            keep = false;
-                        }
-                        if ui.add(egui::Button::new("OK").min_size(vec2(90.0, 26.0))).clicked() {
-                            ok = true;
-                        }
-                    });
-                });
-            },
-        );
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    ok = true;
+                }
+            });
+            if let Some(e) = &nd.error {
+                ui.label(RichText::new(format!("⚠ {}", e)).color(Color32::from_rgb(200, 36, 28)).size(12.0));
+            }
+            let (o, c) = dlgkit::ok_cancel(ui, "OK", true);
+            ok |= o;
+            if c {
+                keep = false;
+            }
+        });
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             keep = false;
         }
@@ -2352,7 +2316,7 @@ impl App {
         } else if lower.ends_with(".obj") {
             (crate::model::step_import::import_obj(&String::from_utf8_lossy(&bytes))?, "OBJ")
         } else {
-            (crate::model::step_import::import(&String::from_utf8_lossy(&bytes))?, "STEP")
+            (crate::model::step_import::import_exact(&String::from_utf8_lossy(&bytes))?, "STEP")
         };
         let faces = res
             .faces
@@ -2367,8 +2331,11 @@ impl App {
         if res.skipped > 0 {
             note.push_str(&format!(", {} Fläche(n) übersprungen", res.skipped));
         }
+        if !res.note.is_empty() {
+            note.push_str(&format!(", {}", res.note));
+        }
         let source = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-        Ok((ImportDef { source, format: fmt.into(), faces }, res.name, note))
+        Ok((ImportDef { source, format: fmt.into(), faces, body: res.body.map(std::sync::Arc::new) }, res.name, note))
     }
 
     /// Opening a STEP/STL/OBJ file: a new part holding the geometry as an import feature.
@@ -2392,9 +2359,10 @@ impl App {
                 });
                 self.undo.clear();
                 self.mark_saved();
+                self.source_file = Some(path.to_path_buf());
                 self.fit_pending = true;
                 self.say(format!("{} importiert ({}).", path.display(), note), MsgKind::Success);
-                self.add_recent(&path.to_path_buf());
+                self.add_recent(path);
                 if let Some(dir) = path.parent() {
                     self.browser_dir = dir.to_path_buf();
                 }
@@ -2463,8 +2431,7 @@ impl App {
         let mut open_step: Option<PathBuf> = None;
         let mut pick_step = false;
         let mut x_open = true;
-        egui::Window::new("Creo-Datei").title_bar(false).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, -30.0)).default_width(560.0).show(ctx, |ui| {
-            if dialog_header(ui, "Creo-Datei") { x_open = false; }
+        x_open &= dlgkit::Dlg::new("creo_file", "Creo-Datei").width(600.0).show(ctx, |ui| {
             ui.horizontal_top(|ui| {
                 if let Some(t) = &info.thumb { ui.add(egui::Image::new(t).fit_to_exact_size(vec2(180.0, 180.0))); }
                 ui.vertical(|ui| {
@@ -2484,22 +2451,18 @@ impl App {
                     ui.label("3.  Die .stp-Datei hier öffnen – Flächen, Bohrungen und Rundungen kommen exakt an.");
                 });
             });
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(egui::Button::new("  Schließen  ").min_size(vec2(100.0, 28.0))).clicked() { keep = false; }
-                    if ui.add(egui::Button::new("STEP-Datei öffnen...").min_size(vec2(150.0, 28.0))).clicked() { pick_step = true; }
-                    if let Some(sp) = &info.step {
-                        let n = sp.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                        if ui.add(egui::Button::new(RichText::new(format!("{} öffnen", n)).strong()).fill(Color32::from_rgb(200, 232, 250)).min_size(vec2(150.0, 28.0))).clicked() { open_step = Some(sp.clone()); }
-                    }
-                });
-            });
+            let ready = info.step.as_ref().and_then(|p| p.file_name()).map(|n| format!("{} öffnen", n.to_string_lossy()));
+            let mut right: Vec<(&str, bool)> = ready.iter().map(|l| (l.as_str(), true)).collect();
+            right.extend([("STEP-Datei öffnen...", true), ("Schließen", true)]);
+            match dlgkit::footer(ui, &[], &right) {
+                Some("Schließen") => keep = false,
+                Some("STEP-Datei öffnen...") => pick_step = true,
+                Some(_) => open_step = info.step.clone(),
+                None => {}
+            }
         });
         if let Some(p) = open_step {
-            if self.confirm_discard() {
-                self.load(p);
-            }
+            self.open_file(p);
             return;
         }
         if pick_step {
@@ -2531,7 +2494,7 @@ impl App {
     fn export_ext(&self, f: Option<super::export::Format>) -> &'static str {
         match f {
             Some(x) => x.ext(),
-            None => "pfprt",
+            None => "swprt",
         }
     }
 
@@ -2545,157 +2508,134 @@ impl App {
         let asm = self.in_asm();
         let max_h = (ctx.screen_rect().height() - 200.0).clamp(240.0, 330.0);
         let mut x_open = true;
-        egui::Window::new("Kopie speichern")
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
-            .fixed_size([880.0, max_h + 170.0])
-            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .show(ctx, |ui| {
-                if dialog_header(ui, "Kopie speichern") {
-                    x_open = false;
+        x_open &= dlgkit::Dlg::new("save_copy", "Kopie speichern").width(880.0).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if super::ribbon::icon_button(ui, Icon::Undo, "Zurück", !d.history.is_empty(), false, 14.0).clicked() {
+                    if let Some(b) = d.history.pop() {
+                        d.dir = b;
+                    }
                 }
-                ui.horizontal(|ui| {
-                    if super::ribbon::icon_button(ui, Icon::Undo, "Zurück", !d.history.is_empty(), false, 14.0).clicked() {
-                        if let Some(b) = d.history.pop() {
-                            d.dir = b;
-                        }
+                if super::ribbon::icon_button(ui, Icon::Up, "Übergeordneter Ordner", d.dir.parent().is_some(), false, 14.0).clicked() {
+                    if let Some(p) = d.dir.parent().map(Path::to_path_buf) {
+                        d.history.push(d.dir.clone());
+                        d.dir = p;
                     }
-                    if super::ribbon::icon_button(ui, Icon::Up, "Übergeordneter Ordner", d.dir.parent().is_some(), false, 14.0).clicked() {
-                        if let Some(p) = d.dir.parent().map(Path::to_path_buf) {
-                            d.history.push(d.dir.clone());
-                            d.dir = p;
-                        }
-                    }
-                    egui::Frame::NONE.fill(Color32::WHITE).stroke(Stroke::new(1.0_f32, BORDER)).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
-                        ui.set_width(ui.available_width() - 8.0);
-                        egui::ScrollArea::horizontal().id_salt("crumbs").stick_to_right(true).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(
-                            ui,
-                            |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 2.0;
-                                    let comps: Vec<PathBuf> = d.dir.ancestors().map(Path::to_path_buf).collect::<Vec<_>>().into_iter().rev().collect();
-                                    for c in comps.iter().skip(comps.len().saturating_sub(5)) {
-                                        let n = c.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Macintosh HD".into());
-                                        if ui.add(egui::Button::new(RichText::new(n).size(12.5)).frame(false)).clicked() {
-                                            d.history.push(d.dir.clone());
-                                            d.dir = c.clone();
-                                        }
-                                        ui.label(RichText::new("▸").size(10.0).color(LABEL));
+                }
+                egui::Frame::NONE.fill(Color32::WHITE).stroke(Stroke::new(1.0_f32, BORDER)).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
+                    ui.set_width(ui.available_width() - 8.0);
+                    egui::ScrollArea::horizontal().id_salt("crumbs").stick_to_right(true).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(
+                        ui,
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                let comps: Vec<PathBuf> = d.dir.ancestors().map(Path::to_path_buf).collect::<Vec<_>>().into_iter().rev().collect();
+                                for c in comps.iter().skip(comps.len().saturating_sub(5)) {
+                                    let n = c.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Macintosh HD".into());
+                                    if ui.add(egui::Button::new(RichText::new(n).size(12.5)).frame(false)).clicked() {
+                                        d.history.push(d.dir.clone());
+                                        d.dir = c.clone();
                                     }
-                                })
-                            },
-                        );
-                    });
-                });
-                ui.horizontal(|ui| {
-                    ui.menu_button("Organisieren ▾", |ui| {
-                        fs_menu(ui, &d.dir, d.selected.as_deref(), &fx, &mut fs_act);
-                    });
-                });
-                ui.separator();
-                let ext = self.export_ext(d.format);
-                ui.horizontal_top(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(200.0);
-                        ui.set_min_height(max_h);
-                        ui.label(RichText::new("▾  Gemeinsame Ordner").strong().size(13.0));
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        for (icon, label, path) in &folders {
-                            let (r, _) = Self::paint_row(ui, 1, *icon, label, if path.is_some() { TEXT } else { DIM_TEXT }, false, path.as_ref() == Some(&d.dir), None);
-                            if r.clicked() {
-                                if let Some(p) = path {
-                                    d.history.push(d.dir.clone());
-                                    d.dir = p.clone();
+                                    ui.label(RichText::new("▸").size(10.0).color(LABEL));
                                 }
+                            })
+                        },
+                    );
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.menu_button("Organisieren ▾", |ui| {
+                    fs_menu(ui, &d.dir, d.selected.as_deref(), &fx, &mut fs_act);
+                });
+            });
+            ui.separator();
+            let ext = self.export_ext(d.format);
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(200.0);
+                    ui.set_min_height(max_h);
+                    ui.label(RichText::new("▾  Gemeinsame Ordner").strong().size(13.0));
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for (icon, label, path) in &folders {
+                        let (r, _) = Self::paint_row(ui, 1, *icon, label, if path.is_some() { TEXT } else { DIM_TEXT }, false, path.as_ref() == Some(&d.dir), None);
+                        if r.clicked() {
+                            if let Some(p) = path {
+                                d.history.push(d.dir.clone());
+                                d.dir = p.clone();
                             }
                         }
-                    });
-                    ui.add_space(6.0);
-                    egui::Frame::NONE.fill(Color32::from_rgb(245, 250, 253)).stroke(Stroke::new(1.0_f32, BORDER)).show(ui, |ui| {
-                        ui.set_min_size(vec2(ui.available_width(), max_h));
-                        let mut entries: Vec<(String, bool, PathBuf)> = super::fscache::entries(&d.dir).iter().filter(|(n, dir, _)| !n.starts_with('.') && (*dir || n.to_lowercase().ends_with(&format!(".{}", ext)))).cloned().collect();
-                        entries.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.to_lowercase().cmp(&b.0.to_lowercase())));
-                        egui::ScrollArea::vertical().id_salt("export_list").auto_shrink([false, false]).max_height(max_h).show(ui, |ui| {
-                            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                                ui.spacing_mut().item_spacing.y = 0.0;
-                                for (name, is_dir, path) in entries {
-                                    let (r, _) =
-                                        Self::paint_row(ui, 0, if is_dir { Icon::FolderItem } else { Icon::Export }, &name, TEXT, false, d.selected.as_ref() == Some(&path), None);
-                                    if r.clicked() || r.secondary_clicked() {
-                                        d.selected = Some(path.clone());
-                                    }
-                                    if r.clicked() && !is_dir {
-                                        d.name = name.rsplit_once('.').map(|x| x.0.to_string()).unwrap_or(name.clone());
-                                    }
-                                    if r.double_clicked() && is_dir {
-                                        d.history.push(d.dir.clone());
-                                        d.dir = path.clone();
-                                        d.selected = None;
-                                    }
-                                    r.context_menu(|ui| fs_menu(ui, &d.dir, Some(&path), &fx, &mut fs_act));
-                                }
-                                let h = ui.available_height();
-                                let rest = vec2(ui.available_width(), if h.is_finite() { h.clamp(40.0, 2000.0) } else { 120.0 });
-                                let bg = ui.allocate_response(rest, Sense::click());
-                                super::ui::no_hand(ui.ctx(), bg.id);
-                                bg.context_menu(|ui| fs_menu(ui, &d.dir, None, &fx, &mut fs_act));
-                            });
-                        });
-                    });
+                    }
                 });
                 ui.add_space(6.0);
-                egui::Grid::new("export_names").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
-                    ui.label("Modellname:");
-                    ui.label(RichText::new(format!("{}.{}", self.data.name, if asm { "ASM" } else { "PRT" })).strong());
-                    ui.end_row();
-                    ui.label("Neuer Dateiname:");
-                    ui.horizontal(|ui| {
-                        let r = ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(300.0));
-                        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            go = true;
-                        }
-                        ui.label(RichText::new(format!(".{}", ext)).color(LABEL));
-                    });
-                    ui.end_row();
-                    ui.label("Typ:");
-                    ui.horizontal(|ui| {
-                        let label = |f: Option<Format>| match f {
-                            Some(x) => format!("{} (*.{})", x.name(), x.ext()),
-                            None => "SolidWork-Teil (*.pfprt)".to_string(),
-                        };
-                        egui::ComboBox::from_id_salt("export_type").width(300.0).selected_text(label(d.format)).show_ui(ui, |ui| {
-                            if !asm {
-                                ui.selectable_value(&mut d.format, None, label(None));
+                egui::Frame::NONE.fill(Color32::from_rgb(245, 250, 253)).stroke(Stroke::new(1.0_f32, BORDER)).show(ui, |ui| {
+                    ui.set_min_size(vec2(ui.available_width(), max_h));
+                    let mut entries: Vec<(String, bool, PathBuf)> = super::fscache::entries(&d.dir).iter().filter(|(n, dir, _)| !n.starts_with('.') && (*dir || n.to_lowercase().ends_with(&format!(".{}", ext)))).cloned().collect();
+                    entries.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+                    egui::ScrollArea::vertical().id_salt("export_list").auto_shrink([false, false]).max_height(max_h).show(ui, |ui| {
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            for (name, is_dir, path) in entries {
+                                let (r, _) =
+                                    Self::paint_file_row(ui, 0, if is_dir { Icon::FolderItem } else { Icon::Export }, &name, TEXT, d.selected.as_ref() == Some(&path));
+                                if r.clicked() || r.secondary_clicked() {
+                                    d.selected = Some(path.clone());
+                                }
+                                if r.clicked() && !is_dir {
+                                    d.name = name.rsplit_once('.').map(|x| x.0.to_string()).unwrap_or(name.clone());
+                                }
+                                if r.double_clicked() && is_dir {
+                                    d.history.push(d.dir.clone());
+                                    d.dir = path.clone();
+                                    d.selected = None;
+                                }
+                                r.context_menu(|ui| fs_menu(ui, &d.dir, Some(&path), &fx, &mut fs_act));
                             }
-                            for f in Format::ALL {
-                                ui.selectable_value(&mut d.format, Some(f), label(Some(f))).on_hover_text(f.hint());
-                            }
+                            let h = ui.available_height();
+                            let rest = vec2(ui.available_width(), if h.is_finite() { h.clamp(40.0, 2000.0) } else { 120.0 });
+                            let bg = ui.allocate_response(rest, Sense::click());
+                            super::ui::no_hand(ui.ctx(), bg.id);
+                            bg.context_menu(|ui| fs_menu(ui, &d.dir, None, &fx, &mut fs_act));
                         });
-                        if let Some(f) = d.format {
-                            ui.label(RichText::new(f.hint()).size(11.5).color(LABEL));
-                        }
-                    });
-                    ui.end_row();
-                });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(egui::Button::new("  Abbrechen  ").min_size(vec2(100.0, 28.0))).clicked() {
-                            keep = false;
-                        }
-                        if ui
-                            .add_enabled(
-                                !d.name.trim().is_empty(),
-                                egui::Button::new(RichText::new("OK").strong()).min_size(vec2(100.0, 28.0)).fill(Color32::from_rgb(200, 232, 250)),
-                            )
-                            .clicked()
-                        {
-                            go = true;
-                        }
                     });
                 });
             });
+            ui.add_space(6.0);
+            egui::Grid::new("export_names").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+                ui.label("Modellname:");
+                ui.label(RichText::new(format!("{}.{}", self.data.name, if asm { "ASM" } else { "PRT" })).strong());
+                ui.end_row();
+                ui.label("Neuer Dateiname:");
+                ui.horizontal(|ui| {
+                    let r = ui.add(dlgkit::edit(&mut d.name).desired_width(300.0));
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        go = true;
+                    }
+                    ui.label(RichText::new(format!(".{}", ext)).color(LABEL));
+                });
+                ui.end_row();
+                ui.label("Typ:");
+                ui.horizontal(|ui| {
+                    let label = |f: Option<Format>| match f {
+                        Some(x) => format!("{} (*.{})", x.name(), x.ext()),
+                        None => "SolidWork-Teil (*.swprt)".to_string(),
+                    };
+                    dlgkit::list("export_type").width(300.0).selected_text(label(d.format)).show_ui(ui, |ui| {
+                        if !asm {
+                            ui.selectable_value(&mut d.format, None, label(None));
+                        }
+                        for f in Format::ALL {
+                            ui.selectable_value(&mut d.format, Some(f), label(Some(f))).on_hover_text(f.hint());
+                        }
+                    });
+                    if let Some(f) = d.format {
+                        ui.label(RichText::new(f.hint()).size(11.5).color(LABEL));
+                    }
+                });
+                ui.end_row();
+            });
+            let (o, no) = dlgkit::ok_cancel(ui, "OK", !d.name.trim().is_empty());
+            go |= o;
+            keep &= !no;
+        });
         if !ctx.wants_keyboard_input() && ctx.input(|i| i.modifiers.command && (i.key_pressed(egui::Key::Backspace) || i.key_pressed(egui::Key::Delete))) {
             if let Some(p) = d.selected.clone().filter(|p| p.exists()) {
                 fs_act = Some(FsAction::Trash(p));
@@ -2711,25 +2651,34 @@ impl App {
                 file = format!("{}.{}", file, ext);
             }
             let path = d.dir.join(file);
-            let ok = !path.exists() || super::ask("Kopie speichern", &format!("{} existiert bereits. Ersetzen?", path.display()), "Ersetzen", "Abbrechen");
-            if ok {
-                let res = match d.format {
-                    Some(f) => super::export::write(&self.result, &self.data, f, &path),
-                    None => serde_json::to_string_pretty(&self.data).map_err(|e| e.to_string()).and_then(|s| std::fs::write(&path, s).map_err(|e| e.to_string())),
-                };
-                match res {
-                    Ok(_) => {
-                        self.say(format!("Kopie gespeichert: {}", path.display()), MsgKind::Success);
-                        keep = false;
+            let format = d.format;
+            if path.exists() {
+                self.ask_replace("Kopie speichern", &path.clone(), move |app| {
+                    if app.write_copy(format, &path) {
+                        app.creo.export = None;
                     }
-                    Err(e) => self.say(format!("Export fehlgeschlagen: {}", e), MsgKind::Error),
-                }
+                });
+            } else if self.write_copy(format, &path) {
+                keep = false;
             }
         }
         let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.creo.name_dialog.is_none();
         if keep && x_open && !esc {
             self.creo.export = Some(d);
         }
+    }
+
+    /// "Kopie speichern": the part, or its shape in another format.
+    fn write_copy(&mut self, format: Option<super::export::Format>, path: &std::path::Path) -> bool {
+        let res = match format {
+            Some(f) => super::export::write(&self.result, &self.data, f, path),
+            None => serde_json::to_string_pretty(&self.data).map_err(|e| e.to_string()).and_then(|s| crate::model::fileio::write_atomic(path, s).map_err(|e| e.to_string())),
+        };
+        match &res {
+            Ok(_) => self.say(format!("Kopie gespeichert: {}", path.display()), MsgKind::Success),
+            Err(e) => self.say(format!("Export fehlgeschlagen: {}", e), MsgKind::Error),
+        }
+        res.is_ok()
     }
 
     // ---------------- Werkzeuge dialogs ----------------

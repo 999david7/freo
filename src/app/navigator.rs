@@ -83,7 +83,12 @@ impl App {
             if self.expanded.contains(&f.id) {
                 let kids: Vec<(Slot, String)> = match &f.kind {
                     FeatureKind::Extrude(_) | FeatureKind::Revolve(_) | FeatureKind::Sketch(_) => vec![(Slot::Main, "Querschnitt 1".into())],
-                    FeatureKind::Sweep(_) => vec![(Slot::Trajectory, "Leitkurve 1".into()), (Slot::Section, "Querschnitt 1".into())],
+                    FeatureKind::Sweep(d) => {
+                        let mut v = vec![(Slot::Trajectory, "Leitkurve 1".to_string())];
+                        v.extend((0..d.trajectories.len()).map(|i| (Slot::Rail(i), format!("Zus. Leitkurve {}", i + 1))));
+                        v.push((Slot::Section, "Querschnitt 1".into()));
+                        v
+                    }
                     FeatureKind::Helix(_) => vec![(Slot::Trajectory, "Profil 1".into()), (Slot::Section, "Querschnitt 1".into())],
                     FeatureKind::Rib(_) => vec![(Slot::Main, "Querschnitt 1".into())],
                     FeatureKind::Blend(d) => (0..d.sections.len()).map(|k| (Slot::Blend(k), format!("Querschnitt {}", k + 1))).collect(),
@@ -113,6 +118,27 @@ impl App {
         selected: bool,
         expander: Option<bool>,
     ) -> (Response, Option<Response>) {
+        Self::paint_row_doc(ui, depth, icon, text, color, strong, selected, expander, false)
+    }
+
+    /// A row of a file list: the file's document icon (assets/Icons/File-Extensions) where its
+    /// extension has one, else `icon`.
+    pub(crate) fn paint_file_row(ui: &mut egui::Ui, depth: usize, icon: Icon, name: &str, color: Color32, selected: bool) -> (Response, Option<Response>) {
+        Self::paint_row_doc(ui, depth, icon, name, color, false, selected, None, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_row_doc(
+        ui: &mut egui::Ui,
+        depth: usize,
+        icon: Icon,
+        text: &str,
+        color: Color32,
+        strong: bool,
+        selected: bool,
+        expander: Option<bool>,
+        doc_icon: bool,
+    ) -> (Response, Option<Response>) {
         let w = ui.available_width();
         let (rect, resp) = ui.allocate_exact_size(vec2(w, ROW_H), Sense::click_and_drag());
         super::ui::no_hand(ui.ctx(), resp.id);
@@ -120,24 +146,23 @@ impl App {
         if selected {
             p.rect_filled(rect, 0.0, SEL_BG);
             p.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, SEL_BORDER), StrokeKind::Inside);
-        } else if resp.hovered() {
-            p.rect_filled(rect, 0.0, Color32::from_rgb(232, 241, 250));
+        } else {
+            super::anim::hover_fill(p, rect, 0.0, &resp, true, Color32::from_rgb(232, 241, 250));
         }
         let x = rect.left() + 4.0 + depth as f32 * 16.0;
         let mut exp_resp = None;
         if let Some(open) = expander {
             let er = Rect::from_center_size(pos2(x + 5.0, rect.center().y), vec2(12.0, 12.0));
             let r = ui.interact(er, resp.id.with("exp"), Sense::click());
-            let c = Color32::from_rgb(90, 100, 112);
-            let pts = if open {
-                vec![pos2(er.left() + 2.0, er.top() + 4.0), pos2(er.right() - 2.0, er.top() + 4.0), pos2(er.center().x, er.bottom() - 3.0)]
-            } else {
-                vec![pos2(er.left() + 4.0, er.top() + 2.0), pos2(er.right() - 3.0, er.center().y), pos2(er.left() + 4.0, er.bottom() - 2.0)]
-            };
-            ui.painter().add(egui::Shape::convex_polygon(pts, c, Stroke::NONE));
+            // the name belongs to the id: opening a row moves the rows below it to other ids
+            let t = super::anim::toggle(ui.ctx(), resp.id.with(text), open);
+            super::anim::chevron(ui.painter(), er.center(), t, Color32::from_rgb(90, 100, 112));
             exp_resp = Some(r);
         }
-        icons::paint(ui.painter(), Rect::from_center_size(pos2(x + 21.0, rect.center().y), vec2(16.0, 16.0)), icon, true);
+        let doc = doc_icon && super::doc_icons::paint(ui.painter(), Rect::from_center_size(pos2(x + 21.0, rect.center().y), vec2(20.0, 20.0)), text);
+        if !doc {
+            icons::paint(ui.painter(), Rect::from_center_size(pos2(x + 21.0, rect.center().y), vec2(16.0, 16.0)), icon, true);
+        }
         let font = if strong { FontId::new(12.5, egui::FontFamily::Proportional) } else { FontId::proportional(12.5) };
         let pos = pos2(x + 33.0, rect.center().y);
         ui.painter().text(pos, Align2::LEFT_CENTER, text, font.clone(), color);
@@ -198,9 +223,9 @@ impl App {
                         let (rr, r) = ui.allocate_exact_size(vec2(ui.available_width(), 12.0), Sense::click_and_drag());
                         super::ui::no_hand(ui.ctx(), r.id);
                         ui.painter()
-                            .line_segment([pos2(rr.left() + 6.0, rr.center().y), pos2(rr.right() - 4.0, rr.center().y)], Stroke::new(2.0_f32, Color32::from_rgb(70, 170, 40)));
+                            .line_segment([pos2(rr.left() + 6.0, rr.center().y), pos2(rr.right() - 4.0, rr.center().y)], Stroke::new(2.0_f32, super::themes::tint(Color32::from_rgb(70, 170, 40))));
                         ui.painter()
-                            .line_segment([pos2(rr.left() + 6.0, rr.top() + 2.0), pos2(rr.left() + 6.0, rr.bottom() - 2.0)], Stroke::new(2.0_f32, Color32::from_rgb(70, 170, 40)));
+                            .line_segment([pos2(rr.left() + 6.0, rr.top() + 2.0), pos2(rr.left() + 6.0, rr.bottom() - 2.0)], Stroke::new(2.0_f32, super::themes::tint(Color32::from_rgb(70, 170, 40))));
                         if r.hovered() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
                         }
@@ -349,7 +374,7 @@ impl App {
             if let Some(y) = self.insert_drag {
                 let left = ui.min_rect().left();
                 let right = ui.min_rect().right();
-                ui.painter().line_segment([pos2(left, y), pos2(right, y)], Stroke::new(2.0_f32, Color32::from_rgb(30, 150, 50)));
+                ui.painter().line_segment([pos2(left, y), pos2(right, y)], Stroke::new(2.0_f32, super::themes::tint(Color32::from_rgb(30, 150, 50))));
             }
         });
     }
@@ -455,6 +480,10 @@ impl App {
             self.edit_feature(f.id);
             ui.close_menu();
         }
+        if item(ui, Icon::EditDef, "Referenzen ersetzen…") {
+            self.open_replace_refs(f.id);
+            ui.close_menu();
+        }
         if item(ui, Icon::SkModify, "Umbenennen") {
             self.renaming = Some((f.id, f.name.clone(), true));
             ui.close_menu();
@@ -528,9 +557,10 @@ impl App {
         let mut entries: Vec<(String, bool, std::path::PathBuf)> = super::fscache::entries(&self.browser_dir).iter().filter(|(n, d, _)| {
                         !n.starts_with('.')
                             && (*d
-                                || n.ends_with(".pfprt")
-                                || n.ends_with(".pfasm")
-                                || n.ends_with(".pfdrw")
+                                || crate::filetypes::is_part(&n)
+                                || crate::filetypes::is_assembly(&n)
+                                || crate::filetypes::is_drawing(&n)
+                                || crate::filetypes::is_tool_file(n)
                                 || super::creo::is_neutral_file(n)
                                 || super::creo::is_creo_file(n)
                                 || n.ends_with(".pdf"))
@@ -544,21 +574,21 @@ impl App {
             for (name, is_dir, path) in entries {
                 let icon = if is_dir {
                     Icon::FolderItem
-                } else if name.ends_with(".pfprt") {
+                } else if crate::filetypes::is_part(&name) {
                     Icon::FileItem
-                } else if name.ends_with(".pfasm") {
+                } else if crate::filetypes::is_assembly(&name) {
                     Icon::Assembly
-                } else if name.ends_with(".pfdrw") {
+                } else if crate::filetypes::is_drawing(&name) {
                     Icon::Drawing
                 } else {
                     Icon::Export
                 };
                 let sel = self.creo.browser_sel.as_ref() == Some(&path) || (self.creo.browser_sel.is_none() && self.path.as_ref() == Some(&path));
-                let (r, _) = Self::paint_row(ui, 0, icon, &name, TEXT, false, sel, None);
+                let (r, _) = Self::paint_file_row(ui, 0, icon, &name, TEXT, sel);
                 if r.clicked() || r.secondary_clicked() {
                     self.creo.browser_sel = Some(path.clone());
                 }
-                let assemble = self.in_asm() && name.ends_with(".pfprt");
+                let assemble = self.in_asm() && crate::filetypes::is_part(&name);
                 let r = r.on_hover_text(if is_dir {
                     "Doppelklick, um den Ordner zu öffnen"
                 } else if assemble {
@@ -573,10 +603,8 @@ impl App {
                         if !self.placing() {
                             self.assemble_path(path.clone());
                         }
-                    } else if super::creo::is_creo_file(&name) {
-                        self.load(path.clone());
-                    } else if (name.ends_with(".pfprt") || name.ends_with(".pfasm") || name.ends_with(".pfdrw") || super::creo::is_neutral_file(&name)) && self.confirm_discard() {
-                        self.load(path.clone());
+                    } else if crate::filetypes::is_tool_file(&name) || super::creo::is_creo_file(&name) || (crate::filetypes::is_part(&name) || crate::filetypes::is_assembly(&name) || crate::filetypes::is_drawing(&name) || super::creo::is_neutral_file(&name)) {
+                        self.open_file(path.clone());
                     }
                 }
                 let dir = self.browser_dir.clone();

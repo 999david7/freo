@@ -13,6 +13,24 @@ pub const BODY_SHIFT: u32 = 20;
 pub struct FaceRef {
     pub point: V3,
     pub normal: V3,
+    /// The feature that made the face when it was picked. Lets regeneration tell a moved
+    /// face (same owner, found again) from a missing one (owner suppressed, deleted or
+    /// failed), instead of silently taking the nearest parallel face of another feature.
+    /// `None` in files from before this field and for hand-written references: then only
+    /// position and normal are used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<u64>,
+    /// What made the face inside its owner (`TagAllocator::key`): the sketch entity it was
+    /// swept from, or a cap; `None` for older files and faces without a key
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<u64>,
+}
+
+impl FaceRef {
+    /// A reference by position and normal only (no owning feature recorded).
+    pub fn at(point: V3, normal: V3) -> FaceRef {
+        FaceRef { point, normal, owner: None, key: None }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -23,6 +41,13 @@ pub struct EdgeRef {
     pub n1: V3,
     pub n2: V3,
     pub closed: bool,
+    /// The features owning the faces on either side when the edge was picked (see
+    /// `FaceRef::owner`); `None` for older files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owners: Option<[u64; 2]>,
+    /// Generator keys of the two faces (as `FaceRef::key`), in the order of `owners`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<[u64; 2]>,
 }
 
 #[derive(Clone, Debug)]
@@ -106,6 +131,12 @@ pub struct Topology {
     /// bounding boxes over runs of polygons for ray casts (picking, hole visibility, thickness),
     /// built on first use: a ray only tests the triangles in boxes it passes through
     pub ray_accel: std::sync::OnceLock<RayAccel>,
+    /// Owning feature of each surface tag (set by part regeneration; empty elsewhere, e.g.
+    /// for assembly display meshes, where tags belong to components). References made from
+    /// this topology record their owners from it.
+    pub owners: std::sync::Arc<std::collections::HashMap<u32, u64>>,
+    /// Generator key of each surface tag (`TagAllocator::key`), set with `owners`
+    pub keys: std::sync::Arc<std::collections::HashMap<u32, u64>>,
 }
 
 /// Two-level box hierarchy over consecutive polygons (tessellation keeps neighbours together).
@@ -560,9 +591,11 @@ impl Topology {
             }
         }
         let cos_sharp = 25f64.to_radians().cos();
+        // (one surface that is shaded smoothly across a small fold has no edge there)
+        let cos_folded = 50f64.to_radians().cos();
         let cos_tagged = 4f64.to_radians().cos();
         let mut parent: Vec<usize> = (0..self.polys.len()).collect();
-        fn find(p: &mut Vec<usize>, mut x: usize) -> usize {
+        fn find(p: &mut [usize], mut x: usize) -> usize {
             while p[x] != x {
                 p[x] = p[p[x]];
                 x = p[x];
@@ -589,7 +622,7 @@ impl Topology {
                 let crease = c < cos_sharp || (self.tags[p] != self.tags[q] && c < cos_tagged);
                 if self.tags[p] != self.tags[q] && c < 1.0 - 1e-9 && tangent(p, q, k) {
                     // tangent seam between two surfaces: separate faces, no edge
-                } else if crease {
+                } else if crease && !(self.tags[p] == self.tags[q] && c > cos_folded && tangent(p, q, k)) {
                     sharp.push((k, p, q));
                 } else {
                     let (rp, rq) = (find(&mut parent, p), find(&mut parent, q));
@@ -862,10 +895,90 @@ impl Topology {
         best
     }
 
+    /// Owning feature of face `f`, if this topology knows owners.
+    pub fn face_owner(&self, f: usize) -> Option<u64> {
+        self.owners.get(&self.face_tag(f)).copied()
+    }
+
+    /// `match_face` for a stored reference: when the reference records its owner and faces of
+    /// that owner exist here, only they are candidates (a face that moved with an upstream
+    /// change is found again, a parallel face of another feature is not taken instead).
+    /// Without a known owner, or when none of the owner's faces fits, the plain position and
+    /// normal match applies.
+    pub fn match_ref(&self, r: &FaceRef) -> Option<usize> {
+        if let Some(o) = r.owner.filter(|_| !self.owners.is_empty()) {
+            let nearest = |keep: &dyn Fn(usize) -> bool| {
+                let mut best = None;
+                let mut best_d = f64::INFINITY;
+                for (i, f) in self.faces.iter().enumerate() {
+                    if !f.planar || self.face_owner(i) != Some(o) || !keep(i) {
+                        continue;
+                    }
+                    let d = self.distance_to_face(r.point, i);
+                    if d < best_d {
+                        best_d = d;
+                        best = Some(i);
+                    }
+                }
+                best
+            };
+            // the face the same generator made (sketch entity / cap): found even after it
+            // moved past a parallel face of the same feature, or turned with a sketch change
+            if let Some(k) = r.key.filter(|_| !self.keys.is_empty()) {
+                let keyed = |i: usize| self.face_key(i) == Some(k);
+                if let Some(i) = nearest(&|i| keyed(i) && self.faces[i].normal.dot(r.normal) > 0.9995).or_else(|| nearest(&|i| keyed(i) && self.faces[i].normal.dot(r.normal) > 0.5)) {
+                    return Some(i);
+                }
+            }
+            if let Some(i) = nearest(&|i| self.faces[i].normal.dot(r.normal) > 0.9995) {
+                return Some(i);
+            }
+        }
+        self.match_face(r.point, r.normal)
+    }
+
+    /// Generator key of face `f` (`TagAllocator::key`), if this topology knows keys.
+    pub fn face_key(&self, f: usize) -> Option<u64> {
+        self.keys.get(&self.face_tag(f)).copied()
+    }
+
+    /// Generator keys of the faces either side of chain `c`.
+    pub fn chain_keys(&self, c: usize) -> Option<[u64; 2]> {
+        let ch = &self.chains[c];
+        Some([self.face_key(ch.face_a)?, self.face_key(ch.face_b)?])
+    }
+
+    /// Owners of the faces either side of chain `c`.
+    pub fn chain_owners(&self, c: usize) -> Option<[u64; 2]> {
+        let ch = &self.chains[c];
+        Some([self.face_owner(ch.face_a)?, self.face_owner(ch.face_b)?])
+    }
+
     pub fn match_chain(&self, r: &EdgeRef) -> Option<usize> {
+        // with recorded owners, prefer chains between faces of the same two features
+        if let Some([o1, o2]) = r.owners.filter(|_| !self.owners.is_empty()) {
+            let same = |c: usize| self.chain_owners(c).is_some_and(|[a, b]| (a == o1 && b == o2) || (a == o2 && b == o1));
+            // and between the faces the same generators made
+            if let Some([k1, k2]) = r.keys.filter(|_| !self.keys.is_empty()) {
+                let keyed = |c: usize| same(c) && self.chain_keys(c).is_some_and(|[a, b]| (a == k1 && b == k2) || (a == k2 && b == k1));
+                if let Some(i) = self.match_chain_where(r, keyed) {
+                    return Some(i);
+                }
+            }
+            if let Some(i) = self.match_chain_where(r, same) {
+                return Some(i);
+            }
+        }
+        self.match_chain_where(r, |_| true)
+    }
+
+    fn match_chain_where(&self, r: &EdgeRef, keep: impl Fn(usize) -> bool) -> Option<usize> {
         let mut best = None;
         let mut best_s = f64::INFINITY;
         for (i, c) in self.chains.iter().enumerate() {
+            if !keep(i) {
+                continue;
+            }
             let k = c.points.len() / 2;
             let (ma, mb) = (c.n_a[k], c.n_b[k]);
             let ok = (ma.dot(r.n1) > 0.95 && mb.dot(r.n2) > 0.95) || (ma.dot(r.n2) > 0.95 && mb.dot(r.n1) > 0.95);
@@ -884,11 +997,11 @@ impl Topology {
     pub fn edge_ref(&self, i: usize) -> EdgeRef {
         let c = &self.chains[i];
         let k = c.points.len() / 2;
-        EdgeRef { a: c.points[0], m: c.mid(), b: if c.closed { c.points[c.points.len() / 3] } else { *c.points.last().unwrap() }, n1: c.n_a[k], n2: c.n_b[k], closed: c.closed }
+        EdgeRef { a: c.points[0], m: c.mid(), b: if c.closed { c.points[c.points.len() / 3] } else { *c.points.last().unwrap() }, n1: c.n_a[k], n2: c.n_b[k], closed: c.closed, owners: self.chain_owners(i), keys: self.chain_keys(i) }
     }
 
     pub fn face_ref(&self, f: usize) -> FaceRef {
-        FaceRef { point: self.faces[f].center, normal: self.faces[f].normal }
+        FaceRef { point: self.faces[f].center, normal: self.faces[f].normal, owner: self.face_owner(f), key: self.face_key(f) }
     }
 
     /// Reference for any face: planar faces use their centre, curved faces a point on the
@@ -908,7 +1021,7 @@ impl Topology {
         }
         let p = &self.polys[best.0];
         let c = p.iter().map(|&v| self.positions[v]).sum::<V3>() / p.len() as f64;
-        FaceRef { point: c, normal: self.planes[best.0].n }
+        FaceRef { point: c, normal: self.planes[best.0].n, owner: self.face_owner(f), key: self.face_key(f) }
     }
 
     /// Curved face nearest to `point` whose facets there face along `normal`.
@@ -929,6 +1042,35 @@ impl Topology {
         }
         let tol = (self.bbox.diagonal() * 1e-3).max(1e-3);
         best.filter(|_| best_d <= tol)
+    }
+
+    /// A curved face from a reference: among the curved faces of the feature that made it
+    /// (`r.owner`) the nearest one facing the same way, however far the feature has moved or
+    /// grown; without an owner, `match_surface` (nearest within a small tolerance).
+    pub fn match_surface_ref(&self, r: &FaceRef) -> Option<usize> {
+        if let Some(o) = r.owner {
+            let mut best = None;
+            let mut best_d = f64::INFINITY;
+            // the face the same generator made (a round along the same edge, a shell wall from
+            // the same face), when the topology still has one
+            let key = r.key.filter(|k| (0..self.faces.len()).any(|i| !self.faces[i].planar && self.face_owner(i) == Some(o) && self.face_key(i) == Some(*k)));
+            for (i, f) in self.faces.iter().enumerate() {
+                if f.planar || self.face_owner(i) != Some(o) || key.is_some_and(|k| self.face_key(i) != Some(k)) {
+                    continue;
+                }
+                for &pi in &f.polys {
+                    let d = self.dist_point_poly(r.point, pi);
+                    if d < best_d && self.planes[pi].n.dot(r.normal) > 0.7 {
+                        best_d = d;
+                        best = Some(i);
+                    }
+                }
+            }
+            if best.is_some() {
+                return best;
+            }
+        }
+        self.match_surface(r.point, r.normal)
     }
 
     /// Axis of a surface of revolution (cylinder or cone): (point, direction, mean radius).
@@ -999,17 +1141,55 @@ impl Topology {
             b[r] += wsum * da[r] * md;
         }
         let x = solve_dense(&a, &b, 4)?;
-        let p = V3::new(x[0], x[1], x[2]);
-        let mut rs = 0.0;
-        let mut n = 0.0f64;
-        for &pi in &face.polys {
-            for &v in &self.polys[pi] {
+        let mut p = V3::new(x[0], x[1], x[2]);
+        let mut verts: Vec<usize> = face.polys.iter().flat_map(|&pi| self.polys[pi].iter().copied()).collect();
+        verts.sort_unstable();
+        verts.dedup();
+        let spread = |p: V3| {
+            let rs: Vec<f64> = verts.iter().map(|&v| {
                 let q = self.positions[v] - p;
-                rs += (q - d * q.dot(d)).length();
-                n += 1.0;
+                (q - d * q.dot(d)).length()
+            }).collect();
+            let mean = rs.iter().sum::<f64>() / rs.len().max(1) as f64;
+            let dev = (rs.iter().map(|r| (r - mean) * (r - mean)).sum::<f64>() / rs.len().max(1) as f64).sqrt();
+            (mean, dev)
+        };
+        // the facet planes give the exact axis only for regular facets (equal chords); the
+        // vertices lie on the true cylinder however the face was meshed (an imported STEP face),
+        // so a circle through them wins when it fits better
+        let (e1, e2) = d.any_orthonormal_pair();
+        let mut ca = [0.0f64; 9];
+        let mut cb = [0.0f64; 3];
+        for &v in &verts {
+            let q = self.positions[v] - p;
+            let (x, y) = (q.dot(e1), q.dot(e2));
+            let row = [2.0 * x, 2.0 * y, 1.0];
+            for r in 0..3 {
+                for k in 0..3 {
+                    ca[r * 3 + k] += row[r] * row[k];
+                }
+                cb[r] += row[r] * (x * x + y * y);
             }
         }
-        Some((p, d, rs / n.max(1.0)))
+        let (mut r0, dev0) = spread(p);
+        // regular facets all lie at one distance from the axis: then the plane fit is exact (the
+        // vertices may include chord points from T-junction repair, which would bias a circle)
+        let dists: Vec<(f64, f64)> = items.iter().map(|&(c, n, w)| (n.dot(c - p), w)).collect();
+        let dm = dists.iter().map(|(x, w)| x * w).sum::<f64>() / wsum;
+        let plane_dev = (dists.iter().map(|(x, w)| (x - dm) * (x - dm) * w).sum::<f64>() / wsum).sqrt();
+        if verts.len() >= 3 && plane_dev > 1e-6 * (1.0 + r0) {
+            if let Some(c) = solve_dense(&ca, &cb, 3) {
+                let pc = p + e1 * c[0] + e2 * c[1];
+                let (r1, dev1) = spread(pc);
+                if r1.is_finite() && dev1 < dev0 {
+                    p = pc;
+                    r0 = r1;
+                }
+            }
+        }
+        // the axis point nearest the face's centre along the axis
+        p += d * (mean - p).dot(d);
+        Some((p, d, r0))
     }
 
     /// Distance to the first triangle hit by the ray `o + t d` with `t > min_t`.
@@ -1038,7 +1218,7 @@ impl Topology {
                     continue;
                 }
                 let t = e2.dot(q) * inv;
-                if t > min_t && best.get().map_or(true, |b| t < b) {
+                if t > min_t && best.get().is_none_or(|b| t < b) {
                     best.set(Some(t));
                 }
             }
@@ -1073,7 +1253,7 @@ impl Topology {
                     continue;
                 }
                 let t = e2.dot(q) * inv;
-                if t > min_t && best.get().map_or(true, |b| t < b.0) {
+                if t > min_t && best.get().is_none_or(|b| t < b.0) {
                     best.set(Some((t, pi, k, u, v)));
                 }
             }
@@ -1110,7 +1290,7 @@ impl Topology {
                     continue;
                 }
                 let t = e2.dot(w) * inv;
-                if t > 1e-9 && best.map_or(true, |b| t < b.0) {
+                if t > 1e-9 && best.is_none_or(|b| t < b.0) {
                     best = Some((t, pi));
                 }
             }

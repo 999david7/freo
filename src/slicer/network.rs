@@ -1,10 +1,13 @@
 //! Sending G-code to a printer on the network: Klipper (Moonraker, as used by Mainsail and
-//! Fluidd), OctoPrint and Duet/RepRapFirmware. Plain HTTP/1.1 over the standard library –
-//! printers on the local network do not use TLS, so no extra dependencies are needed.
+//! Fluidd), OctoPrint and Duet/RepRapFirmware over HTTP/1.1 (or HTTPS for hosts behind a TLS
+//! proxy), and Bambu Lab printers in LAN mode: the file goes over implicit FTPS (port 990), the
+//! print is started with an MQTT message over TLS (port 8883), both signed in with the
+//! printer's access code.
 
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -12,15 +15,17 @@ pub enum HostKind {
     Moonraker,
     OctoPrint,
     Duet,
+    Bambu,
 }
 
 impl HostKind {
-    pub const ALL: [HostKind; 3] = [HostKind::Moonraker, HostKind::OctoPrint, HostKind::Duet];
+    pub const ALL: [HostKind; 4] = [HostKind::Moonraker, HostKind::OctoPrint, HostKind::Duet, HostKind::Bambu];
     pub fn name(&self) -> &'static str {
         match self {
             HostKind::Moonraker => "Klipper (Moonraker / Mainsail / Fluidd)",
             HostKind::OctoPrint => "OctoPrint",
             HostKind::Duet => "Duet / RepRapFirmware",
+            HostKind::Bambu => "Bambu Lab (LAN-Modus)",
         }
     }
     /// What the key field means for this host.
@@ -29,6 +34,7 @@ impl HostKind {
             HostKind::Moonraker => "API-Schlüssel (optional)",
             HostKind::OctoPrint => "API-Schlüssel",
             HostKind::Duet => "Passwort (optional)",
+            HostKind::Bambu => "Zugangscode (Drucker ▸ Einstellungen ▸ LAN-Modus)",
         }
     }
 }
@@ -43,11 +49,14 @@ pub struct Connection {
     pub key: String,
     /// start printing right after the upload
     pub start: bool,
+    /// Bambu Lab: the printer's serial number (Drucker ▸ Einstellungen ▸ Gerät), which names
+    /// its MQTT topics
+    pub serial: String,
 }
 
 impl Default for Connection {
     fn default() -> Self {
-        Connection { kind: HostKind::Moonraker, host: String::new(), key: String::new(), start: true }
+        Connection { kind: HostKind::Moonraker, host: String::new(), key: String::new(), start: true, serial: String::new() }
     }
 }
 
@@ -56,6 +65,150 @@ struct Target {
     port: u16,
     /// path prefix without a trailing slash ("" or "/octoprint")
     base: String,
+    /// https://
+    tls: bool,
+}
+
+// ---------------------------------------------------------------- TLS
+
+/// Client settings that check the server against the system's trusted certificates (HTTPS).
+/// ring has no post-quantum key exchange (aws-lc-rs would, but needs a C/CMake toolchain); for
+/// printers on the local network classic key exchange is fine.
+#[allow(deprecated)]
+fn tls_verified() -> Result<Arc<rustls::ClientConfig>, String> {
+    static CFG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    CFG.get_or_init(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        let found = rustls_native_certs::load_native_certs();
+        for c in found.certs {
+            let _ = roots.add(c);
+        }
+        if roots.is_empty() {
+            return Err("Keine vertrauenswürdigen Zertifikate im System gefunden.".into());
+        }
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Ok(Arc::new(cfg))
+    })
+    .clone()
+}
+
+/// Accepts the printer's own certificate. Bambu printers present a certificate of the maker's
+/// private CA with the serial number as name, which no system trusts; on the local network the
+/// access code is what authenticates. One shared configuration, so the FTPS data connection
+/// resumes the control connection's TLS session (the printer requires that).
+mod lan_tls {
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use rustls::{DigitallySignedStruct, SignatureScheme};
+    use std::sync::{Arc, OnceLock};
+
+    #[derive(Debug)]
+    struct AnyCert(Arc<rustls::crypto::CryptoProvider>);
+
+    impl ServerCertVerifier for AnyCert {
+        fn verify_server_cert(&self, _: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: &ServerName<'_>, _: &[u8], _: UnixTime) -> Result<ServerCertVerified, rustls::Error> {
+            Ok(ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls12_signature(m, c, d, &self.0.signature_verification_algorithms)
+        }
+        fn verify_tls13_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature(m, c, d, &self.0.signature_verification_algorithms)
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.0.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    #[allow(deprecated)]
+    pub fn config() -> Arc<rustls::ClientConfig> {
+        static CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+        CFG.get_or_init(|| {
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .expect("TLS versions")
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AnyCert(provider)))
+                .with_no_client_auth();
+            Arc::new(cfg)
+        })
+        .clone()
+    }
+}
+
+/// A plain or TLS connection.
+enum Conn {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl Read for Conn {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Conn::Plain(s) => s.read(b),
+            Conn::Tls(s) => match s.read(b) {
+                // a peer that closes without close_notify (common on embedded servers): end
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(0),
+                r => r,
+            },
+        }
+    }
+}
+
+impl Write for Conn {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Conn::Plain(s) => s.write(b),
+            Conn::Tls(s) => s.write(b),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Conn::Plain(s) => s.flush(),
+            Conn::Tls(s) => s.flush(),
+        }
+    }
+}
+
+impl Conn {
+    /// Ends a TLS stream properly (close_notify), then the socket's sending side.
+    fn finish(&mut self) {
+        match self {
+            Conn::Plain(s) => {
+                let _ = s.shutdown(std::net::Shutdown::Write);
+            }
+            Conn::Tls(s) => {
+                s.conn.send_close_notify();
+                let _ = s.flush();
+                let _ = s.sock.shutdown(std::net::Shutdown::Write);
+            }
+        }
+    }
+}
+
+fn tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, String> {
+    let addr = (host, port).to_socket_addrs().map_err(|e| format!("Drucker „{}“ nicht gefunden: {}", host, e))?.next().ok_or_else(|| format!("Drucker „{}“ nicht gefunden.", host))?;
+    let sock = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| format!("Keine Verbindung zu {}:{}: {}", host, port, e))?;
+    sock.set_read_timeout(Some(timeout)).ok();
+    sock.set_write_timeout(Some(timeout)).ok();
+    Ok(sock)
+}
+
+fn tls_wrap(sock: TcpStream, host: &str, cfg: Arc<rustls::ClientConfig>) -> Result<Conn, String> {
+    let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|_| format!("Ungültiger Rechnername „{}“.", host))?;
+    let conn = rustls::ClientConnection::new(cfg, name).map_err(|e| format!("TLS: {}", e))?;
+    let mut s = rustls::StreamOwned::new(conn, sock);
+    // the handshake now, so certificate and protocol errors are reported as such
+    while s.conn.is_handshaking() {
+        s.conn.complete_io(&mut s.sock).map_err(|e| format!("TLS-Verbindung zu {} fehlgeschlagen: {}", host, e))?;
+    }
+    Ok(Conn::Tls(Box::new(s)))
 }
 
 fn parse_host(s: &str) -> Result<Target, String> {
@@ -63,10 +216,9 @@ fn parse_host(s: &str) -> Result<Target, String> {
     if s.is_empty() {
         return Err("Keine Adresse des Druckers angegeben.".into());
     }
-    if s.starts_with("https://") {
-        return Err("HTTPS wird nicht unterstützt – im lokalen Netz die http://-Adresse des Druckers verwenden.".into());
-    }
-    let s = s.strip_prefix("http://").unwrap_or(s);
+    let tls = s.starts_with("https://");
+    let default_port = if tls { 443 } else { 80 };
+    let s = s.strip_prefix("https://").or_else(|| s.strip_prefix("http://")).unwrap_or(s);
     let (hp, base) = match s.find('/') {
         Some(i) => (&s[..i], s[i..].trim_end_matches('/').to_string()),
         None => (s, String::new()),
@@ -75,17 +227,17 @@ fn parse_host(s: &str) -> Result<Target, String> {
         // [IPv6]:port
         let end = rest.find(']').ok_or("Ungültige IPv6-Adresse.")?;
         let port = rest[end + 1..].strip_prefix(':').map(|p| p.parse::<u16>().map_err(|_| "Ungültiger Port.".to_string())).transpose()?;
-        (rest[..end].to_string(), port.unwrap_or(80))
+        (rest[..end].to_string(), port.unwrap_or(default_port))
     } else {
         match hp.rsplit_once(':') {
             Some((h, p)) => (h.to_string(), p.parse::<u16>().map_err(|_| format!("Ungültiger Port „{}“.", p))?),
-            None => (hp.to_string(), 80),
+            None => (hp.to_string(), default_port),
         }
     };
     if host.is_empty() {
         return Err("Keine Adresse des Druckers angegeben.".into());
     }
-    Ok(Target { host, port, base })
+    Ok(Target { host, port, base, tls })
 }
 
 struct Response {
@@ -118,15 +270,10 @@ fn dechunk(mut b: &[u8]) -> Vec<u8> {
 }
 
 fn request(t: &Target, method: &str, path: &str, headers: &[(&str, String)], body: &[u8], timeout: Duration) -> Result<Response, String> {
-    let addr = (t.host.as_str(), t.port)
-        .to_socket_addrs()
-        .map_err(|e| format!("Drucker „{}“ nicht gefunden: {}", t.host, e))?
-        .next()
-        .ok_or_else(|| format!("Drucker „{}“ nicht gefunden.", t.host))?;
-    let mut sock = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| format!("Keine Verbindung zu {}:{}: {}", t.host, t.port, e))?;
-    sock.set_read_timeout(Some(timeout)).ok();
-    sock.set_write_timeout(Some(timeout)).ok();
-    let host_hdr = if t.port == 80 { t.host.clone() } else { format!("{}:{}", t.host, t.port) };
+    let tcp_sock = tcp(&t.host, t.port, timeout)?;
+    let mut sock = if t.tls { tls_wrap(tcp_sock, &t.host, tls_verified()?)? } else { Conn::Plain(tcp_sock) };
+    let default_port = if t.tls { 443 } else { 80 };
+    let host_hdr = if t.port == default_port { t.host.clone() } else { format!("{}:{}", t.host, t.port) };
     let mut head = format!("{} {}{} HTTP/1.1\r\nHost: {}\r\nUser-Agent: SolidWork\r\nAccept: */*\r\nConnection: close\r\nContent-Length: {}\r\n", method, t.base, path, host_hdr, body.len());
     for (k, v) in headers {
         head.push_str(&format!("{}: {}\r\n", k, v));
@@ -208,6 +355,11 @@ fn fail(what: &str, r: &Response) -> String {
 
 /// Asks the printer who it is. Ok carries a short description.
 pub fn test(c: &Connection) -> Result<String, String> {
+    if c.kind == HostKind::Bambu {
+        let b = bambu::Printer::of(c)?;
+        b.mqtt(None)?;
+        return Ok(format!("Bambu-Drucker {} erreichbar, Anmeldung mit dem Zugangscode erfolgreich", b.serial));
+    }
     let t = parse_host(&c.host)?;
     let to = Duration::from_secs(8);
     match c.kind {
@@ -255,6 +407,7 @@ pub fn test(c: &Connection) -> Result<String, String> {
             }
             Err(fail("Duet antwortet nicht wie erwartet", &r))
         }
+        HostKind::Bambu => unreachable!(),
     }
 }
 
@@ -267,8 +420,17 @@ fn session_hdr(v: &serde_json::Value) -> Vec<(&'static str, String)> {
 
 /// Uploads G-code under `name` and, if `c.start`, starts the print. Ok carries a message.
 pub fn send(c: &Connection, name: &str, gcode: &[u8]) -> Result<String, String> {
-    let t = parse_host(&c.host)?;
     let name = safe_name(name);
+    if c.kind == HostKind::Bambu {
+        let b = bambu::Printer::of(c)?;
+        b.upload(&name, gcode)?;
+        if c.start {
+            b.mqtt(Some(&bambu::print_file(&name)))?;
+            return Ok(format!("„{}“ an den Bambu-Drucker gesendet und Druck gestartet.", name));
+        }
+        return Ok(format!("„{}“ auf die Speicherkarte des Bambu-Druckers geladen.", name));
+    }
+    let t = parse_host(&c.host)?;
     // large files over Wi-Fi: allow a few minutes
     let to = Duration::from_secs(60 + (gcode.len() / (100 * 1024)) as u64);
     let started = if c.start { " und Druck gestartet" } else { "" };
@@ -355,12 +517,17 @@ pub fn send(c: &Connection, name: &str, gcode: &[u8]) -> Result<String, String> 
             let _ = request(&t, "GET", "/machine/disconnect", &h, &[], short_to);
             Ok(format!("„{}“ an die Duet gesendet{}.", name, started))
         }
+        HostKind::Bambu => unreachable!(),
     }
 }
 
 /// Runs one G-code command on the printer right away (e.g. baby-stepping the Z offset
 /// during the first layer).
 pub fn run_gcode(c: &Connection, cmd: &str) -> Result<String, String> {
+    if c.kind == HostKind::Bambu {
+        bambu::Printer::of(c)?.mqtt(Some(&bambu::gcode_line(cmd)))?;
+        return Ok(format!("„{}“ gesendet.", cmd));
+    }
     let t = parse_host(&c.host)?;
     let to = Duration::from_secs(10);
     let r = match c.kind {
@@ -385,11 +552,202 @@ pub fn run_gcode(c: &Connection, cmd: &str) -> Result<String, String> {
             let _ = request(&t, "GET", "/rr_disconnect", &session_hdr(&v), &[], to);
             r
         }
+        HostKind::Bambu => unreachable!(),
     };
     if r.ok() {
         Ok(format!("„{}“ gesendet.", cmd))
     } else {
         Err(fail(&format!("„{}“ abgelehnt", cmd), &r))
+    }
+}
+
+/// Bambu Lab printers in LAN mode.
+pub mod bambu {
+    use super::*;
+
+    /// User name of the LAN mode (FTPS and MQTT).
+    const USER: &str = "bblp";
+
+    pub struct Printer {
+        pub host: String,
+        pub code: String,
+        pub serial: String,
+    }
+
+    impl Printer {
+        pub fn of(c: &Connection) -> Result<Printer, String> {
+            let host = c.host.trim().trim_start_matches("ftps://").trim_start_matches("mqtts://").trim_end_matches('/').to_string();
+            if host.is_empty() {
+                return Err("Die IP-Adresse des Bambu-Druckers angeben (Drucker ▸ Einstellungen ▸ Netzwerk).".into());
+            }
+            if c.key.trim().is_empty() {
+                return Err("Den Zugangscode des LAN-Modus angeben (Drucker ▸ Einstellungen ▸ LAN-Modus).".into());
+            }
+            if c.serial.trim().is_empty() {
+                return Err("Die Seriennummer des Druckers angeben (Drucker ▸ Einstellungen ▸ Gerät).".into());
+            }
+            Ok(Printer { host, code: c.key.trim().to_string(), serial: c.serial.trim().to_uppercase() })
+        }
+
+        /// Signs in over MQTT and, with a message, publishes it on the printer's request topic.
+        pub fn mqtt(&self, msg: Option<&str>) -> Result<(), String> {
+            let sock = tcp(&self.host, 8883, Duration::from_secs(10))?;
+            let mut s = tls_wrap(sock, &self.host, lan_tls::config())?;
+            let id = format!("solidwork-{:08x}", std::process::id() ^ (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0)));
+            s.write_all(&mqtt_connect(&id, USER, &self.code)).map_err(|e| format!("MQTT: {}", e))?;
+            s.flush().ok();
+            let mut ack = [0u8; 4];
+            s.read_exact(&mut ack).map_err(|e| format!("MQTT: keine Antwort des Druckers ({})", e))?;
+            if ack[0] != 0x20 {
+                return Err("MQTT: unerwartete Antwort des Druckers.".into());
+            }
+            match ack[3] {
+                0 => {}
+                4 | 5 => return Err("Der Drucker lehnt die Anmeldung ab: Zugangscode prüfen (er ändert sich beim Aus- und Einschalten des LAN-Modus).".into()),
+                rc => return Err(format!("MQTT: Anmeldung abgelehnt (Code {}).", rc)),
+            }
+            if let Some(m) = msg {
+                s.write_all(&mqtt_publish(&format!("device/{}/request", self.serial), m.as_bytes())).map_err(|e| format!("MQTT: {}", e))?;
+            }
+            s.write_all(&[0xE0, 0x00]).ok();
+            s.flush().ok();
+            s.finish();
+            Ok(())
+        }
+
+        /// Stores a file in the root of the printer's SD card over implicit FTPS.
+        pub fn upload(&self, name: &str, data: &[u8]) -> Result<(), String> {
+            let to = Duration::from_secs(30 + (data.len() / (200 * 1024)) as u64);
+            let mut ctl = Ftp { s: tls_wrap(tcp(&self.host, 990, to)?, &self.host, lan_tls::config())? };
+            ctl.expect(&[220])?;
+            ctl.cmd(&format!("USER {}", USER), &[331, 230])?;
+            ctl.cmd(&format!("PASS {}", self.code), &[230]).map_err(|e| if e.contains("530") { "FTPS: Zugangscode falsch.".to_string() } else { e })?;
+            ctl.cmd("TYPE I", &[200])?;
+            ctl.cmd("PBSZ 0", &[200])?;
+            ctl.cmd("PROT P", &[200])?;
+            let pasv = ctl.cmd("PASV", &[227])?;
+            let port = pasv_port(&pasv).ok_or("FTPS: der Drucker nennt keinen Datenanschluss.")?;
+            // the data connection goes to the printer's address (not the one in the reply,
+            // which may be an internal one)
+            let data_sock = tcp(&self.host, port, to)?;
+            ctl.send(&format!("STOR /{}", name))?;
+            ctl.expect(&[125, 150])?;
+            let mut d = tls_wrap(data_sock, &self.host, lan_tls::config())?;
+            for chunk in data.chunks(64 * 1024) {
+                d.write_all(chunk).map_err(|e| format!("FTPS: Senden fehlgeschlagen: {}", e))?;
+            }
+            d.flush().map_err(|e| format!("FTPS: {}", e))?;
+            d.finish();
+            drop(d);
+            ctl.expect(&[226, 250])?;
+            let _ = ctl.cmd("QUIT", &[221]);
+            Ok(())
+        }
+    }
+
+    /// The MQTT command that prints a G-code file from the SD card.
+    pub fn print_file(name: &str) -> String {
+        serde_json::json!({ "print": { "sequence_id": "0", "command": "gcode_file", "param": format!("/sdcard/{}", name) } }).to_string()
+    }
+
+    /// The MQTT command that runs one G-code line.
+    pub fn gcode_line(cmd: &str) -> String {
+        serde_json::json!({ "print": { "sequence_id": "0", "command": "gcode_line", "param": format!("{}\n", cmd.trim()) } }).to_string()
+    }
+
+    struct Ftp {
+        s: Conn,
+    }
+
+    impl Ftp {
+        fn send(&mut self, line: &str) -> Result<(), String> {
+            self.s.write_all(format!("{}\r\n", line).as_bytes()).map_err(|e| format!("FTPS: {}", e))?;
+            self.s.flush().map_err(|e| format!("FTPS: {}", e))
+        }
+        /// Reads one (possibly multi-line) reply; Ok when its code is one of `ok`.
+        fn expect(&mut self, ok: &[u16]) -> Result<String, String> {
+            let mut all = String::new();
+            loop {
+                let mut line = vec![];
+                let mut b = [0u8; 1];
+                loop {
+                    let n = self.s.read(&mut b).map_err(|e| format!("FTPS: keine Antwort ({})", e))?;
+                    if n == 0 {
+                        return Err("FTPS: der Drucker hat die Verbindung beendet.".into());
+                    }
+                    if b[0] == b'\n' {
+                        break;
+                    }
+                    line.push(b[0]);
+                }
+                let l = String::from_utf8_lossy(&line).trim_end().to_string();
+                all.push_str(&l);
+                all.push('\n');
+                // the last line of a reply: three digits and a space
+                if l.len() >= 4 && l.as_bytes()[..3].iter().all(|c| c.is_ascii_digit()) && l.as_bytes()[3] == b' ' {
+                    let code: u16 = l[..3].parse().unwrap_or(0);
+                    return if ok.contains(&code) { Ok(all) } else { Err(format!("FTPS: {}", l)) };
+                }
+            }
+        }
+        fn cmd(&mut self, line: &str, ok: &[u16]) -> Result<String, String> {
+            self.send(line)?;
+            self.expect(ok)
+        }
+    }
+
+    /// The port of a "227 Entering Passive Mode (h1,h2,h3,h4,p1,p2)" reply.
+    pub fn pasv_port(reply: &str) -> Option<u16> {
+        let a = reply.find('(')?;
+        let b = reply[a..].find(')')? + a;
+        let n: Vec<u16> = reply[a + 1..b].split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        (n.len() == 6).then(|| n[4] * 256 + n[5])
+    }
+
+    fn mqtt_len(mut n: usize, out: &mut Vec<u8>) {
+        loop {
+            let mut b = (n % 128) as u8;
+            n /= 128;
+            if n > 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if n == 0 {
+                break;
+            }
+        }
+    }
+
+    fn mqtt_str(s: &[u8], out: &mut Vec<u8>) {
+        out.extend_from_slice(&(s.len() as u16).to_be_bytes());
+        out.extend_from_slice(s);
+    }
+
+    /// MQTT 3.1.1 CONNECT with user name and password, clean session, 60 s keep-alive.
+    pub fn mqtt_connect(id: &str, user: &str, pass: &str) -> Vec<u8> {
+        let mut v = vec![];
+        mqtt_str(b"MQTT", &mut v);
+        v.push(4);
+        v.push(0xC2);
+        v.extend_from_slice(&60u16.to_be_bytes());
+        mqtt_str(id.as_bytes(), &mut v);
+        mqtt_str(user.as_bytes(), &mut v);
+        mqtt_str(pass.as_bytes(), &mut v);
+        let mut out = vec![0x10];
+        mqtt_len(v.len(), &mut out);
+        out.extend(v);
+        out
+    }
+
+    /// MQTT PUBLISH at QoS 0.
+    pub fn mqtt_publish(topic: &str, payload: &[u8]) -> Vec<u8> {
+        let mut v = vec![];
+        mqtt_str(topic.as_bytes(), &mut v);
+        v.extend_from_slice(payload);
+        let mut out = vec![0x30];
+        mqtt_len(v.len(), &mut out);
+        out.extend(v);
+        out
     }
 }
 
@@ -439,7 +797,7 @@ mod tests {
     #[test]
     fn live_gcode_on_moonraker() {
         let (url, rx) = server(vec![(200, r#"{"result":"ok"}"#, false)]);
-        let c = Connection { kind: HostKind::Moonraker, host: url, key: "k".into(), start: false };
+        let c = Connection { kind: HostKind::Moonraker, host: url, key: "k".into(), start: false, ..Default::default() };
         run_gcode(&c, "SET_GCODE_OFFSET Z_ADJUST=-0.020 MOVE=1").unwrap();
         let req = String::from_utf8(rx.recv().unwrap()).unwrap();
         assert!(req.starts_with("POST /printer/gcode/script?script=SET_GCODE_OFFSET%20Z_ADJUST%3D-0.020%20MOVE%3D1 "), "{}", req);
@@ -456,7 +814,9 @@ mod tests {
         assert_eq!((t.port, t.base.as_str()), (80, "/octoprint"));
         let t = parse_host("[fe80::1]:8080").unwrap();
         assert_eq!((t.host.as_str(), t.port), ("fe80::1", 8080));
-        assert!(parse_host("https://x").is_err());
+        let t = parse_host("https://drucker.example/octoprint").unwrap();
+        assert!(t.tls && t.port == 443 && t.base == "/octoprint");
+        assert!(!parse_host("http://x").unwrap().tls);
         assert!(parse_host("  ").is_err());
         assert_eq!(safe_name("Teil 1 (PLA)"), "Teil_1__PLA_.gcode");
     }
@@ -464,7 +824,7 @@ mod tests {
     #[test]
     fn moonraker_upload_starts_print() {
         let (url, rx) = server(vec![(201, r#"{"item":{"path":"a.gcode"},"print_started":true}"#, false)]);
-        let c = Connection { kind: HostKind::Moonraker, host: url, key: String::new(), start: true };
+        let c = Connection { kind: HostKind::Moonraker, host: url, key: String::new(), start: true, ..Default::default() };
         let msg = send(&c, "Teil A", b"G28\nG1 X1\n").unwrap();
         assert!(msg.contains("Druck gestartet"), "{}", msg);
         let req = String::from_utf8(rx.recv().unwrap()).unwrap();
@@ -476,10 +836,10 @@ mod tests {
 
     #[test]
     fn octoprint_needs_key_and_reports_errors() {
-        let c = Connection { kind: HostKind::OctoPrint, host: "127.0.0.1:1".into(), key: String::new(), start: false };
+        let c = Connection { kind: HostKind::OctoPrint, host: "127.0.0.1:1".into(), key: String::new(), start: false, ..Default::default() };
         assert!(send(&c, "a", b"G28").is_err());
         let (url, rx) = server(vec![(403, "Invalid API key", true)]);
-        let c = Connection { kind: HostKind::OctoPrint, host: url, key: "ABC".into(), start: false };
+        let c = Connection { kind: HostKind::OctoPrint, host: url, key: "ABC".into(), start: false, ..Default::default() };
         let e = send(&c, "a", b"G28").unwrap_err();
         assert!(e.contains("403") && e.contains("API-Schlüssel"), "{}", e);
         let req = String::from_utf8(rx.recv().unwrap()).unwrap();
@@ -494,12 +854,45 @@ mod tests {
             (200, "{}", false),
             (200, "{}", false),
         ]);
-        let c = Connection { kind: HostKind::Duet, host: url, key: String::new(), start: true };
+        let c = Connection { kind: HostKind::Duet, host: url, key: String::new(), start: true, ..Default::default() };
         send(&c, "x.gcode", b"G28").unwrap();
         let reqs: Vec<String> = (0..4).map(|_| String::from_utf8(rx.recv().unwrap()).unwrap()).collect();
         assert!(reqs[0].starts_with("GET /rr_connect?password="));
         assert!(reqs[1].starts_with("POST /rr_upload?name=0%3A%2Fgcodes%2Fx.gcode") && reqs[1].contains("X-Session-Key: 42"));
         assert!(reqs[2].starts_with("GET /rr_gcode?gcode=M32%20%220%3A%2Fgcodes%2Fx.gcode%22"));
         assert!(reqs[3].starts_with("GET /rr_disconnect"));
+    }
+
+    #[test]
+    fn bambu_protocol_pieces() {
+        use super::bambu::*;
+        assert_eq!(pasv_port("227 Entering Passive Mode (192,168,1,20,195,80)."), Some(195 * 256 + 80));
+        assert_eq!(pasv_port("227 nonsense"), None);
+        let c = mqtt_connect("id", "bblp", "12345678");
+        assert_eq!(c[0], 0x10);
+        assert_eq!(c[1] as usize, c.len() - 2);
+        assert_eq!(&c[2..8], b"\x00\x04MQTT");
+        assert_eq!(c[8], 4);
+        assert_eq!(c[9], 0xC2);
+        let p = mqtt_publish("device/01P00A000000000/request", &vec![b'x'; 300]);
+        // remaining length 2 + 30 + 300 = 332 → two bytes
+        assert_eq!(p[0], 0x30);
+        assert_eq!((p[1] & 0x7F) as usize + 128 * p[2] as usize, 332);
+        let cmd: serde_json::Value = serde_json::from_str(&print_file("teil.gcode")).unwrap();
+        assert_eq!(cmd["print"]["command"], "gcode_file");
+        assert_eq!(cmd["print"]["param"], "/sdcard/teil.gcode");
+        let g: serde_json::Value = serde_json::from_str(&gcode_line("M104 S200")).unwrap();
+        assert_eq!(g["print"]["param"], "M104 S200\n");
+        // missing settings are reported before any connection
+        let c = Connection { kind: HostKind::Bambu, host: "192.168.1.9".into(), key: "1234".into(), ..Default::default() };
+        assert!(test(&c).unwrap_err().contains("Seriennummer"));
+    }
+
+    #[test]
+    fn https_reaches_a_tls_server_or_reports_it() {
+        // no TLS server here: the error must name the connection, not panic
+        let c = Connection { kind: HostKind::OctoPrint, host: "https://127.0.0.1:1".into(), key: "k".into(), ..Default::default() };
+        let e = test(&c).unwrap_err();
+        assert!(e.contains("127.0.0.1"), "{e}");
     }
 }

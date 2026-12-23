@@ -110,7 +110,7 @@ impl App {
         let Some(lib) = self.asm.as_mut().and_then(|a| a.assembler.library.as_mut()) else { return };
         let mut open = true;
         let mut insert = None;
-        egui::Window::new("Teilebibliothek").id(egui::Id::new("asm_library")).open(&mut open).default_size([520.0, 620.0]).show(ctx, |ui| {
+        open &= dlgkit::Dlg::new("asm_library", "Teilebibliothek").at(egui::pos2(420.0, 160.0)).resizable([540.0, 620.0]).show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for c in Category::ALL {
                     ui.selectable_value(&mut lib.cat, c, c.label());
@@ -118,7 +118,7 @@ impl App {
             });
             ui.horizontal(|ui| {
                 ui.label("Suchen");
-                ui.text_edit_singleline(&mut lib.query);
+                ui.add(dlgkit::edit(&mut lib.query));
             });
             ui.separator();
             let q = lib.query.trim().to_lowercase();
@@ -182,7 +182,7 @@ impl App {
 fn item_params(ui: &mut egui::Ui, item: &mut Item) {
     match item {
         Item::Device(Kind::Resistor(r)) => {
-            egui::ComboBox::from_id_salt("ohms").selected_text(ohm_label(*r)).show_ui(ui, |ui| {
+            dlgkit::list("ohms").selected_text(ohm_label(*r)).show_ui(ui, |ui| {
                 for v in OHMS {
                     ui.selectable_value(r, v, ohm_label(v));
                 }
@@ -206,19 +206,19 @@ fn item_params(ui: &mut egui::Ui, item: &mut Item) {
                 ui.add(egui::DragValue::new(wall).range(0.8..=10.0).speed(0.1).prefix("Dicke ").suffix(" mm"));
             });
             ui.horizontal(|ui| {
-                ui.checkbox(led, "LED-Bohrung");
-                ui.checkbox(button, "Tasterbohrung");
+                dlgkit::check(ui, led, "LED-Bohrung");
+                dlgkit::check(ui, button, "Tasterbohrung");
             });
         }
         Item::Nut(i) => {
-            egui::ComboBox::from_id_salt("nut").selected_text(ISO[*i].name).show_ui(ui, |ui| {
+            dlgkit::list("nut").selected_text(ISO[*i].name).show_ui(ui, |ui| {
                 for (k, spec) in ISO.iter().enumerate().take(8) {
                     ui.selectable_value(i, k, spec.name);
                 }
             });
         }
         Item::Standoff(l) => {
-            egui::ComboBox::from_id_salt("standoff").selected_text(format!("{l} mm")).show_ui(ui, |ui| {
+            dlgkit::list("standoff").selected_text(format!("{l} mm")).show_ui(ui, |ui| {
                 for v in STANDOFFS {
                     ui.selectable_value(l, v, format!("{v} mm"));
                 }

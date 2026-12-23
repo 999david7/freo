@@ -1,7 +1,8 @@
-//! Opening a 2D drawing (DXF, DWG): the part is built from its views at once, and a dialog
-//! shows what was found (views, projection method, scale) and lets those be corrected.
+//! Opening a 2D drawing (DXF, DWG): Datei ▸ Öffnen shows it as it is, in the 2D-Konstruktion.
+//! From there "Als 3D-Teil" builds a part from its views, and a dialog shows what was found
+//! (views, projection method, scale) and lets those be corrected.
 
-use super::dlgkit::{btn, combo, hline, lbl, lbl_bold, lbl_dim};
+use super::dlgkit::{combo, hline, lbl, lbl_bold, lbl_dim};
 use super::*;
 use crate::model::drawing3d::{self, Options, Projection, Role};
 use eframe::egui;
@@ -28,8 +29,47 @@ pub fn is_drawing2d(name: &str) -> bool {
 }
 
 impl App {
-    /// Datei ▸ Öffnen of a DXF or DWG file: a new part built from the drawing's views.
+    /// Datei ▸ Öffnen of a DXF or DWG file: the drawing itself, in the 2D-Konstruktion.
+    /// DWG files are converted to DXF first (LibreDWG or the ODA File Converter).
     pub fn open_drawing2d(&mut self, path: &Path) {
+        if self.d2.open {
+            let path = path.to_path_buf();
+            self.d2_discard_then(move |app| app.open_drawing2d_now(&path));
+        } else {
+            self.open_drawing2d_now(path);
+        }
+    }
+
+    fn open_drawing2d_now(&mut self, path: &Path) {
+        let is_dwg = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dwg"));
+        if is_dwg {
+            let text = match drawing3d::read_drawing_text(path) {
+                Ok(t) => t,
+                Err(e) => return self.say(format!("Zeichnung nicht geöffnet: {}", e), MsgKind::Error),
+            };
+            let dir = std::env::temp_dir().join(format!("freo-dwg-open-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            let tmp = dir.join(path.with_extension("dxf").file_name().unwrap_or_default());
+            if let Err(e) = std::fs::write(&tmp, text) {
+                return self.say(format!("Zeichnung nicht geöffnet: {}", e), MsgKind::Error);
+            }
+            self.d2_load(&tmp);
+            // the converted copy is temporary: saving asks where the DXF should go
+            self.d2.path = None;
+            if self.d2_source.as_deref() == Some(&tmp) {
+                self.d2_source = Some(path.to_path_buf());
+            }
+        } else {
+            self.d2_load(path);
+        }
+        self.add_recent(path);
+        if let Some(dir) = path.parent() {
+            self.browser_dir = dir.to_path_buf();
+        }
+    }
+
+    /// A new part built from a drawing's views (2D-Konstruktion ▸ Als 3D-Teil).
+    pub fn build_part_from_drawing(&mut self, path: &Path) {
         let opt = Options::default();
         self.build_from_drawing(path, &opt, None);
     }
@@ -77,7 +117,7 @@ impl App {
                 } else {
                     self.say(format!("{} als 3D-Teil aufgebaut ({} Ansicht(en), {} KEs).", path.display(), a.roles.len(), self.data.features.len().saturating_sub(4)), MsgKind::Success);
                 }
-                self.add_recent(&path.to_path_buf());
+                self.add_recent(path);
                 if let Some(dir) = path.parent() {
                     self.browser_dir = dir.to_path_buf();
                 }
@@ -92,7 +132,7 @@ impl App {
         let mut rebuild = false;
         let mut close = false;
         let pos = egui::pos2(ctx.screen_rect().width() - 470.0, 150.0);
-        let open = super::dlgkit::cwin(ctx, "d2_import", "2D-Zeichnung übernehmen", false, pos, 420.0, |ui| {
+        let open = super::dlgkit::cwin(ctx, "d2_import", "2D-Zeichnung übernehmen", pos, 420.0, |ui| {
             egui::Frame::NONE.inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
                 lbl_bold(ui, &d.path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
                 ui.add_space(4.0);
@@ -111,25 +151,21 @@ impl App {
                 });
                 ui.horizontal(|ui| {
                     lbl(ui, "Maßstab 1 :");
-                    ui.add(egui::TextEdit::singleline(&mut d.scale).desired_width(70.0).hint_text("auto"));
+                    ui.add(dlgkit::edit(&mut d.scale).desired_width(70.0).hint_text("auto"));
                     lbl_dim(ui, "leer = aus Bemaßung/Schriftfeld");
                 });
                 if d.single {
                     ui.horizontal(|ui| {
                         lbl(ui, "Dicke (eine Ansicht)");
-                        ui.add(egui::TextEdit::singleline(&mut d.thickness).desired_width(70.0));
+                        ui.add(dlgkit::edit(&mut d.thickness).desired_width(70.0));
                         lbl(ui, "mm");
                     });
                 }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if btn(ui, "Neu aufbauen", 120.0, 0) {
-                        rebuild = true;
-                    }
-                    if btn(ui, "OK", 80.0, 1) {
-                        close = true;
-                    }
-                });
+                match super::dlgkit::footer(ui, &[("Neu aufbauen", true)], &[("OK", true)]) {
+                    Some("Neu aufbauen") => rebuild = true,
+                    Some("OK") => close = true,
+                    _ => {}
+                }
             });
         });
         if !open || close {

@@ -73,7 +73,7 @@ impl App {
         let mat = weld::MATERIALS[a.weld_mat.min(weld::MATERIALS.len() - 1)];
         let prc = weld::PROCESSES[a.weld_proc.min(weld::PROCESSES.len() - 1)];
         let calcs: Vec<weld::SeamCalc> = welds.iter().map(|w| weld::calc(w, &topo, &mat, &prc, a.weld_plate)).collect();
-        let open = cwin(ctx, "apps_weld", "Schweißen", true, pos2(400.0, 130.0), 760.0, |ui| {
+        let open = cwin(ctx, "apps_weld", "Schweißen", pos2(400.0, 130.0), 760.0, |ui| {
             pad(ui, 10.0, |ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                 lbl_bold(ui, "Neue Naht");
@@ -82,7 +82,7 @@ impl App {
                     combo(ui, "weld_kind", 130.0, &mut a.weld_kind, &kinds, true, None);
                     lbl(ui, if a.weld_kind == 0 { "a-Maß" } else { "Blechdicke" });
                     ui.add(egui::DragValue::new(&mut a.weld_a).speed(0.1).range(0.5..=60.0).suffix(" mm"));
-                    ui.checkbox(&mut a.weld_both, "beidseitig");
+                    dlgkit::check(ui, &mut a.weld_both, "beidseitig");
                     if btn(ui, &format!("Aus {} gewählten Kante(n)", edges_sel), 210.0, if edges_sel > 0 { 1 } else { 2 }) {
                         create = true;
                     }
@@ -104,13 +104,13 @@ impl App {
                             }
                             let mut k = weld::WeldKind::ALL.iter().position(|x| *x == w.kind).unwrap_or(0);
                             let kinds: Vec<&str> = weld::WeldKind::ALL.iter().map(|k| k.name()).collect();
-                            egui::ComboBox::from_id_salt(("wk", w.id)).width(100.0).show_index(ui, &mut k, kinds.len(), |j| kinds[j]);
+                            dlgkit::list(("wk", w.id)).width(100.0).show_index(ui, &mut k, kinds.len(), |j| kinds[j]);
                             w.kind = weld::WeldKind::ALL[k];
                             ui.add(egui::DragValue::new(&mut w.a).speed(0.1).range(0.5..=60.0).suffix(" mm"));
-                            ui.checkbox(&mut w.both_sides, "");
+                            dlgkit::check(ui, &mut w.both_sides, "");
                             ui.horizontal(|ui| {
                                 let mut on = w.intermittent.is_some();
-                                if ui.checkbox(&mut on, "").changed() {
+                                if dlgkit::check(ui, &mut on, "").changed() {
                                     w.intermittent = if on { Some((50.0, 100.0)) } else { None };
                                 }
                                 if let Some((s, p)) = &mut w.intermittent {
@@ -290,7 +290,7 @@ impl App {
         }
         let (mut redo, mut sel_under, mut sel_low, mut add_draft, mut to_base, mut report) = (false, false, false, false, false, false);
         let a = &mut self.apps;
-        let open = cwin(ctx, "apps_mold", "Spritzguss/Guss – Entformbarkeit", true, pos2(420.0, 130.0), 620.0, |ui| {
+        let open = cwin(ctx, "apps_mold", "Spritzguss/Guss – Entformbarkeit", pos2(420.0, 130.0), 620.0, |ui| {
             pad(ui, 10.0, |ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                 ui.horizontal(|ui| {
@@ -479,7 +479,7 @@ impl App {
         let (mut csv, mut report) = (false, false);
         let a = &mut self.apps;
         let material = a.mold_res.as_ref().map(|r| r.material.name).unwrap_or("–");
-        let open = cwin(ctx, "apps_base", "Expert Moldbase – Formaufbau", true, pos2(460.0, 110.0), 860.0, |ui| {
+        let open = cwin(ctx, "apps_base", "Expert Moldbase – Formaufbau", pos2(460.0, 110.0), 860.0, |ui| {
             pad(ui, 10.0, |ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                 let Some(b) = &base else {
@@ -497,7 +497,7 @@ impl App {
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
                         ui.set_width(450.0);
-                        egui::Grid::new("base_plates").striped(true).num_columns(4).spacing(vec2(12.0, 4.0)).show(ui, |ui| {
+                        egui::Grid::new("base_plates").min_row_height(20.0).striped(true).num_columns(4).spacing(vec2(12.0, 4.0)).show(ui, |ui| {
                             for h in ["Platte", "Größe [mm]", "Dicke", "Werkstoff"] {
                                 ui.label(RichText::new(h).strong());
                             }
@@ -589,7 +589,7 @@ impl App {
                         p.text(
                             pos2(r.left() + 4.0, y + h / 2.0),
                             egui::Align2::LEFT_CENTER,
-                            format!("{}", apps::num(pl.thickness)),
+                            apps::num(pl.thickness).to_string(),
                             egui::FontId::proportional(10.0),
                             Color32::from_rgb(60, 66, 76),
                         );
@@ -751,7 +751,7 @@ impl App {
         let vol_cm3 = if self.result.polys.is_empty() { 0.0 } else { export::mass_properties(&self.result, self.data.density).volume / 1000.0 };
         let a = &mut self.apps;
         let job = a.fill_job.as_ref().map(|j| (j.progress(), j.stage(), j.started.elapsed().as_secs_f64()));
-        let open = cwin(ctx, "apps_fill", "Spritzgussanalyse", true, pos2(440.0, 140.0), 600.0, |ui| {
+        let open = cwin(ctx, "apps_fill", "Spritzgussanalyse", pos2(440.0, 140.0), 600.0, |ui| {
             pad(ui, 10.0, |ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                 ui.horizontal(|ui| {
@@ -771,10 +771,10 @@ impl App {
                 });
                 ui.horizontal(|ui| {
                     lbl(ui, "Anschnitt");
-                    if ui.radio(!a.fill_gate_sel, "Automatisch (dickste Stelle, zentral)").clicked() {
+                    if dlgkit::choice(ui, !a.fill_gate_sel, "Automatisch (dickste Stelle, zentral)").clicked() {
                         a.fill_gate_sel = false;
                     }
-                    if ui.radio(a.fill_gate_sel, "Ausgewählte Fläche/Kante").clicked() {
+                    if dlgkit::choice(ui, a.fill_gate_sel, "Ausgewählte Fläche/Kante").clicked() {
                         a.fill_gate_sel = true;
                     }
                 });
@@ -858,6 +858,8 @@ impl App {
                 _ => None,
             },
             keep_skin: self.apps.gen_skin,
+            keep_faces: vec![],
+            make: Default::default(),
         };
         if let Some(j) = &self.apps.gen_job {
             j.cancel();
@@ -904,7 +906,7 @@ impl App {
         let (mut start, mut stop, mut define, mut stl) = (false, false, false, false);
         let a = &mut self.apps;
         let job = a.gen_job.as_ref().map(|j| (j.progress(), j.stage(), j.started.elapsed().as_secs_f64()));
-        let open = cwin(ctx, "apps_gen", "Generatives Design", true, pos2(430.0, 140.0), 560.0, |ui| {
+        let open = cwin(ctx, "apps_gen", "Generatives Design", pos2(430.0, 140.0), 560.0, |ui| {
             pad(ui, 10.0, |ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                 ui.label(RichText::new("Das Teil ist der Bauraum. Lasten und Randbedingungen kommen aus der aktiven Struktur-Studie; wo sie angreifen, bleibt Material stehen. Berechnet wird die steifste Form mit dem gewählten Materialanteil.").color(dlgkit_dim()));
@@ -939,7 +941,7 @@ impl App {
                 ui.horizontal(|ui| {
                     lbl(ui, "Symmetrie");
                     combo(ui, "gen_sym", 150.0, &mut a.gen_sym, &["keine", "Ebene ⟂ X", "Ebene ⟂ Y", "Ebene ⟂ Z"], true, None);
-                    ui.checkbox(&mut a.gen_skin, "Außenhaut erhalten");
+                    dlgkit::check(ui, &mut a.gen_skin, "Außenhaut erhalten");
                 });
                 if let Some((p, s, t)) = &job {
                     stop = progress_row(ui, *p, s, *t);
@@ -1056,7 +1058,7 @@ impl App {
     pub fn gdt_window(&mut self, ctx: &egui::Context) {
         let (mut redo, mut apply, mut pick) = (false, false, None);
         let a = &mut self.apps;
-        let open = cwin(ctx, "apps_gdt", "GD&T Advisor", true, pos2(400.0, 120.0), 700.0, |ui| {
+        let open = cwin(ctx, "apps_gdt", "GD&T Advisor", pos2(400.0, 120.0), 700.0, |ui| {
             pad(ui, 10.0, |ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                 ui.horizontal(|ui| {
@@ -1073,10 +1075,10 @@ impl App {
                 egui::ScrollArea::vertical().max_height(340.0).id_salt("gdt_items").show(ui, |ui| {
                     for (i, it) in a.gdt_items.iter_mut().enumerate() {
                         ui.horizontal(|ui| {
-                            ui.checkbox(&mut it.on, "");
+                            dlgkit::check(ui, &mut it.on, "");
                             let icon = match &it.what {
                                 adv::Proposal::Datum { letter } => format!("[{}]", letter),
-                                adv::Proposal::Gtol { ch, .. } => format!("{}", gchar_symbol(*ch)),
+                                adv::Proposal::Gtol { ch, .. } => gchar_symbol(*ch).to_string(),
                             };
                             ui.label(RichText::new(icon).monospace().strong().color(Color32::from_rgb(20, 70, 150)));
                             if ui.link(&it.label).clicked() {
@@ -1180,7 +1182,7 @@ impl App {
             .render
             .as_ref()
             .map(|r| (r.samples.load(std::sync::atomic::Ordering::Relaxed), r.settings.max_samples, r.started.elapsed().as_secs_f64(), r.settings.width, r.settings.height));
-        let open = cwin(ctx, "apps_render", "Render Studio", true, pos2(300.0, 90.0), 980.0, |ui| {
+        let open = cwin(ctx, "apps_render", "Render Studio", pos2(300.0, 90.0), 980.0, |ui| {
             pad(ui, 10.0, |ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                 ui.horizontal_top(|ui| {
@@ -1193,8 +1195,8 @@ impl App {
                         let names: Vec<&str> = raytrace::MATERIALS.iter().map(|m| m.name).collect();
                         combo(ui, "render_mat", 240.0, &mut a.render_mat, &names, true, None);
                         lbl_dim(ui, "Kunststoffe und Lack in der Farbe des Teils (Darstellung ▸ Erscheinungsbild).");
-                        ui.checkbox(&mut a.render_ground, "Boden mit Schatten");
-                        ui.add_enabled(a.render_ground, egui::Checkbox::new(&mut a.render_mirror, "Boden spiegelnd"));
+                        dlgkit::check(ui, &mut a.render_ground, "Boden mit Schatten");
+                        ui.add_enabled_ui(a.render_ground, |ui| dlgkit::check(ui, &mut a.render_mirror, "Boden spiegelnd")).inner;
                         lbl_bold(ui, "Hauptlicht");
                         ui.add(egui::Slider::new(&mut a.render_az, -180.0..=180.0).text("Richtung").suffix("°"));
                         ui.add(egui::Slider::new(&mut a.render_el, 5.0..=89.0).text("Höhe").suffix("°"));
@@ -1215,7 +1217,7 @@ impl App {
                             }
                         });
                         if let Some((n, m, t, _, _)) = status {
-                            ui.add(egui::ProgressBar::new(n as f32 / m as f32).text(format!("{} / {} Durchgänge · {:.0} s", n, m, t)));
+                            ui.add(egui::ProgressBar::new(n as f32 / m as f32).corner_radius(1.0).text(format!("{} / {} Durchgänge · {:.0} s", n, m, t)));
                         }
                         ui.label(RichText::new("Gerendert wird die aktuelle Ansicht des Grafikfensters.").size(12.0).color(dlgkit_dim()));
                     });

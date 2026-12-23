@@ -22,7 +22,7 @@ fn extrude(plane: PlaneRef, sk: Sketch, depth: f64, remove: bool) -> FeatureKind
 }
 
 fn top_face(y: f64) -> PlaneRef {
-    PlaneRef::Face(FaceRef { point: V3::new(0.0, y, 0.0), normal: V3::Y })
+    PlaneRef::Face(FaceRef { point: V3::new(0.0, y, 0.0), normal: V3::Y, owner: None, key: None })
 }
 
 fn report(name: &str, r: &RegenResult, out: &str) {
@@ -76,7 +76,7 @@ fn main() {
     report("03_rounds", &regen::run(&m), &out);
     let FeatureKind::Shell(mut sh) = FeatureKind::new_shell() else { unreachable!() };
     sh.thickness = Dim::v(3.0);
-    sh.faces = vec![FaceRef { point: V3::new(0.0, 0.0, 0.0), normal: -V3::Y }];
+    sh.faces = vec![FaceRef { point: V3::new(0.0, 0.0, 0.0), normal: -V3::Y, owner: None, key: None }];
     m.features.push(feat(14, "Shell 1", FeatureKind::Shell(sh)));
     report("04_shell", &regen::run(&m), &out);
 
@@ -125,7 +125,7 @@ fn main() {
     m.features.push(feat(
         10,
         "Sweep 1",
-        FeatureKind::Sweep(SweepDef { plane: Some(PlaneRef::Datum(FRONT_ID)), trajectory: t, section: sec, remove: false, mode: SweepMode::Normal, section2: Sketch::default() }),
+        FeatureKind::Sweep(SweepDef { plane: Some(PlaneRef::Datum(FRONT_ID)), trajectory: t, section: sec, remove: false, mode: SweepMode::Normal, section2: Sketch::default(), surface: false, capped: false, trajectories: vec![], orient: SweepOrient::NormalToTrajectory, orient_dir: None, orient_plane: None, x_traj: None }),
     ));
     report("06_sweep_pipe", &regen::run(&m), &out);
 
@@ -140,13 +140,15 @@ fn main() {
             flip: false,
             remove: false,
             rotational: false,
+            surface: false,
+            capped: false,
         }),
     ));
     report("07_blend", &regen::run(&m), &out);
 
     // 4. Parametric: same block driven by relations
     let mut m = ModelData::new_part("PARAM");
-    m.parameters.push(Parameter { name: "W".into(), expr: "150".into(), note: String::new() });
+    m.parameters.push(Parameter { name: "W".into(), expr: "150".into(), note: String::new(), kind: Default::default(), unit: String::new() });
     m.relations = "H = W / 3".into();
     let FeatureKind::Extrude(mut e) = extrude(PlaneRef::Datum(TOP_ID), Sketch::rect(150.0, 50.0, 0.0, 0.0), 10.0, false) else { unreachable!() };
     e.depth = Dim("H".into());

@@ -486,8 +486,8 @@ fn face_points(t: &Topology, f: usize, pl: &Placement) -> Vec<V3> {
 fn face_seams(ctx: &Ctx, a: u64, fa: &FaceRef, b: u64, fb: &FaceRef) -> Result<Vec<Seam>, String> {
     let (ca, pa, pla) = ctx.comp(a).ok_or("Komponente der ersten Fläche fehlt")?;
     let (cb, pb, plb) = ctx.comp(b).ok_or("Komponente der zweiten Fläche fehlt")?;
-    let ia = pa.topo.match_face(fa.point, fa.normal).ok_or_else(|| format!("Fläche an {} nicht mehr gefunden", ca.part))?;
-    let ib = pb.topo.match_face(fb.point, fb.normal).ok_or_else(|| format!("Fläche an {} nicht mehr gefunden", cb.part))?;
+    let ia = pa.topo.match_ref(&fa).ok_or_else(|| format!("Fläche an {} nicht mehr gefunden", ca.part))?;
+    let ib = pb.topo.match_ref(&fb).ok_or_else(|| format!("Fläche an {} nicht mehr gefunden", cb.part))?;
     let na = pla.vector(pa.topo.faces[ia].normal);
     let nb = plb.vector(pb.topo.faces[ib].normal);
     let qa = face_points(&pa.topo, ia, &pla);

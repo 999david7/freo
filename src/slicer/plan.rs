@@ -8,6 +8,7 @@ use super::mesh::Mesh;
 use super::poly::{self, Contour, Pt, Shape, Shapes};
 use super::slice;
 use super::support;
+use super::advanced::{ir::Source, patterns, walls};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, PartialOrd, Ord)]
@@ -25,10 +26,12 @@ pub enum Role {
     Brim,
     Support,
     SupportInterface,
+    /// variable-width fill of gaps between walls (A04)
+    GapFill,
 }
 
 impl Role {
-    pub const ALL: [Role; 13] = [
+    pub const ALL: [Role; 14] = [
         Role::OuterWall,
         Role::InnerWall,
         Role::OverhangWall,
@@ -42,6 +45,7 @@ impl Role {
         Role::Brim,
         Role::Support,
         Role::SupportInterface,
+        Role::GapFill,
     ];
     pub fn name(&self) -> &'static str {
         match self {
@@ -58,6 +62,7 @@ impl Role {
             Role::Brim => "Rand",
             Role::Support => "Stützen",
             Role::SupportInterface => "Stützen-Schnittstelle",
+            Role::GapFill => "Spaltfüllung",
         }
     }
     /// G-code `;TYPE:` comment as PrusaSlicer/Orca write it (understood by Klipper/Moonraker
@@ -77,6 +82,7 @@ impl Role {
             Role::Brim => "Brim",
             Role::Support => "Support",
             Role::SupportInterface => "Support interface",
+            Role::GapFill => "Gap infill",
         }
     }
     /// Orca's feature colours.
@@ -95,6 +101,7 @@ impl Role {
             Role::Brim => [0, 135, 110],
             Role::Support => [0, 255, 0],
             Role::SupportInterface => [0, 128, 0],
+            Role::GapFill => [255, 255, 255],
         }
     }
     pub fn is_wall(&self) -> bool {
@@ -119,6 +126,9 @@ pub struct Path {
     pub accel: f64,
     /// spiral vase: z climbs one layer height along the path
     pub spiral: bool,
+    /// per-point extras of the advanced pipeline (non-planar Z, variable width, flow ramps,
+    /// tool, orientation, provenance); empty for a conventional planar path
+    pub ext: super::advanced::ir::PathExt,
 }
 
 impl Path {
@@ -151,6 +161,9 @@ pub struct Layer {
     pub inner: Shapes,
     /// the part's outline on this layer
     pub outline: Shapes,
+    /// object index when printing object by object (B10); layers of one object are
+    /// consecutive and Z restarts with the next object
+    pub object: u16,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -163,6 +176,8 @@ pub struct Plan {
     pub max_z: f64,
     /// overhang analysis and what the support generator did
     pub support: support::Report,
+    /// what the advanced features did (non-planar regions, warps, validation, estimates)
+    pub adv: super::advanced::Report,
 }
 
 pub struct Progress {
@@ -179,13 +194,13 @@ impl Default for Progress {
 }
 
 impl Progress {
-    fn set(&self, stage: &str, permille: usize) {
+    pub fn set(&self, stage: &str, permille: usize) {
         if let Ok(mut s) = self.stage.lock() {
             *s = stage.into();
         }
         self.done.store(permille.min(1000), Ordering::Relaxed);
     }
-    fn cancelled(&self) -> bool {
+    pub fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
     }
 }
@@ -214,6 +229,12 @@ struct Fill {
     flow: f64,
     /// keep the generated order (monotonic)
     keep_order: bool,
+    /// extruder (multi-material modifiers)
+    tool: u8,
+    /// printed before the island's walls (arc overhangs grow from the supported edge)
+    before_walls: bool,
+    /// speed override (mm/s)
+    speed: Option<f64>,
 }
 
 struct WallLoop {
@@ -226,6 +247,9 @@ struct Island {
     walls: Vec<WallLoop>,
     fills: Vec<Fill>,
     centre: Pt,
+    outline: Shapes,
+    /// variable-width gap fill: centre line and width per point (A04)
+    gaps: Vec<(Vec<Pt>, Vec<f64>)>,
 }
 
 #[derive(Default)]
@@ -234,6 +258,42 @@ struct LayerWork {
     support: Vec<Fill>,
     ironing: Vec<Fill>,
     inner: Shapes,
+    /// arc overhangs planned / refused (B03)
+    arcs: (usize, usize),
+}
+
+/// Inputs of the advanced per-layer features that are the same for every layer.
+struct Extra {
+    lo: [f64; 3],
+    hi: [f64; 3],
+    stress: Option<patterns::StressField>,
+}
+
+/// Emits ordered fills as paths.
+fn emit_fills(fills: Vec<Fill>, q: &Process, pos: &mut Pt, out: &mut Vec<Path>, mk: &dyn Fn(Role, Vec<Pt>, bool, f64, f64) -> Path) {
+    for fill in fills {
+        let lines = if fill.keep_order { fill.lines } else { order_lines(fill.lines, pos) };
+        let lines = if q.infill_combine_connect && !matches!(fill.role, Role::Bridge) && !fill.before_walls {
+            connect(lines, &fill.region, (fill.spacing * 3.0).max(fill.width * 2.5), fill.width)
+        } else {
+            lines
+        };
+        for l in lines {
+            if l.pts.len() < 2 {
+                continue;
+            }
+            let mut path = mk(fill.role, l.pts, l.closed, fill.width, fill.flow);
+            if let Some(v) = fill.speed {
+                path.speed = path.speed.min(v);
+            }
+            path.ext.tool = fill.tool;
+            if fill.before_walls {
+                path.ext.source = Source::ArcOverhang;
+            }
+            *pos = path.end();
+            out.push(path);
+        }
+    }
 }
 
 fn centroid(s: &Shape) -> Pt {
@@ -484,6 +544,8 @@ impl Speeds<'_> {
         let base = match role {
             Role::OuterWall => q.outer_wall_speed,
             Role::InnerWall => q.inner_wall_speed,
+            // narrow beads of varying width: like Orca's gap infill, slower than inner walls
+            Role::GapFill => q.inner_wall_speed * 0.6,
             Role::OverhangWall => q.overhang_speed,
             Role::TopSurface => q.top_speed,
             Role::BottomSurface | Role::InternalSolid => q.solid_speed,
@@ -528,8 +590,15 @@ impl Speeds<'_> {
     }
 }
 
-/// Slices the placed mesh (printer coordinates) and plans every layer's tool paths.
+/// Slices the placed mesh (printer coordinates) and plans every layer's tool paths, with the
+/// advanced features of `Process::adv` (see `slicer::advanced`).
 pub fn plan(mesh: &Mesh, s: &Settings, prog: &Progress) -> Result<Plan, String> {
+    super::advanced::pipeline::plan(mesh, s, prog)
+}
+
+/// The planar planner. `bounds`: layer (bottom, top) heights to use instead of uniform layers
+/// (adaptive layer height).
+pub fn plan_core(mesh: &Mesh, s: &Settings, prog: &Progress, bounds: Option<Vec<(f64, f64)>>) -> Result<Plan, String> {
     let errs = s.validate();
     if !errs.is_empty() {
         return Err(errs.join("\n"));
@@ -559,7 +628,7 @@ pub fn plan(mesh: &Mesh, s: &Settings, prog: &Progress) -> Result<Plan, String> 
         warnings.push(format!("Das Teil ragt über das Druckbett ({:.0} × {:.0} mm) hinaus.", bed.0, bed.1));
     }
     prog.set("Schneiden", 10);
-    let bounds = slice::layer_bounds(q.first_layer_height, q.layer_height, hi.z);
+    let bounds = bounds.unwrap_or_else(|| slice::layer_bounds(q.first_layer_height, q.layer_height, hi.z));
     if bounds.is_empty() {
         return Err("Das Teil ist zu flach zum Drucken.".into());
     }
@@ -587,6 +656,12 @@ pub fn plan(mesh: &Mesh, s: &Settings, prog: &Progress) -> Result<Plan, String> 
             slices[0] = c;
         }
     }
+    // G11: holes grow by the compensation (printed holes come out small)
+    if q.adv.hole_comp.abs() > 1e-9 {
+        for sl in slices.iter_mut() {
+            *sl = compensate_holes(sl, q.adv.hole_comp);
+        }
+    }
     prog.set("Stützen", 150);
     let sup = support::generate(&slices, &heights, q, q.support_width);
     {
@@ -607,6 +682,46 @@ pub fn plan(mesh: &Mesh, s: &Settings, prog: &Progress) -> Result<Plan, String> 
     if prog.cancelled() {
         return Err(CANCELLED.into());
     }
+    // ---- inputs of the advanced per-layer features ----
+    let a = &q.adv;
+    use super::advanced::settings::{DensityField as Df, InfillExt as Ie, Texture as Tx};
+    let stress = if a.stress_file.trim().is_empty() {
+        if a.infill_ext == Ie::Stress || a.density_field == Df::Stress {
+            warnings.push("Spannungsorientierte Füllung: keine Spannungsdatei geladen, die Füllung bleibt beim gewählten Muster bzw. bei der Mindestdichte.".into());
+        }
+        None
+    } else {
+        let text = std::fs::read_to_string(a.stress_file.trim()).map_err(|e| format!("Spannungsdatei „{}“: {}", a.stress_file, e))?;
+        Some(patterns::StressField::parse(&text)?)
+    };
+    let extra = Extra { lo: [lo.x, lo.y, lo.z], hi: [hi.x, hi.y, hi.z], stress };
+    let tex_img = if a.texture == Tx::Image { Some(walls::Gray::load(a.texture_image.trim())?) } else { None };
+    // A09: outer walls of shallow slopes in sublayers
+    let ksub = a.outer_sublayers.clamp(1, 8) as usize;
+    let mut sub: Vec<Option<Vec<Shapes>>> = vec![None; n];
+    if ksub > 1 && !q.spiral_vase {
+        let mut planes = vec![];
+        for i in 1..n {
+            for j in 0..ksub {
+                planes.push(bounds[i].0 + (j as f64 + 0.5) * heights[i] / ksub as f64);
+            }
+        }
+        let cut = slice::slice_mesh(mesh, &planes, q.resolution);
+        let lim = 1.0 / a.sublayer_slope.clamp(1.0, 89.0).to_radians().tan();
+        for i in 1..n {
+            let set: Vec<Shapes> = cut[(i - 1) * ksub..i * ksub].to_vec();
+            let per: f64 = slices[i].iter().flat_map(|sh| sh.iter()).map(poly::contour_len).sum();
+            if per <= 0.0 {
+                continue;
+            }
+            let (b, t) = (&set[0], &set[ksub - 1]);
+            let shift = (poly::area(&poly::diff(b, t)) + poly::area(&poly::diff(t, b))) / per * ksub as f64 / (ksub - 1) as f64;
+            if shift / heights[i] > lim {
+                sub[i] = Some(set);
+            }
+        }
+    }
+    let sub_layers = sub.iter().filter(|s| s.is_some()).count();
     prog.set("Wände und Füllung", 250);
     // ---- regions and fills per layer, in parallel ----
     let done = AtomicUsize::new(0);
@@ -615,14 +730,14 @@ pub fn plan(mesh: &Mesh, s: &Settings, prog: &Progress) -> Result<Plan, String> 
     let chunk = n.div_ceil(threads);
     std::thread::scope(|sc| {
         for (ci, slot) in work.chunks_mut(chunk).enumerate() {
-            let (slices, heights, sup, done) = (&slices, &heights, &sup, &done);
+            let (slices, heights, sup, done, x) = (&slices, &heights, &sup, &done, &extra);
             sc.spawn(move || {
                 for (k, out) in slot.iter_mut().enumerate() {
                     if prog.cancelled() {
                         return;
                     }
                     let i = ci * chunk + k;
-                    *out = layer_work(i, slices, heights, q, f, sup);
+                    *out = layer_work(i, slices, heights, q, f, sup, x);
                     let d = done.fetch_add(1, Ordering::Relaxed) + 1;
                     prog.done.store(250 + d * 600 / n, Ordering::Relaxed);
                 }
@@ -689,10 +804,18 @@ pub fn plan(mesh: &Mesh, s: &Settings, prog: &Progress) -> Result<Plan, String> 
     if q.spiral_vase {
         spiral_from = (q.bottom_layers as usize).max(1);
     }
+    let arcs = work.iter().fold((0, 0), |s, w| (s.0 + w.arcs.0, s.1 + w.arcs.1));
+    let mut notes = vec![];
+    if a.arc_overhang {
+        notes.push(format!("Bogen-Überhänge (B03): {} Bereiche als Bögen, {} als Brücke (nicht verankert oder zu groß)", arcs.0, arcs.1));
+    }
+    if ksub > 1 {
+        notes.push(format!("Unterschichten (A09): {} Schichten mit {} Außenwand-Unterschichten", sub_layers, ksub));
+    }
     for (i, lw) in work.into_iter().enumerate() {
         let h = heights[i];
         z += h;
-        let mut layer = Layer { z, h, paths: vec![], inner: lw.inner, outline: slices[i].clone() };
+        let mut layer = Layer { z, h, paths: vec![], inner: lw.inner, outline: slices[i].clone(), object: 0 };
         let first = i == 0;
         let tol = (q.resolution * 0.5).max(1e-4);
         let mk = |role: Role, pts: Vec<Pt>, closed: bool, w: f64, flow: f64| -> Path {
@@ -719,7 +842,7 @@ pub fn plan(mesh: &Mesh, s: &Settings, prog: &Progress) -> Result<Plan, String> 
                     clean.push(pt);
                 }
             }
-            Path { role, pts: clean, closed, width: w, height: h, flow, speed: v, accel: a, spiral: false }
+            Path { role, pts: clean, closed, width: w, height: h, flow, speed: v, accel: a, spiral: false, ext: Default::default() }
         };
         if (i as u32) < q.skirt_height.max(1) && !skirt.is_empty() {
             for l in order_lines(skirt.clone(), &mut pos) {
@@ -759,6 +882,39 @@ pub fn plan(mesh: &Mesh, s: &Settings, prog: &Progress) -> Result<Plan, String> 
             };
             let isl = islands[ii].take().unwrap();
             let maxd = isl.walls.iter().map(|w| w.depth).max().unwrap_or(0);
+            let (pre, post): (Vec<Fill>, Vec<Fill>) = isl.fills.into_iter().partition(|f| f.before_walls);
+            emit_fills(pre, q, &mut pos, &mut layer.paths, &mk);
+            let above: Option<&Shapes> = slices.get(i + 1);
+            let h_next = heights.get(i + 1).copied();
+            // A09: the outer wall in sublayers, lowest first, before every other wall (the
+            // nozzle must not pass over inner walls that are already printed to full height)
+            let subbed = !first && i < spiral_from && sub[i].is_some() && isl.walls.iter().any(|w| w.depth == 0 && w.closed);
+            if subbed {
+                let set = sub[i].as_ref().unwrap();
+                let w = q.outer_wall_width;
+                let near = poly::offset(&isl.outline, (h * 3.0).max(1.0));
+                for (j, sl) in set.iter().enumerate() {
+                    let zj = z - h + (j + 1) as f64 * h / ksub as f64;
+                    for sh in poly::offset(&poly::inter(sl, &near), -w * 0.5) {
+                        for c in sh {
+                            if c.len() < 3 {
+                                continue;
+                            }
+                            let si = seam_index(&c, q, &prev_seams, pos, &mut rng);
+                            let mut path = mk(Role::OuterWall, rotate_to(&c, si), true, w, 1.0);
+                            let np = path.pts.len();
+                            path.ext.z = vec![zj; np];
+                            path.ext.h = vec![h / ksub as f64; np];
+                            path.ext.source = Source::Sublayer;
+                            pos = path.start();
+                            if j + 1 == ksub {
+                                seams_here.push(path.pts[0]);
+                            }
+                            layer.paths.push(path);
+                        }
+                    }
+                }
+            }
             let order: Vec<usize> = match q.wall_order {
                 WallOrder::InnerOuter => (0..=maxd).rev().collect(),
                 WallOrder::OuterInner => (0..=maxd).collect(),
@@ -794,6 +950,9 @@ pub fn plan(mesh: &Mesh, s: &Settings, prog: &Progress) -> Result<Plan, String> 
                     }
                 }
                 for wl in sorted {
+                    if subbed && depth == 0 && wl.closed {
+                        continue;
+                    }
                     let role = if depth == 0 { Role::OuterWall } else { Role::InnerWall };
                     let w = if first { q.first_layer_width } else if depth == 0 { q.outer_wall_width } else { q.inner_wall_width };
                     let mut pts = wl.pts.clone();
@@ -802,12 +961,19 @@ pub fn plan(mesh: &Mesh, s: &Settings, prog: &Progress) -> Result<Plan, String> 
                         Fuzzy::Outer => depth == 0,
                         Fuzzy::All => true,
                     };
+                    // D03..D06: surface textures displace the outer wall along its normal
+                    if depth == 0 && wl.closed && !first && a.texture != Tx::None && i < spiral_from {
+                        pts = walls::texture_loop(&pts, z, isl.centre, a, tex_img.as_ref(), p.nozzle, w * 0.5);
+                    }
                     if fuzzy {
                         pts = fuzz(&pts, wl.closed, q.fuzzy_point_dist, q.fuzzy_thickness, &mut rng);
                     }
                     if wl.closed {
                         let painted = if depth == 0 { painted_seam(&pts, q, z) } else { None };
-                        let si = painted.unwrap_or_else(|| seam_index(&pts, q, &prev_seams, pos, &mut rng));
+                        let mut si = painted.unwrap_or_else(|| if a.seam_scored { walls::seam_scored(&pts, pos, a) } else { seam_index(&pts, q, &prev_seams, pos, &mut rng) });
+                        if a.seam_stagger && painted.is_none() {
+                            si = walls::stagger(&pts, si, i, a.seam_stagger_step);
+                        }
                         pts = rotate_to(&pts, si);
                         if depth == 0 {
                             seams_here.push(pts[0]);
@@ -821,6 +987,14 @@ pub fn plan(mesh: &Mesh, s: &Settings, prog: &Progress) -> Result<Plan, String> 
                         continue;
                     }
                     let runs = split_overhang(&pts, wl.closed, if depth == 0 { lower.as_ref() } else { None }, role);
+                    // D01: scarf seam on whole outer loops (an overhang split keeps the plain seam)
+                    if a.scarf_seam && depth == 0 && wl.closed && !first && runs.len() == 1 && runs[0].0 == Role::OuterWall {
+                        let mut path = mk(Role::OuterWall, pts, true, w, 1.0);
+                        walls::scarf(&mut path, z, a);
+                        pos = path.end();
+                        layer.paths.push(path);
+                        continue;
+                    }
                     let nruns = runs.len();
                     for (ri, (r, mut v)) in runs.into_iter().enumerate() {
                         // seam gap: stop a little before closing the loop
@@ -829,29 +1003,50 @@ pub fn plan(mesh: &Mesh, s: &Settings, prog: &Progress) -> Result<Plan, String> 
                         }
                         if v.len() >= 2 {
                             let flow = 1.0;
-                            let path = mk(r, v, false, w, flow);
+                            let mut path = mk(r, v, false, w, flow);
+                            // B02: odd inner loops half a layer up
+                            if a.brick_layers && depth > 0 && i < spiral_from {
+                                let cover = |pt: Pt| above.is_some_and(|s| poly::in_shapes(s, pt));
+                                walls::apply_brick(&mut path, depth, z, h, first, h_next, &cover);
+                            }
                             pos = path.end();
                             layer.paths.push(path);
                         }
                     }
                 }
             }
-            for fill in isl.fills {
-                let lines = if fill.keep_order { fill.lines } else { order_lines(fill.lines, &mut pos) };
-                let lines = if q.infill_combine_connect && !matches!(fill.role, Role::Bridge) {
-                    connect(lines, &fill.region, (fill.spacing * 3.0).max(fill.width * 2.5), fill.width)
-                } else {
-                    lines
-                };
-                for l in lines {
-                    if l.pts.len() < 2 {
-                        continue;
-                    }
-                    let path = mk(fill.role, l.pts, l.closed, fill.width, fill.flow);
-                    pos = path.end();
-                    layer.paths.push(path);
+            // A04: gap fill, nearest end first, width per point
+            let mut gaps: Vec<(Vec<Pt>, Vec<f64>)> = isl.gaps;
+            while !gaps.is_empty() {
+                let k = (0..gaps.len())
+                    .min_by(|&x, &y| {
+                        let d = |g: &(Vec<Pt>, Vec<f64>)| poly::dist2(pos, g.0[0]).min(poly::dist2(pos, *g.0.last().unwrap()));
+                        d(&gaps[x]).partial_cmp(&d(&gaps[y])).unwrap()
+                    })
+                    .unwrap();
+                let (mut pts, mut ws) = gaps.swap_remove(k);
+                if poly::dist2(pos, *pts.last().unwrap()) < poly::dist2(pos, pts[0]) {
+                    pts.reverse();
+                    ws.reverse();
                 }
+                let wm = ws.iter().sum::<f64>() / ws.len() as f64;
+                let (v, acc) = sp.of(Role::GapFill, i, ws.iter().cloned().fold(0.0, f64::max), h);
+                let path = Path {
+                    role: Role::GapFill,
+                    pts,
+                    closed: false,
+                    width: wm,
+                    height: h,
+                    flow: 1.0,
+                    speed: v,
+                    accel: acc,
+                    spiral: false,
+                    ext: super::advanced::ir::PathExt { w: ws, source: Source::GapFill, ..Default::default() },
+                };
+                pos = path.end();
+                layer.paths.push(path);
             }
+            emit_fills(post, q, &mut pos, &mut layer.paths, &mk);
         }
         for fill in lw.ironing {
             let lines = order_lines(fill.lines, &mut pos);
@@ -892,7 +1087,22 @@ pub fn plan(mesh: &Mesh, s: &Settings, prog: &Progress) -> Result<Plan, String> 
     }
     let max_z = layers.last().map(|l| l.z).unwrap_or(0.0);
     prog.set("Fertig", 900);
-    Ok(Plan { layers, warnings, first_min: fmin, first_max: fmax, max_z, support: sup.report.clone() })
+    Ok(Plan { layers, warnings, first_min: fmin, first_max: fmax, max_z, support: sup.report.clone(), adv: super::advanced::Report { used: notes, ..Default::default() } })
+}
+
+/// Holes (inner contours) grow by `d`, outlines stay (G11).
+fn compensate_holes(sl: &Shapes, d: f64) -> Shapes {
+    let mut out: Shapes = vec![];
+    for sh in sl {
+        let outer: Shapes = vec![vec![sh[0].clone()]];
+        if sh.len() == 1 {
+            out.push(sh.clone());
+            continue;
+        }
+        let holes: Shapes = sh[1..].iter().map(|h| vec![h.iter().rev().cloned().collect()]).collect();
+        out.extend(poly::diff(&outer, &poly::offset(&holes, d)));
+    }
+    out
 }
 
 fn trim_end(v: &mut Vec<Pt>, mut d: f64) {
@@ -914,7 +1124,7 @@ fn trim_end(v: &mut Vec<Pt>, mut d: f64) {
 }
 
 /// Everything about one layer that does not depend on the order of printing.
-fn layer_work(i: usize, slices: &[Shapes], heights: &[f64], q: &Process, _f: &Filament, sup: &support::SupportLayers) -> LayerWork {
+fn layer_work(i: usize, slices: &[Shapes], heights: &[f64], q: &Process, _f: &Filament, sup: &support::SupportLayers, x: &Extra) -> LayerWork {
     let n = slices.len();
     let h = heights[i];
     let first = i == 0;
@@ -1021,44 +1231,105 @@ fn layer_work(i: usize, slices: &[Shapes], heights: &[f64], q: &Process, _f: &Fi
                 let reg = fill_region(&boundary, &bottom, ss, ov);
                 if first {
                     let lines = infill::solid(q.bottom_pattern, &reg, ss, angle);
-                    fills.push(Fill { role: Role::BottomSurface, lines, region: reg, width: solid_w, spacing: ss, flow: 1.0, keep_order: matches!(q.bottom_pattern, InfillPattern::Monotonic) });
+                    fills.push(Fill { role: Role::BottomSurface, lines, region: reg, width: solid_w, spacing: ss, flow: 1.0, keep_order: matches!(q.bottom_pattern, InfillPattern::Monotonic), tool: 0, before_walls: false, speed: None });
                 } else {
                     for bsh in poly::drop_small(reg, ss * ss) {
+                        if q.adv.arc_overhang {
+                            match walls::arc_fronts(&bsh, below, ss, solid_w, q.adv.arc_max_area) {
+                                Some(fronts) if !fronts.is_empty() => {
+                                    out.arcs.0 += 1;
+                                    let lines = fronts.into_iter().map(Line::open).collect();
+                                    fills.push(Fill { role: Role::Bridge, lines, region: vec![bsh], width: solid_w, spacing: ss, flow: 1.0, keep_order: true, tool: 0, before_walls: true, speed: Some(q.adv.arc_speed) });
+                                    continue;
+                                }
+                                _ => out.arcs.1 += 1,
+                            }
+                        }
                         let r1: Shapes = vec![bsh];
                         let a = infill::bridge_angle(&r1, ss);
                         let lines = infill::monotonic_order(infill::parallel_centred(&r1, a, ss), a).into_iter().map(Line::open).collect();
-                        fills.push(Fill { role: Role::Bridge, lines, region: r1, width: solid_w, spacing: ss, flow: q.bridge_flow, keep_order: true });
+                        fills.push(Fill { role: Role::Bridge, lines, region: r1, width: solid_w, spacing: ss, flow: q.bridge_flow, keep_order: true, tool: 0, before_walls: false, speed: None });
                     }
                 }
             }
             if !internal.is_empty() {
                 let reg = poly::drop_small(fill_region(&boundary, &internal, ss, ov), ss * ss * 0.5);
                 let lines = infill::solid(q.solid_pattern, &reg, ss, angle);
-                fills.push(Fill { role: Role::InternalSolid, lines, region: reg, width: solid_w, spacing: ss, flow: 1.0, keep_order: matches!(q.solid_pattern, InfillPattern::Monotonic | InfillPattern::ZigZag) });
+                fills.push(Fill { role: Role::InternalSolid, lines, region: reg, width: solid_w, spacing: ss, flow: 1.0, keep_order: matches!(q.solid_pattern, InfillPattern::Monotonic | InfillPattern::ZigZag), tool: 0, before_walls: false, speed: None });
             }
             if !sparse.is_empty() {
                 let reg = fill_region(&boundary, &sparse, fs, ov);
                 let z = heights[..=i].iter().sum::<f64>();
-                let lines = infill::sparse(q.infill_pattern, &reg, fs, q.infill_density, q.infill_angle, z, i);
-                fills.push(Fill { role: Role::SparseInfill, lines, region: reg, width: sparse_w, spacing: fs / q.infill_density.max(0.01), flow: 1.0, keep_order: false });
+                let a = &q.adv;
+                let advanced = a.infill_ext != super::advanced::settings::InfillExt::Classic
+                    || a.density_field != super::advanced::settings::DensityField::Uniform
+                    || !a.infill_bands.is_empty()
+                    || a.modifiers.iter().any(|m| m.enabled);
+                if advanced {
+                    let c = patterns::Ctx { q, z: z - h * 0.5, layer: i, ls: fs, solid_ls: ss, stress: x.stress.as_ref() };
+                    let mods: Vec<_> = a.modifiers.iter().filter(|m| m.enabled).cloned().collect();
+                    for part in patterns::sparse_layer(&c, &reg, x.lo, x.hi, &mods) {
+                        let role = if part.solid { Role::InternalSolid } else { Role::SparseInfill };
+                        let (w, sp) = if part.solid { (solid_w, ss) } else { (sparse_w, fs / part.density.max(0.01)) };
+                        fills.push(Fill { role, lines: part.lines, region: reg.clone(), width: w, spacing: sp, flow: 1.0, keep_order: false, tool: part.tool, before_walls: false, speed: None });
+                    }
+                } else {
+                    let lines = infill::sparse(q.infill_pattern, &reg, fs, q.infill_density, q.infill_angle, z, i);
+                    fills.push(Fill { role: Role::SparseInfill, lines, region: reg, width: sparse_w, spacing: fs / q.infill_density.max(0.01), flow: 1.0, keep_order: false, tool: 0, before_walls: false, speed: None });
+                }
             }
             if !top.is_empty() {
                 let reg = fill_region(&boundary, &top, ts, ov);
                 let lines = infill::solid(q.top_pattern, &reg, ts, angle);
-                fills.push(Fill { role: Role::TopSurface, lines, region: reg.clone(), width: top_w, spacing: ts, flow: 1.0, keep_order: matches!(q.top_pattern, InfillPattern::Monotonic) });
+                fills.push(Fill { role: Role::TopSurface, lines, region: reg.clone(), width: top_w, spacing: ts, flow: 1.0, keep_order: matches!(q.top_pattern, InfillPattern::Monotonic), tool: 0, before_walls: false, speed: None });
                 let iron = match q.ironing {
                     Ironing::None => false,
                     Ironing::Top => true,
                     Ironing::Topmost => i + 1 == n,
                 };
-                if iron && !reg.is_empty() {
+                if iron && !reg.is_empty() && q.adv.adaptive_ironing {
+                    // D07: per top piece, lines along its long axis; pieces too narrow for three
+                    // ironing passes are skipped (they would only smear the edges)
+                    for piece in poly::offset(&reg, -q.ironing_spacing) {
+                        let one: Shapes = vec![piece.clone()];
+                        if poly::open(&one, q.ironing_spacing * 1.5).is_empty() {
+                            continue;
+                        }
+                        let ang = walls::principal_angle(&piece);
+                        let lines: Vec<Line> = infill::parallel_centred(&one, ang, q.ironing_spacing).into_iter().map(Line::open).collect();
+                        out.ironing.push(Fill { role: Role::Ironing, lines, region: one, width: top_w, spacing: q.ironing_spacing, flow: q.ironing_flow, keep_order: false, tool: 0, before_walls: false, speed: None });
+                    }
+                } else if iron && !reg.is_empty() {
                     let ir = poly::offset(&reg, -q.ironing_spacing);
                     let lines: Vec<Line> = infill::parallel_centred(&ir, angle + 90.0, q.ironing_spacing).into_iter().map(Line::open).collect();
-                    out.ironing.push(Fill { role: Role::Ironing, lines, region: ir, width: top_w, spacing: q.ironing_spacing, flow: q.ironing_flow, keep_order: false });
+                    out.ironing.push(Fill { role: Role::Ironing, lines, region: ir, width: top_w, spacing: q.ironing_spacing, flow: q.ironing_flow, keep_order: false, tool: 0, before_walls: false, speed: None });
                 }
             }
         }
-        out.islands.push(Island { walls, fills, centre: centroid(sh) });
+        let mut gaps = vec![];
+        if q.adv.gap_fill && !spiral_layer && loops > 0 {
+            // fill regions narrower than half a line hold no real fill: the gap fill takes them
+            fills.retain(|f| f.before_walls || !poly::open(&f.region, f.width * 0.25).is_empty());
+            // what the fills cover (sparse fill counted as covering its area: its gaps are by design)
+            let mut covered: Shapes = vec![];
+            for f in &fills {
+                covered = poly::union(&covered, &poly::offset(&f.region, f.width * 0.5));
+            }
+            let (d0, d1, si, wo) = wall_insets(q, h, first);
+            let so = q.spacing(wo, h);
+            let bands: Vec<(f64, f64)> = (0..loops).map(|k| if k == 0 { (d0, so) } else { (d1 + (k - 1) as f64 * si, si) }).collect();
+            let nozzle = q.inner_wall_width / 1.125;
+            let (wmin, wmax) = (q.adv.gap_min * nozzle, q.adv.gap_max * nozzle);
+            for g in walls::gap_regions(&isl, &bands, &covered, wmin) {
+                for (pts, ws) in walls::medial(&g, (nozzle * 0.5).max(0.2), wmin, wmax) {
+                    if poly::polyline_len(&pts) >= nozzle * 2.0 {
+                        let ws = ws.into_iter().map(|w| w.clamp(wmin.max(h * 1.05), wmax)).collect();
+                        gaps.push((pts, ws));
+                    }
+                }
+            }
+        }
+        out.islands.push(Island { walls, fills, centre: centroid(sh), outline: vec![sh.clone()], gaps });
     }
     out.inner = inner_all;
     // support lines
@@ -1079,15 +1350,70 @@ fn layer_work(i: usize, slices: &[Shapes], heights: &[f64], q: &Process, _f: &Fi
             let sp = q.support_spacing.max(ssp);
             lines.extend(infill::parallel(&core, q.support_angle + 45.0 * (i % 2) as f64, sp, 0.0).into_iter().map(Line::open));
         }
-        out.support.push(Fill { role: Role::Support, lines, region: sup.base[i].clone(), width: sw, spacing: q.support_spacing.max(ssp), flow: 1.0, keep_order: false });
+        out.support.push(Fill { role: Role::Support, lines, region: sup.base[i].clone(), width: sw, spacing: q.support_spacing.max(ssp), flow: 1.0, keep_order: false, tool: 0, before_walls: false, speed: None });
+    } else if !sup.base[i].is_empty() && q.adv.support_adaptive {
+        // E03: dense just under the interface (it carries the part), sparse further down
+        let mut near: Shapes = vec![];
+        for j in i + 1..(i + 4).min(n) {
+            near = poly::union(&near, &sup.interface[j]);
+        }
+        let near = poly::inter(&poly::offset(&near, q.adv.support_max_spacing), &sup.base[i]);
+        let far = poly::diff(&sup.base[i], &near);
+        for (reg, spc) in [(near, q.adv.support_min_spacing), (far, q.adv.support_max_spacing)] {
+            if reg.is_empty() {
+                continue;
+            }
+            let spc = spc.max(ssp);
+            let lines: Vec<Line> = infill::monotonic_order(infill::parallel(&reg, q.support_angle, spc, 0.0), q.support_angle).into_iter().map(Line::open).collect();
+            out.support.push(Fill { role: Role::Support, lines, region: reg, width: sw, spacing: spc, flow: 1.0, keep_order: true, tool: 0, before_walls: false, speed: None });
+        }
     } else if !sup.base[i].is_empty() {
-        let lines: Vec<Line> = infill::monotonic_order(infill::parallel(&sup.base[i], q.support_angle, q.support_spacing.max(ssp), 0.0), q.support_angle).into_iter().map(Line::open).collect();
-        out.support.push(Fill { role: Role::Support, lines, region: sup.base[i].clone(), width: sw, spacing: q.support_spacing.max(ssp), flow: 1.0, keep_order: true });
+        let sp = q.support_spacing.max(ssp);
+        let reg = &sup.base[i];
+        let a = q.support_angle;
+        let (lines, keep_order): (Vec<Line>, bool) = match q.support_pattern {
+            SupportPattern::Lines => (infill::monotonic_order(infill::parallel(reg, a, sp, 0.0), a).into_iter().map(Line::open).collect(), true),
+            SupportPattern::Cross => {
+                // both directions on every layer, twice as far apart: about the same plastic,
+                // much stiffer
+                let s2 = (sp * 2.0).max(ssp * 2.0);
+                let mut v = infill::parallel(reg, a, s2, 0.0);
+                v.extend(infill::parallel(reg, a + 90.0, s2, 0.0));
+                (v.into_iter().map(Line::open).collect(), false)
+            }
+            SupportPattern::Honeycomb => {
+                let mut v = vec![];
+                if let Some((lo, hi)) = poly::bbox(reg) {
+                    // hexagon side for the same line length per area as lines `sp` apart
+                    v = poly::clip_lines(&infill::honeycomb_raw(lo, hi, 2.0 * sp / 3f64.sqrt()), reg);
+                }
+                (v.into_iter().map(Line::open).collect(), false)
+            }
+            SupportPattern::Hollow => {
+                // the outline only; the interface on top bridges the inside
+                let mut v = vec![];
+                for sh in reg {
+                    for c in sh {
+                        if c.len() >= 3 && poly::contour_len(c) > sw * 2.0 {
+                            v.push(Line { pts: c.clone(), closed: true });
+                        }
+                    }
+                }
+                (v, false)
+            }
+        };
+        out.support.push(Fill { role: Role::Support, lines, region: reg.clone(), width: sw, spacing: sp, flow: 1.0, keep_order, tool: 0, before_walls: false, speed: None });
     }
     if !sup.interface[i].is_empty() {
         let a = q.support_angle + 90.0;
-        let lines: Vec<Line> = infill::monotonic_order(infill::parallel_centred(&sup.interface[i], a, q.interface_spacing.max(ssp)), a).into_iter().map(Line::open).collect();
-        out.support.push(Fill { role: Role::SupportInterface, lines, region: sup.interface[i].clone(), width: sw, spacing: q.interface_spacing.max(ssp), flow: 1.0, keep_order: true });
+        // E08: minimal contact keeps the interface lines a full line apart and off its edges
+        let (ireg, isp) = if q.adv.support_minimal_contact {
+            (poly::offset(&sup.interface[i], -sw * 0.5), (q.interface_spacing * 2.0).max(ssp * 2.0))
+        } else {
+            (sup.interface[i].clone(), q.interface_spacing.max(ssp))
+        };
+        let lines: Vec<Line> = infill::monotonic_order(infill::parallel_centred(&ireg, a, isp), a).into_iter().map(Line::open).collect();
+        out.support.push(Fill { role: Role::SupportInterface, lines, region: sup.interface[i].clone(), width: sw, spacing: q.interface_spacing.max(ssp), flow: 1.0, keep_order: true, tool: 0, before_walls: false, speed: None });
     }
     out
 }

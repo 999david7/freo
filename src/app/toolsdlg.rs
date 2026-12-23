@@ -234,7 +234,7 @@ const SCOPES: [&str; 13] =
 const FILTERS: [&str; 5] =
     ["Standard", "Aktuelle und alle Unterebenen", "Aktuelles und alle Unter-KEs", "Aktuelle und alle Anmerkungs-KEs/-elemente", "Aktuelles und alle Anmerkungs-Unterelemente"];
 const MAINS: [&str; 5] = ["Haupt", "Alternative Masseneigenschaften", "Gemeldete Masseneigenschaften", "Erweiterte gemeldete Masseneigenschaften", "Legacy"];
-const COLS: [&str; 9] = ["Name", "Typ", "Wert", "Ausweisen", "Zugriff", "Quelle", "Beschreibung", "Eingeschränkt", "Einheitenmenge"];
+const COLS: [&str; 9] = ["Name", "Typ", "Wert", "Ausweisen", "Zugriff", "Quelle", "Beschreibung", "Eingeschränkt", "Einheit"];
 
 fn par_menu() -> Vec<M> {
     vec![
@@ -254,7 +254,7 @@ fn par_menu() -> Vec<M> {
 /// Next free parameter name (P1, P2, …).
 fn new_param(list: &[Parameter]) -> Parameter {
     let n = (1..).map(|k| format!("P{}", k)).find(|n| !list.iter().any(|p| &p.name == n)).unwrap();
-    Parameter { name: n, expr: "10".into(), note: String::new() }
+    Parameter { name: n, expr: "10".into(), note: String::new(), kind: Default::default(), unit: String::new() }
 }
 
 /// Handles the entries the Parameter menu shares between Parameter and Beziehungen.
@@ -428,12 +428,13 @@ fn param_table(ui: &mut egui::Ui, t: &mut ParUi, h: f32) {
                                 );
                             };
                             match *c {
-                                0 | 2 | 6 => {
+                                0 | 2 | 6 | 8 => {
                                     let mut child =
                                         ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(4.0, 5.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
                                     let s = match *c {
                                         0 => &mut list[i].name,
                                         2 => &mut list[i].expr,
+                                        8 => &mut list[i].unit,
                                         _ => &mut list[i].note,
                                     };
                                     let e = child.add(egui::TextEdit::singleline(s).id(ui.id().with(("par_cell", i, *c))).frame(false).font(font()).desired_width(cw - 10.0));
@@ -441,7 +442,19 @@ fn param_table(ui: &mut egui::Ui, t: &mut ParUi, h: f32) {
                                         t.sel = i;
                                     }
                                 }
-                                1 => text("Reelle Zahl"),
+                                1 => {
+                                    let mut child =
+                                        ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(2.0, 3.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                                    let kind = &mut list[i].kind;
+                                    // (fits into the row)
+                                    child.spacing_mut().interact_size.y = 22.0;
+                                    child.spacing_mut().button_padding = vec2(5.0, 3.0);
+                                    dlgkit::list(("par_type", i)).width(cw - 4.0).selected_text(kind.label()).show_ui(&mut child, |ui| {
+                                        for (k, l) in crate::model::features::ParamType::ALL {
+                                            ui.selectable_value(kind, k, l);
+                                        }
+                                    });
+                                }
                                 3 | 7 => {
                                     let set = if *c == 3 { &mut t.designated } else { &mut t.restricted };
                                     super::creo::check_box(&p, Rect::from_center_size(r.center(), vec2(15.0, 15.0)), set.contains(&key));
@@ -505,22 +518,12 @@ fn param_footer(ui: &mut egui::Ui, t: &mut ParUi, key: &str) {
 
 fn bottom_buttons(ui: &mut egui::Ui, reset: bool) -> (bool, bool, bool) {
     let mut out = (false, false, false);
-    hline(ui);
-    pad(ui, 10.0, |ui| {
-        ui.horizontal(|ui| {
-            if reset && btn(ui, "Zurücksetzen", 100.0, 0) {
-                out.2 = true;
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if btn(ui, "Abbrechen", 120.0, 0) {
-                    out.1 = true;
-                }
-                if btn(ui, "OK", 120.0, 1) {
-                    out.0 = true;
-                }
-            });
-        });
-    });
+    match dlgkit::footer(ui, if reset { &[("Zurücksetzen", true)] } else { &[] }, &[("OK", true), ("Abbrechen", true)]) {
+        Some("Zurücksetzen") => out.2 = true,
+        Some("OK") => out.0 = true,
+        Some("Abbrechen") => out.1 = true,
+        _ => {}
+    }
     out
 }
 
@@ -558,23 +561,35 @@ impl App {
 
     /// Asks for a file name and writes `text` there.
     pub(super) fn save_text(&mut self, title: &str, name: &str, text: &str) {
-        let Some(p) = rfd::FileDialog::new().set_title(title).set_directory(self.work_dir()).set_file_name(name).save_file() else { return };
-        match std::fs::write(&p, text) {
-            Ok(_) => self.say(format!("Information in Datei {} geschrieben.", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()), MsgKind::Info),
-            Err(e) => self.say(format!("Datei konnte nicht geschrieben werden: {}", e), MsgKind::Error),
-        }
+        let (dir, text) = (self.work_dir(), text.to_string());
+        let ext = name.rsplit_once('.').map(|x| x.1.to_lowercase()).unwrap_or_default();
+        let exts: Vec<&str> = if ext.is_empty() { vec![] } else { vec![ext.as_str()] };
+        let label = if ext.is_empty() { "Datei".to_string() } else { format!("{} (.{})", ext.to_uppercase(), ext) };
+        self.pick(super::creo::PickMode::Save, title, &label, &exts, Some(dir), name, move |app, p| match std::fs::write(&p, text) {
+            Ok(_) => app.say(format!("Information in Datei {} geschrieben.", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()), MsgKind::Info),
+            Err(e) => app.say(format!("Datei konnte nicht geschrieben werden: {}", e), MsgKind::Error),
+        });
     }
 
-    /// Asks for a file and returns its text.
+    /// The text of a file for the menu command `title`. The first call asks for the file in
+    /// SolidWork's explorer and returns None; once it is read, `text_ready(title)` is true for one
+    /// frame, the dialog runs its menu command again and this call returns the text.
     pub(super) fn load_text(&mut self, title: &str) -> Option<String> {
-        let p = rfd::FileDialog::new().set_title(title).set_directory(self.work_dir()).pick_file()?;
-        match std::fs::read_to_string(&p) {
-            Ok(s) => Some(s),
-            Err(e) => {
-                self.say(format!("Datei konnte nicht gelesen werden: {}", e), MsgKind::Error);
-                None
-            }
+        if self.text_ready(title) {
+            return self.creo.loaded_text.take().map(|(_, s)| s);
         }
+        let dir = self.work_dir();
+        let key = title.to_string();
+        self.pick(super::creo::PickMode::Open, title, "Alle Dateien", &[], Some(dir), "", move |app, p| match std::fs::read_to_string(&p) {
+            Ok(s) => app.creo.loaded_text = Some((key, s)),
+            Err(e) => app.say(format!("Datei konnte nicht gelesen werden: {}", e), MsgKind::Error),
+        });
+        None
+    }
+
+    /// A file asked for with `load_text(title)` has been read and waits for its command.
+    pub(super) fn text_ready(&self, title: &str) -> bool {
+        self.creo.loaded_text.as_ref().is_some_and(|(t, _)| t == title)
     }
 
     /// Where a parameter is used: relations that set it, relations and features that read it.
@@ -754,41 +769,43 @@ impl App {
             }
             "Deklarieren" => self.say("Deklarieren: In dieser Sitzung ist kein Notizbuch geöffnet, dem das Modell zugeordnet werden kann.", MsgKind::Warning),
             "Nach Geometrie" => {
-                let Some(p) =
-                    rfd::FileDialog::new().set_title("Teil für den Geometrievergleich wählen").set_directory(self.work_dir()).add_filter("SolidWork-Teil", &["pfprt"]).pick_file()
-                else {
-                    return;
-                };
-                let other = match std::fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str::<ModelData>(&s).map_err(|e| e.to_string())) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        self.say(format!("Teil konnte nicht geladen werden: {}", e), MsgKind::Error);
-                        return;
-                    }
-                };
-                let r2 = regen::run(&other);
-                let (a, b) = (export::mass_properties(&self.result, self.data.density), export::mass_properties(&r2, other.density));
-                let (sa, sb) = (self.result.topo.bbox.size(), r2.topo.bbox.size());
-                let row = |n: &str, x: f64, y: f64| format!("{:<22}{:>16}{:>16}{:>16}\n", n, fmt_num(x, 3), fmt_num(y, 3), fmt_num(y - x, 3));
-                let mut text = format!(
-                    "GEOMETRIEVERGLEICH\n================================================\n\n{:<22}{:>16}{:>16}{:>16}\n",
-                    "",
-                    model,
-                    other.name.to_uppercase(),
-                    "Differenz"
-                );
-                text += &row("Volumen (mm³)", a.volume, b.volume);
-                text += &row("Oberfläche (mm²)", a.area, b.area);
-                text += &row("Länge X (mm)", sa.x, sb.x);
-                text += &row("Länge Y (mm)", sa.y, sb.y);
-                text += &row("Länge Z (mm)", sa.z, sb.z);
-                text += &row("Flächen", self.result.topo.faces.len() as f64, r2.topo.faces.len() as f64);
-                let same = (a.volume - b.volume).abs() < 1e-6 * a.volume.abs().max(1.0) && (a.area - b.area).abs() < 1e-6 * a.area.abs().max(1.0) && (sa - sb).length() < 1e-6;
-                text += &format!("\nErgebnis: {}\n", if same { "Die Geometrie der beiden Teile stimmt überein." } else { "Die Geometrie der beiden Teile unterscheidet sich." });
-                self.creo.tools.info = info("vergleich.inf", text);
+                let dir = self.work_dir();
+                self.pick(super::creo::PickMode::Open, "Teil für den Geometrievergleich wählen", "SolidWork-Teil (.swprt)", crate::filetypes::PART_OPEN, Some(dir), "", |app, p| app.compare_geometry(p));
             }
             n => self.todo(n),
         }
+    }
+
+    /// Informationen ▸ Vergleichen ▸ Nach Geometrie with the part chosen for it.
+    fn compare_geometry(&mut self, p: PathBuf) {
+        let model = self.model_label();
+        let other = match std::fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str::<ModelData>(&s).map_err(|e| e.to_string())) {
+            Ok(d) => d,
+            Err(e) => {
+                self.say(format!("Teil konnte nicht geladen werden: {}", e), MsgKind::Error);
+                return;
+            }
+        };
+        let r2 = regen::run(&other);
+        let (a, b) = (export::mass_properties(&self.result, self.data.density), export::mass_properties(&r2, other.density));
+        let (sa, sb) = (self.result.topo.bbox.size(), r2.topo.bbox.size());
+        let row = |n: &str, x: f64, y: f64| format!("{:<22}{:>16}{:>16}{:>16}\n", n, fmt_num(x, 3), fmt_num(y, 3), fmt_num(y - x, 3));
+        let mut text = format!(
+            "GEOMETRIEVERGLEICH\n================================================\n\n{:<22}{:>16}{:>16}{:>16}\n",
+            "",
+            model,
+            other.name.to_uppercase(),
+            "Differenz"
+        );
+        text += &row("Volumen (mm³)", a.volume, b.volume);
+        text += &row("Oberfläche (mm²)", a.area, b.area);
+        text += &row("Länge X (mm)", sa.x, sb.x);
+        text += &row("Länge Y (mm)", sa.y, sb.y);
+        text += &row("Länge Z (mm)", sa.z, sb.z);
+        text += &row("Flächen", self.result.topo.faces.len() as f64, r2.topo.faces.len() as f64);
+        let same = (a.volume - b.volume).abs() < 1e-6 * a.volume.abs().max(1.0) && (a.area - b.area).abs() < 1e-6 * a.area.abs().max(1.0) && (sa - sb).length() < 1e-6;
+        text += &format!("\nErgebnis: {}\n", if same { "Die Geometrie der beiden Teile stimmt überein." } else { "Die Geometrie der beiden Teile unterscheidet sich." });
+        self.creo.tools.info = Some(("Informationsfenster (vergleich.inf)".to_string(), text));
     }
 
     /// All dialogs of the Werkzeuge tab.
@@ -899,11 +916,10 @@ impl App {
                     }
                     _ => {}
                 }
-                if d.starts_with("relations") || d.starts_with("rel") {
-                    if self.data.relations.is_empty() {
+                if (d.starts_with("relations") || d.starts_with("rel"))
+                    && self.data.relations.is_empty() {
                         self.data.relations = "/* Abmessungen der Grundplatte\nHOEHE = BREITE / 3\nANZAHL = ceil(BREITE / 25)".into();
                     }
-                }
             }
         }
         super::dims3d::DIM_NAMES.store(t.dim_names, std::sync::atomic::Ordering::Relaxed);
@@ -989,6 +1005,19 @@ impl App {
     }
 
     /// Reads parameters from a CSV or text table and merges them into the draft.
+    /// Parameter ▸ Datei ▸ Aus Notizbuch übernehmen: into the table, applied with OK.
+    fn notebook_into_dialog(&mut self, path: &std::path::Path) {
+        match super::idea::IdeaFile::read(path) {
+            Ok(n) => {
+                let Some(b) = n.book else { return };
+                let Some(list) = self.creo.tools.par.draft.as_mut() else { return self.take_notebook(path) };
+                let r = super::idea::notebook::merge_parameters(list, &b.parameters);
+                self.say_merged(&n.name, r);
+            }
+            Err(e) => self.say(format!("Notizbuch konnte nicht gelesen werden: {e}"), MsgKind::Error),
+        }
+    }
+
     fn import_params(&mut self, t: &mut ToolsUi, text: &str) {
         let Some(d) = t.par.draft.as_mut() else { return };
         let mut n = 0;
@@ -1019,7 +1048,7 @@ impl App {
                         p.note = note.to_string();
                     }
                 }
-                None => d.push(Parameter { name: f[0].to_string(), expr: val.to_string(), note: note.to_string() }),
+                None => d.push(Parameter { name: f[0].to_string(), expr: val.to_string(), note: note.to_string(), kind: Default::default(), unit: String::new() }),
             }
             if des {
                 t.par.designated.insert(f[0].to_uppercase());
@@ -1074,6 +1103,11 @@ impl App {
                 if let Some(s) = self.load_text("Parameter importieren") {
                     self.import_params(t, &s);
                 }
+            }
+            "Aus Notizbuch übernehmen..." => {
+                let dir = self.work_dir();
+                let ext = crate::filetypes::NOTEBOOK;
+                self.pick(super::creo::PickMode::Open, "Parameter aus Notizbuch", "SolidWork-Notizbuch (.swnote)", &[ext], Some(dir), "", |app, p| app.notebook_into_dialog(&p));
             }
             "Konfiguration speichern als..." => {
                 let s = Self::table_config(t);
@@ -1154,7 +1188,7 @@ impl App {
         let filters = t.par.filters();
         let filters: Vec<&str> = filters.iter().map(String::as_str).collect();
         let (mut ok, mut cancel, mut reset, mut hit) = (false, false, false, None);
-        let open = cwin(ctx, "dlg_par", "Parameter", true, pos2(250.0, 96.0), 924.0, |ui| {
+        let open = cwin(ctx, "dlg_par", "Parameter", pos2(250.0, 96.0), 924.0, |ui| {
             hit = menubar(
                 ui,
                 "par",
@@ -1162,6 +1196,7 @@ impl App {
                     (
                         "Datei",
                         vec![
+                            M::I("Aus Notizbuch übernehmen...", "", true),
                             M::Sub("Daten importieren", true, vec![M::I("CSV-Datei importieren...", "", true), M::I("Textdatei importieren...", "", true)]),
                             M::Sub("Daten exportieren", true, vec![M::I("CSV-Datei exportieren...", "", true), M::I("Textdatei exportieren...", "", true)]),
                             M::Sep,
@@ -1223,6 +1258,11 @@ impl App {
             });
             (ok, cancel, reset) = bottom_buttons(ui, true);
         });
+        for (title, item) in [("Parameter importieren", "CSV-Datei importieren..."), ("Konfiguration laden", "Konfiguration laden...")] {
+            if self.text_ready(title) {
+                hit = Some(item);
+            }
+        }
         if let Some(h) = hit {
             let rel = self.relations_draft.clone().unwrap_or_else(|| self.data.relations.clone());
             if h == "Suchen" {
@@ -1253,8 +1293,8 @@ impl App {
         let mut text =
             format!("PARAMETER FÜR TEIL {}\n================================================\n\n{:<20}{:<14}{:<18}{}\n", self.model_label(), "Name", "Typ", "Wert", "Beschreibung");
         for p in t.par.draft.as_deref().unwrap_or(&self.data.parameters) {
-            let v = self.result.vars.get(&p.name.to_uppercase()).map(|v| fmt_num(*v, 4)).unwrap_or_else(|| p.expr.clone());
-            text += &format!("{:<20}{:<14}{:<18}{}\n", p.name.to_uppercase(), "Reelle Zahl", v, p.note);
+            let v = self.result.vars.get(&p.name.to_uppercase()).map(|v| fmt_num(*v, 4)).or_else(|| self.result.strings.get(&p.name.to_uppercase()).cloned()).unwrap_or_else(|| p.expr.clone());
+            text += &format!("{:<20}{:<14}{:<18}{}\n", p.name.to_uppercase(), p.kind.label(), v, p.note);
         }
         t.info = Some(("Informationsfenster (params.inf)".into(), text));
     }
@@ -1282,7 +1322,7 @@ impl App {
         }
         let (mut ok, mut cancel, mut reset, mut hit, mut verify, mut switch) = (false, false, false, None, false, false);
         let (mut undo, mut redo) = (false, false);
-        let open = cwin(ctx, "dlg_rel", "Beziehungen", true, pos2(300.0, 70.0), 812.0, |ui| {
+        let open = cwin(ctx, "dlg_rel", "Beziehungen", pos2(300.0, 70.0), 812.0, |ui| {
             hit = menubar(
                 ui,
                 "rel",
@@ -1476,7 +1516,7 @@ impl App {
         // Suchen / Suchen und Ersetzen
         if let Some(f) = t.rel_find.as_mut() {
             let (mut close, mut next, mut rep, mut all) = (false, false, false, false);
-            let o = cwin_top(ctx, "dlg_relfind", if f.replace { "Suchen und Ersetzen" } else { "Suchen" }, false, pos2(520.0, 250.0), 430.0, |ui| {
+            let o = cwin_top(ctx, "dlg_relfind", if f.replace { "Suchen und Ersetzen" } else { "Suchen" }, pos2(520.0, 250.0), 480.0, |ui| {
                 pad(ui, 10.0, |ui| {
                     ui.horizontal(|ui| {
                         let (r, _) = ui.allocate_exact_size(vec2(96.0, 32.0), Sense::hover());
@@ -1490,24 +1530,14 @@ impl App {
                             field(ui, &mut f.repl, ui.available_width(), true);
                         });
                     }
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if btn(ui, "Schließen", 84.0, 0) {
-                                close = true;
-                            }
-                            if f.replace {
-                                if btn(ui, "Alle ersetzen", 100.0, 0) {
-                                    all = true;
-                                }
-                                if btn(ui, "Ersetzen", 84.0, 0) {
-                                    rep = true;
-                                }
-                            }
-                            if btn(ui, "Weitersuchen", 100.0, 1) {
-                                next = true;
-                            }
-                        });
-                    });
+                    let left: &[(&str, bool)] = if f.replace { &[("Ersetzen", true), ("Alle ersetzen", true)] } else { &[] };
+                    match dlgkit::footer(ui, left, &[("Weitersuchen", true), ("Schließen", true)]) {
+                        Some("Ersetzen") => rep = true,
+                        Some("Alle ersetzen") => all = true,
+                        Some("Weitersuchen") => next = true,
+                        Some(_) => close = true,
+                        None => {}
+                    }
                 });
             });
             let lower = draft.to_lowercase();
@@ -1555,7 +1585,7 @@ impl App {
                 v
             };
             let (mut close, mut insert) = (false, false);
-            let o = cwin_top(ctx, "dlg_relpick", if kind == 0 { "Funktion einfügen" } else { "Aus Liste auswählen" }, false, pos2(560.0, 200.0), 400.0, |ui| {
+            let o = cwin_top(ctx, "dlg_relpick", if kind == 0 { "Funktion einfügen" } else { "Aus Liste auswählen" }, pos2(560.0, 200.0), 400.0, |ui| {
                 pad(ui, 10.0, |ui| {
                     egui::Frame::NONE.fill(Color32::WHITE).stroke(Stroke::new(1.0_f32, LINE)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -1580,16 +1610,11 @@ impl App {
                             }
                         });
                     });
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if btn(ui, "Schließen", 84.0, 0) {
-                                close = true;
-                            }
-                            if btn(ui, "Einfügen", 84.0, 1) {
-                                insert = true;
-                            }
-                        });
-                    });
+                    match dlgkit::footer(ui, &[], &[("Einfügen", true), ("Schließen", true)]) {
+                        Some("Einfügen") => insert = true,
+                        Some("Schließen") => close = true,
+                        _ => {}
+                    }
                 });
             });
             if insert {
@@ -1601,6 +1626,9 @@ impl App {
                 t.rel_pick = None;
                 t.rel_pick_sel = 0;
             }
+        }
+        if self.text_ready("Beziehungen importieren") {
+            hit = Some("Beziehungen importieren...");
         }
         if let Some(h) = hit {
             match h {
@@ -1709,7 +1737,7 @@ impl App {
             let mut close = false;
             if let Some(cur) = list.get_mut(p.sel) {
                 let key = cur.name.to_uppercase();
-                let open = cwin_top(ctx, "dlg_parprops", "Parametereigenschaften", false, pos2(520.0, 110.0), 480.0, |ui| {
+                let open = cwin_top(ctx, "dlg_parprops", "Parametereigenschaften", pos2(520.0, 110.0), 480.0, |ui| {
                     pad(ui, 10.0, |ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         tabs(ui, &mut tab, &["Allgemein", "Liste/Reihe", "Definition"], 9);
@@ -1824,19 +1852,11 @@ impl App {
                             }
                         });
                     });
-                    hline(ui);
-                    pad(ui, 10.0, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if btn(ui, "Abbrechen", 100.0, 0) {
-                                    close = true;
-                                }
-                                if btn(ui, "OK", 100.0, 1) {
-                                    close = true;
-                                }
-                            });
-                        });
-                    });
+                    match dlgkit::footer(ui, &[], &[("OK", true), ("Abbrechen", true)]) {
+                        Some("OK") => close = true,
+                        Some("Abbrechen") => close = true,
+                        _ => {}
+                    }
                 });
                 if !open {
                     close = true;
@@ -1850,7 +1870,7 @@ impl App {
             let mut close = false;
             let mut shown = p.shown();
             let hidden: Vec<usize> = (0..COLS.len()).filter(|c| !shown.contains(c)).collect();
-            let open = cwin_top(ctx, "dlg_parcols", "Parametertabellenspalten", false, pos2(380.0, 210.0), 713.0, |ui| {
+            let open = cwin_top(ctx, "dlg_parcols", "Parametertabellenspalten", pos2(380.0, 210.0), 713.0, |ui| {
                 pad(ui, 10.0, |ui| {
                     ui.horizontal_top(|ui| {
                         ui.vertical(|ui| {
@@ -1937,20 +1957,11 @@ impl App {
                         });
                     });
                 });
-                hline(ui);
-                pad(ui, 10.0, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if btn(ui, "Abbrechen", 96.0, 0) {
-                                close = true;
-                            }
-                            if btn(ui, "OK", 96.0, 1) {
-                                close = true;
-                            }
-                            btn(ui, "Anwenden", 96.0, 0);
-                        });
-                    });
-                });
+                match dlgkit::footer(ui, &[], &[("OK", true), ("Abbrechen", true)]) {
+                    Some("OK") => close = true,
+                    Some("Abbrechen") => close = true,
+                    _ => {}
+                }
             });
             p.cols_shown = if shown.len() == COLS.len() && shown.iter().enumerate().all(|(i, c)| i == *c) { vec![] } else { shown };
             if close || !open {
@@ -1959,7 +1970,7 @@ impl App {
         }
         if p.find {
             let (mut close, mut go) = (false, false);
-            let open = cwin_top(ctx, "dlg_parfind", "Suchen", false, pos2(480.0, 300.0), 650.0, |ui| {
+            let open = cwin_top(ctx, "dlg_parfind", "Suchen", pos2(480.0, 300.0), 650.0, |ui| {
                 pad(ui, 6.0, |ui| {
                     lbl(ui, "Elemente suchen, die folgenden Regeln entsprechen:");
                     egui::Frame::NONE.fill(Color32::WHITE).stroke(Stroke::new(1.0_f32, LINE)).show(ui, |ui| {
@@ -2039,17 +2050,11 @@ impl App {
                             });
                         });
                     });
-                    hline(ui);
-                    ui.horizontal(|ui| {
-                        ui.add_space(110.0);
-                        if btn(ui, "Suchen", 90.0, 0) {
-                            go = true;
-                        }
-                        ui.add_space(220.0);
-                        if btn(ui, "Schließen", 90.0, 0) {
-                            close = true;
-                        }
-                    });
+                    match dlgkit::footer(ui, &[], &[("Suchen", true), ("Schließen", true)]) {
+                        Some("Suchen") => go = true,
+                        Some("Schließen") => close = true,
+                        _ => {}
+                    }
                 });
             });
             if go {
@@ -2071,7 +2076,7 @@ impl App {
         if p.filter {
             let mut close = false;
             let filters = p.filters();
-            let open = cwin_top(ctx, "dlg_parfilter", "Filterparameter", false, pos2(330.0, 170.0), 860.0, |ui| {
+            let open = cwin_top(ctx, "dlg_parfilter", "Filterparameter", pos2(330.0, 170.0), 860.0, |ui| {
                 pad(ui, 10.0, |ui| {
                     ui.horizontal_top(|ui| {
                         ui.vertical(|ui| {
@@ -2132,20 +2137,15 @@ impl App {
                             });
                         });
                     });
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if btn(ui, "Abbrechen", 100.0, 0) {
-                                close = true;
-                            }
-                            if btn(ui, "OK", 100.0, 1) {
-                                close = true;
-                            }
-                            if btn(ui, "Zurücksetzen", 100.0, 0) {
-                                p.filt = 0;
-                                p.extra_filters.clear();
-                            }
-                        });
-                    });
+                    match dlgkit::footer(ui, &[("Zurücksetzen", true)], &[("OK", true), ("Abbrechen", true)]) {
+                        Some("Zurücksetzen") => {
+                            p.filt = 0;
+                            p.extra_filters.clear();
+                        }
+                        Some("OK") => close = true,
+                        Some("Abbrechen") => close = true,
+                        _ => {}
+                    }
                 });
             });
             if close || !open {
@@ -2165,7 +2165,7 @@ impl App {
         let empty = self.data.family.columns.is_empty() && self.data.family.instances.is_empty();
         let (mut close, mut hit) = (false, None);
         let dis = false;
-        let open = cwin(ctx, "dlg_fam", &format!("Familientabelle: {}", model), true, pos2(220.0, 86.0), 990.0, |ui| {
+        let open = cwin(ctx, "dlg_fam", &format!("Familientabelle: {}", model), pos2(220.0, 86.0), 990.0, |ui| {
             hit = menubar(
                 ui,
                 "fam",
@@ -2298,7 +2298,7 @@ impl App {
         let (mut close, mut hit) = (false, None);
         let q = t.msg_find.clone().unwrap_or_default().to_lowercase();
         let hits = if q.is_empty() { 0 } else { self.messages.iter().filter(|m| m.text.to_lowercase().contains(&q)).count() };
-        let open = cwin(ctx, "dlg_msg", "Mitteilungsprotokoll", false, pos2(520.0, 110.0), 476.0, |ui| {
+        let open = cwin(ctx, "dlg_msg", "Mitteilungsprotokoll", pos2(520.0, 110.0), 476.0, |ui| {
             hit = menubar(
                 ui,
                 "msg",
@@ -2333,14 +2333,9 @@ impl App {
                     }
                 });
             });
-            hline(ui);
-            pad(ui, 8.0, |ui| {
-                ui.vertical_centered(|ui| {
-                    if btn(ui, "Schließen", 84.0, 1) {
-                        close = true;
-                    }
-                });
-            });
+            if dlgkit::footer(ui, &[], &[("Schließen", true)]).is_some() {
+                close = true;
+            }
         });
         match hit {
             Some("Schließen") => close = true,
@@ -2373,7 +2368,7 @@ impl App {
             t.player.num_for = pos;
         }
         let (mut close, mut finish, mut info, mut dims) = (false, false, false, false);
-        let open = cwin(ctx, "dlg_player", "Modell-Player", true, pos2(420.0, 170.0), 543.0, |ui| {
+        let open = cwin(ctx, "dlg_player", "Modell-Player", pos2(420.0, 170.0), 543.0, |ui| {
             pad(ui, 8.0, |ui| {
                 ui.horizontal_top(|ui| {
                     egui::Frame::NONE.stroke(Stroke::new(1.0_f32, LINE)).inner_margin(10.0).show(ui, |ui| {
@@ -2474,19 +2469,11 @@ impl App {
                     btn(ui, "Geometrie-Prüfung...", 140.0, 2);
                 });
             });
-            hline(ui);
-            pad(ui, 6.0, |ui| {
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if btn(ui, "Beenden", 80.0, 0) {
-                            finish = true;
-                        }
-                        if btn(ui, "Schließen", 84.0, if pos < n { 0 } else { 2 }) {
-                            close = true;
-                        }
-                    });
-                });
-            });
+            match dlgkit::footer(ui, &[], &[("Schließen", pos < n), ("Beenden", true)]) {
+                Some("Schließen") => close = true,
+                Some("Beenden") => finish = true,
+                _ => {}
+            }
         });
         if finish {
             pos = n;
@@ -2518,7 +2505,7 @@ impl App {
         let (mut close, mut hit) = (false, None);
         let q = t.info_find.clone().unwrap_or_default().to_lowercase();
         let hits = if q.is_empty() { 0 } else { text.to_lowercase().matches(&q).count() };
-        let open = cwin(ctx, "dlg_info", &title, true, pos2(420.0, 130.0), 864.0, |ui| {
+        let open = cwin(ctx, "dlg_info", &title, pos2(420.0, 130.0), 864.0, |ui| {
             hit = menubar(
                 ui,
                 "info",
@@ -2546,13 +2533,9 @@ impl App {
                     }
                 });
             });
-            pad(ui, 8.0, |ui| {
-                ui.vertical_centered(|ui| {
-                    if btn(ui, "Schließen", 84.0, 1) {
-                        close = true;
-                    }
-                });
-            });
+            if dlgkit::footer(ui, &[], &[("Schließen", true)]).is_some() {
+                close = true;
+            }
         });
         match hit {
             Some("Schließen") => close = true,

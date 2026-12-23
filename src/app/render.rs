@@ -28,14 +28,16 @@ impl Style {
             Style::Wireframe => "Drahtmodell",
         }
     }
-    pub fn shortcut(&self) -> &'static str {
+    /// The command that chooses this style (its key is set in Einstellungen ▸ Tastenkürzel).
+    pub fn act(&self) -> super::keymap::Act {
+        use super::keymap::Act;
         match self {
-            Style::Reflect => "Strg+1",
-            Style::ShadedEdges => "Strg+2",
-            Style::Shaded => "Strg+3",
-            Style::NoHidden => "Strg+4",
-            Style::HiddenLine => "Strg+5",
-            Style::Wireframe => "Strg+6",
+            Style::Reflect => Act::Style1,
+            Style::ShadedEdges => Act::Style2,
+            Style::Shaded => Act::Style3,
+            Style::NoHidden => Act::Style4,
+            Style::HiddenLine => Act::Style5,
+            Style::Wireframe => Act::Style6,
         }
     }
 }
@@ -124,6 +126,12 @@ void main() {
     float d = max(dot(n, l1), 0.0) * 0.58 + max(dot(n, l2), 0.0) * 0.24;
     vec3 h = normalize(l1 + vec3(0.0, 0.0, 1.0));
     float s = pow(max(dot(n, h), 0.0), 48.0) * 0.35;
+    if (u_mode == 4) {
+        // selected faces: shaded like the model and tinted, so a groove still reads as a groove
+        // (a flat colour made concave cuts look like solid rods)
+        frag = vec4(u_color.rgb * (0.42 + d * 1.05) + vec3(s * 0.6), u_color.a);
+        return;
+    }
     vec3 c = u_color.rgb * v_col * (0.46 + d) + vec3(s);
     if (u_mode == 3) {
         // Schattierung mit Reflexion: sky/floor environment reflected in the surface
@@ -350,7 +358,8 @@ impl Renderer {
                 }
                 let (_, (vao, _), n) = slot.as_ref().unwrap();
                 gl.use_program(Some(self.lit));
-                gl.uniform_1_i32(gl.get_uniform_location(self.lit, "u_mode").as_ref(), 1);
+                // selection: shaded tint; preselection (hover): translucent flat colour
+                gl.uniform_1_i32(gl.get_uniform_location(self.lit, "u_mode").as_ref(), if hover { 1 } else { 4 });
                 gl.uniform_4_f32(gl.get_uniform_location(self.lit, "u_color").as_ref(), col[0], col[1], col[2], col[3]);
                 gl.bind_vertex_array(Some(*vao));
                 gl.depth_mask(false);

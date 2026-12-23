@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+
+[lints]
+workspace = true
+
 [dependencies]
 cadcraft-geom = { workspace = true }
 cadcraft-color = { workspace = true }
@@ -21,3 +25,6 @@ craft-pdf = { workspace = true, features = ["write", "interpret"] }
 kurbo = { workspace = true }
 lyon_tessellation = { workspace = true }
 
+[dev-dependencies]
+# the PDF and plotter tests rasterise their output to compare pixels
+tiny-skia = { workspace = true }

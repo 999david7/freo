@@ -63,7 +63,7 @@ pub fn placements(b: &Board) -> Vec<Place> {
             }
         })
         .collect();
-    v.sort_by(|a, c| natural(&a.reference).cmp(&natural(&c.reference)));
+    v.sort_by_key(|a| natural(&a.reference));
     v
 }
 

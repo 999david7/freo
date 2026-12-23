@@ -129,7 +129,7 @@ pub fn build(pr: &Project, name: &str, o: &CaseOptions) -> Result<(ModelData, Mo
     rect(&mut s, sk(V2::new(olo.x, ohi.y)), sk(V2::new(ohi.x, olo.y)));
     feat(&mut base, &mut ids, "GEHÄUSE", extrude(PlaneRef::Datum(TOP_ID), s, height, false, false));
     let c = (olo + ohi) * 0.5;
-    feat(&mut base, &mut ids, "SCHALE", FeatureKind::Shell(ShellDef { faces: vec![FaceRef { point: DVec3::new(c.x, height, c.y), normal: DVec3::Y }], thickness: Dim::v(w) }));
+    feat(&mut base, &mut ids, "SCHALE", FeatureKind::Shell(ShellDef::new(vec![FaceRef { point: DVec3::new(c.x, height, c.y), normal: DVec3::Y, owner: None, key: None }], Dim::v(w))));
 
     // screw posts under the mounting holes: non-plated holes, or plated ones of 2.5 mm and up
     let mut holes: Vec<(V2, f64)> = vec![];
@@ -218,7 +218,7 @@ pub fn build(pr: &Project, name: &str, o: &CaseOptions) -> Result<(ModelData, Mo
     e.thickness = Dim::v(1.2);
     feat(&mut lid, &mut ids, "STEG", FeatureKind::Extrude(e));
     for m in [&mut base, &mut lid] {
-        m.parameters.push(Parameter { name: "WAND".into(), expr: crate::model::features::Dim::v(w).0, note: "Wandstärke (mm)".into() });
+        m.parameters.push(Parameter { name: "WAND".into(), expr: crate::model::features::Dim::v(w).0, note: "Wandstärke (mm)".into(), kind: Default::default(), unit: String::new() });
     }
 
     let rep = CaseReport { outer: [ohi.x - olo.x, height, ohi.y - olo.y], posts: holes.len(), openings, inside };

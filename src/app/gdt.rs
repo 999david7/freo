@@ -108,7 +108,7 @@ impl App {
         let blue = Color32::from_rgb(30, 120, 230);
         let anchor = self.anchor_at(m, tol);
         let picked = |app: &mut App, at: &Option<(u32, DimRef)>| -> Option<(u32, DimRef, V2)> {
-            let (vid, r) = at.clone()?;
+            let (vid, r) = (*at)?;
             let v = app.drw.as_ref()?.cur().view(vid)?.clone();
             let g = app.view_geom(vid)?;
             let (p, _, _) = resolve_edge(&r, &g.model.topo);
@@ -303,7 +303,7 @@ impl App {
                         } else if let Some(mut o) = over.clone() {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("Text").size(11.0).color(LABEL));
-                                if ui.add(egui::TextEdit::singleline(&mut o).desired_width(110.0)).on_hover_text("@D ist der gemessene Wert").changed() {
+                                if ui.add(dlgkit::edit(&mut o).desired_width(110.0)).on_hover_text("@D ist der gemessene Wert").changed() {
                                     if let DimTarget::Drawn(id) = t {
                                         self.drw_edit(|sh| {
                                             if let Some(x) = sh.dims.iter_mut().find(|x| x.id == id) {
@@ -321,7 +321,7 @@ impl App {
                 });
                 group(ui, "Toleranz", |ui| {
                     stack(ui, |ui| {
-                        egui::ComboBox::from_id_salt("tolmode").width(120.0).selected_text(tol.mode.name()).show_ui(ui, |ui| {
+                        dlgkit::list("tolmode").width(120.0).selected_text(tol.mode.name()).show_ui(ui, |ui| {
                             for m in TolMode::ALL {
                                 ui.selectable_value(&mut tol.mode, m, m.name());
                             }
@@ -354,8 +354,8 @@ impl App {
                             TolMode::Fit => {
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new("Klasse").size(11.0).color(LABEL));
-                                    ui.add(egui::TextEdit::singleline(&mut tol.fit).desired_width(42.0));
-                                    egui::ComboBox::from_id_salt("fitcls").width(22.0).selected_text("").show_ui(ui, |ui| {
+                                    ui.add(dlgkit::edit(&mut tol.fit).desired_width(42.0));
+                                    dlgkit::list("fitcls").width(22.0).selected_text("").show_ui(ui, |ui| {
                                         for c in COMMON_FITS {
                                             if ui.selectable_label(tol.fit == c, c).clicked() {
                                                 tol.fit = c.into();
@@ -416,7 +416,7 @@ impl App {
                 let mut g = g0.clone();
                 group(ui, "Eigenschaft", |ui| {
                     stack(ui, |ui| {
-                        egui::ComboBox::from_id_salt("gchar").width(150.0).selected_text(g.ch.name()).show_ui(ui, |ui| {
+                        dlgkit::list("gchar").width(150.0).selected_text(g.ch.name()).show_ui(ui, |ui| {
                             for c in GChar::ALL {
                                 ui.selectable_value(&mut g.ch, c, c.name());
                             }
@@ -434,10 +434,10 @@ impl App {
                 group(ui, "Toleranz", |ui| {
                     stack(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.checkbox(&mut g.diameter, "⌀-Zone");
+                            dlgkit::check(ui, &mut g.diameter, "⌀-Zone");
                             ui.add(egui::DragValue::new(&mut g.value).speed(0.001).range(0.0..=100.0).max_decimals(4));
                         });
-                        egui::ComboBox::from_id_salt("gmat").width(150.0).selected_text(g.mat.name()).show_ui(ui, |ui| {
+                        dlgkit::list("gmat").width(150.0).selected_text(g.mat.name()).show_ui(ui, |ui| {
                             for m in MatCond::ALL {
                                 ui.selectable_value(&mut g.mat, m, m.name());
                             }
@@ -452,9 +452,9 @@ impl App {
                     for (k, name) in ["Primär", "Sekundär", "Tertiär"].iter().enumerate() {
                         stack(ui, |ui| {
                             ui.label(RichText::new(*name).size(10.5).color(LABEL));
-                            ui.add_enabled(!form, egui::TextEdit::singleline(&mut g.datums[k].0).desired_width(40.0));
+                            ui.add_enabled(!form, dlgkit::edit(&mut g.datums[k].0).desired_width(40.0));
                             ui.add_enabled_ui(!form, |ui| {
-                                egui::ComboBox::from_id_salt(("dmat", k))
+                                dlgkit::list(("dmat", k))
                                     .width(40.0)
                                     .selected_text(g.datums[k].1.letter().map(|l| format!("({})", l)).unwrap_or("—".into()))
                                     .show_ui(ui, |ui| {
@@ -487,7 +487,7 @@ impl App {
                     stack(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Beschriftung").size(11.0).color(LABEL));
-                            ui.add(egui::TextEdit::singleline(&mut letter).desired_width(40.0));
+                            ui.add(dlgkit::edit(&mut letter).desired_width(40.0));
                         });
                         ui.label(RichText::new("Kasten ziehen zum Verschieben; das Dreieck bleibt am Element").size(10.5).color(LABEL));
                     });
@@ -507,7 +507,7 @@ impl App {
                 group(ui, "Symbol", |ui| {
                     stack(ui, |ui| {
                         for k in FinishKind::ALL {
-                            ui.radio_value(&mut f.kind, k, k.name());
+                            dlgkit::choice_value(ui, &mut f.kind, k, k.name());
                         }
                     });
                 });
@@ -515,8 +515,8 @@ impl App {
                     stack(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Anforderung").size(11.0).color(LABEL));
-                            ui.add(egui::TextEdit::singleline(&mut f.value).desired_width(70.0));
-                            egui::ComboBox::from_id_salt("ra").width(22.0).selected_text("").show_ui(ui, |ui| {
+                            ui.add(dlgkit::edit(&mut f.value).desired_width(70.0));
+                            dlgkit::list("ra").width(22.0).selected_text("").show_ui(ui, |ui| {
                                 for r in RA_VALUES {
                                     if ui.selectable_label(f.value == r, r).clicked() {
                                         f.value = r.into();
@@ -526,7 +526,7 @@ impl App {
                         });
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Verfahren").size(11.0).color(LABEL));
-                            ui.add(egui::TextEdit::singleline(&mut f.method).desired_width(90.0));
+                            ui.add(dlgkit::edit(&mut f.method).desired_width(90.0));
                         });
                         if small(ui, Icon::Flip, "Seite umkehren", true, f.flip).clicked() {
                             f.flip = !f.flip;

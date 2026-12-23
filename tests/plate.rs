@@ -5,8 +5,7 @@ use freo::slicer::mesh::Mesh;
 fn cube(s: f64) -> Mesh {
     let c = |i: u32| glam::DVec3::new(if i & 1 == 0 { 0.0 } else { s }, if i & 2 == 0 { 0.0 } else { s }, if i & 4 == 0 { 0.0 } else { s });
     let quads = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
-    let mut m = Mesh::default();
-    m.v = (0..8).map(c).collect();
+    let mut m = Mesh { v: (0..8).map(c).collect(), ..Default::default() };
     for q in quads {
         m.t.push([q[0], q[1], q[2]]);
         m.t.push([q[0], q[2], q[3]]);

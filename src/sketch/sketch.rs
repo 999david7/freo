@@ -737,7 +737,7 @@ impl Sketch {
         }
         let mut regions: HashMap<usize, ProfileRegion> = HashMap::new();
         for &i in &order {
-            if depth[i] % 2 == 0 {
+            if depth[i].is_multiple_of(2) {
                 let l = if loops[i].area() < 0.0 { loops[i].reversed() } else { loops[i].clone() };
                 regions.insert(i, ProfileRegion { outer: l, holes: vec![] });
             }
@@ -763,6 +763,88 @@ impl Sketch {
         Ok((l.pts, c))
     }
 
+    /// An open section whose loose ends all lie on the axis through `ap` along `au` (a half
+    /// section drawn from the axis out and back), closed by lines along the axis: the ends are
+    /// joined in pairs in their order along the axis. None if nothing needs closing or an end
+    /// lies off the axis.
+    pub fn closed_on_axis(&self, ap: V2, au: V2, tol: f64) -> Option<Sketch> {
+        self.close_along_axis(ap, au, tol, false)
+    }
+
+    /// Like `closed_on_axis` for a contour drawn on one side of the axis without touching it:
+    /// each end is joined to the axis at right angles first. None as well when such a line
+    /// would run through the contour.
+    pub fn closed_to_axis(&self, ap: V2, au: V2, tol: f64) -> Option<Sketch> {
+        self.close_along_axis(ap, au, tol, true)
+    }
+
+    fn close_along_axis(&self, ap: V2, au: V2, tol: f64, drop: bool) -> Option<Sketch> {
+        let canon = self.canonical();
+        let cp = |p: i64| *canon.get(&p).unwrap_or(&p);
+        let mut degree: HashMap<i64, usize> = HashMap::new();
+        for e in self.profile_entities() {
+            let ends = match e.kind {
+                SkKind::Line | SkKind::Conic | SkKind::Corner => [e.pts[0], e.pts[1]],
+                SkKind::Arc => [e.pts[1], e.pts[2]],
+                SkKind::Spline => [e.pts[0], *e.pts.last()?],
+                _ => continue,
+            };
+            if cp(ends[0]) == cp(ends[1]) {
+                continue;
+            }
+            for p in ends {
+                *degree.entry(cp(p)).or_default() += 1;
+            }
+        }
+        let mut loose: Vec<i64> = degree.into_iter().filter(|(_, n)| n % 2 == 1).map(|(p, _)| p).collect();
+        if loose.is_empty() || loose.len() % 2 == 1 {
+            return None;
+        }
+        let off = |p: i64| (au.perp_dot(self.point(p) - ap)).abs();
+        let mut s = self.clone();
+        if loose.iter().any(|&p| off(p) > tol) {
+            // only a single contour: with more it is anyone's guess what belongs together
+            if !drop || loose.len() != 2 {
+                return None;
+            }
+            let along = |p: i64| au.dot(self.point(p) - ap);
+            if (along(loose[0]) - along(loose[1])).abs() <= tol {
+                return None;
+            }
+            let curves: Vec<Vec<V2>> = self.profile_entities().into_iter().map(|e| self.sample(e, 64)).collect();
+            for p in &mut loose {
+                if off(*p) <= tol {
+                    continue;
+                }
+                let (a, b) = (self.point(*p), ap + au * along(*p));
+                let d = (b - a).normalize();
+                let len = (b - a).length();
+                let hits = |u: V2, v: V2| {
+                    let (hu, hv) = (d.perp_dot(u - a), d.perp_dot(v - a));
+                    if (hu > tol) == (hv > tol) && (hu < -tol) == (hv < -tol) || (hu - hv).abs() < 1e-15 {
+                        return false;
+                    }
+                    let x = u + (v - u) * (hu / (hu - hv));
+                    let t = d.dot(x - a);
+                    t > tol && t < len + tol
+                };
+                if curves.iter().any(|c| c.windows(2).any(|w| hits(w[0], w[1]))) {
+                    return None;
+                }
+                let foot = s.add_point(b);
+                s.add_line(*p, foot);
+                *p = foot;
+            }
+        }
+        loose.sort_by(|&a, &b| au.dot(s.point(a) - ap).partial_cmp(&au.dot(s.point(b) - ap)).unwrap());
+        for w in loose.chunks(2) {
+            if (s.point(w[0]) - s.point(w[1])).length() > tol {
+                s.add_line(w[0], w[1]);
+            }
+        }
+        Some(s)
+    }
+
     pub fn centerline_axis(&self) -> Option<(V2, V2)> {
         let e = self.entities.iter().find(|e| e.centerline && e.kind == SkKind::Line)?;
         let (a, b) = (self.point(e.pts[0]), self.point(e.pts[1]));
@@ -782,7 +864,7 @@ impl Sketch {
         };
         for e in &self.entities {
             match e.kind {
-                SkKind::Circle => out.push(mk(SkCType::Diameter, vec![], vec![e.id], V2::new(0.7071, 0.7071) * (e.r + off))),
+                SkKind::Circle => out.push(mk(SkCType::Diameter, vec![], vec![e.id], V2::new(std::f64::consts::FRAC_1_SQRT_2, std::f64::consts::FRAC_1_SQRT_2) * (e.r + off))),
                 SkKind::Ellipse => {
                     let (c, a) = (self.point(e.pts[0]), self.point(e.pts[1]));
                     let u = safe_norm2(a - c, V2::X);

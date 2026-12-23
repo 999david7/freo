@@ -501,7 +501,7 @@ pub fn face_ref(t: &Topology, f: usize) -> FaceRef {
         a += ar;
     }
     let point = if a > 0.0 { c / a } else { p0 };
-    FaceRef { point, normal: if face.planar { face.normal } else { t.planes[best].n } }
+    FaceRef { point, normal: if face.planar { face.normal } else { t.planes[best].n }, owner: t.face_owner(f), key: t.face_key(f) }
 }
 
 /// Faces of `t` matching the stored references (planar faces by plane, curved by surface).
@@ -881,11 +881,10 @@ fn rebuild_planar(t: &Topology, f: usize, pos: &[V3], n: V3, tiny_area: f64) -> 
     let mut next: HashMap<usize, usize> = HashMap::new();
     for (&(u, v), &c) in &directed {
         let back = directed.get(&(v, u)).copied().unwrap_or(0);
-        if c > back {
-            if c - back > 1 || next.insert(u, v).is_some() {
+        if c > back
+            && (c - back > 1 || next.insert(u, v).is_some()) {
                 return Ok(None);
             }
-        }
     }
     let mut loops: Vec<Vec<usize>> = vec![];
     let mut seen: HashSet<usize> = HashSet::new();
@@ -1490,19 +1489,34 @@ fn apply_exact(polys: &[CPolygon], t: &Topology, set: &[usize], edit: &Edit, tag
             Ok(out)
         }
         Edit::Modify(value) => {
-            let axes: HashMap<usize, (V3, f64)> = set
+            let full: HashMap<usize, (V3, V3, f64)> = set
                 .iter()
                 .filter(|&&f| !t.faces[f].planar)
-                .map(|&f| t.surface_axis(f).map(|(p, _, r)| (f, (p, r))).ok_or("Analytisch ändern geht nur für ebene und zylindrische Flächen."))
+                .map(|&f| t.surface_axis(f).map(|a| (f, a)).ok_or("Analytisch ändern geht nur für ebene und zylindrische Flächen."))
                 .collect::<Result<_, _>>()?;
+            let axes: HashMap<usize, (V3, f64)> = full.iter().map(|(&f, &(p, _, r))| (f, (p, r))).collect();
             if axes.values().any(|a| a.1 <= 1e-9) || (!axes.is_empty() && *value <= 0.0) {
                 return Err("Der Radius muss größer als 0 sein.".into());
             }
-            let out = move_faces(soft, t, set, &|f, n, w| match axes.get(&f) {
+            let target = |f: usize, n: V3, w: f64| match axes.get(&f) {
                 // every facet keeps its direction; its distance from the axis scales with the radius
                 Some(&(p, r)) => (n, n.dot(p) + (w - n.dot(p)) * value / r),
                 None => (n, *value),
-            })?;
+            };
+            // one cylinder: its vertices move straight away from the axis, which holds however
+            // the face is meshed (facet planes only stay consistent for regular facets)
+            let radial = (full.len() == 1 && set.len() == 1).then(|| *full.values().next().unwrap());
+            let out = match radial {
+                Some((p, d, r)) => {
+                    let k = *value / r;
+                    let map = move |q: V3| {
+                        let a = p + d * (q - p).dot(d);
+                        a + (q - a) * k
+                    };
+                    move_faces_rigid(soft, t, set, &target, Some(&map)).or_else(|_| move_faces(soft, t, set, &target))?
+                }
+                None => move_faces(soft, t, set, &target)?,
+            };
             check(before, &out)?;
             Ok(out)
         }
@@ -1679,7 +1693,7 @@ pub fn import_surface_groups(faces: &[crate::model::features::ImportFace]) -> Ve
         }
         seams.push((f, g, e));
     }
-    seams.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    seams.sort_by_key(|a| (a.0, a.1));
     for (f, g, e) in seams {
         let same = |a: Option<V3>| a.is_none_or(|a| a.dot(e).abs() > 1.0 - 1e-4);
         if !same(axis[f]) || !same(axis[g]) {

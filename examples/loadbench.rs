@@ -4,7 +4,7 @@ use std::time::Instant;
 
 fn main() {
     let dir = std::env::args().nth(1).expect("folder");
-    let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "pfprt" || e == "pfasm")).collect();
+    let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "swprt" || e == "swasm")).collect();
     files.sort();
     for p in files {
         let mut app = App::new(None);

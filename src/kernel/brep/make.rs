@@ -46,10 +46,11 @@ fn region_loops(region: &ProfileRegion, tags: &mut TagAllocator, owner: u64, per
         let mut ent_tag: HashMap<i64, u32> = HashMap::new();
         let seg_tags: Vec<u32> = (0..lp.pts.len())
             .map(|i| {
+                let key = crate::kernel::builders::key_entity(lp.seg_ent[i]);
                 if per_entity_lines || lp.seg_rad[i].is_some() {
-                    *ent_tag.entry(lp.seg_ent[i]).or_insert_with(|| tags.next(owner))
+                    *ent_tag.entry(lp.seg_ent[i]).or_insert_with(|| tags.next_keyed(owner, key))
                 } else {
-                    tags.next(owner)
+                    tags.next_keyed(owner, key)
                 }
             })
             .collect();
@@ -67,8 +68,8 @@ pub fn extrude(regions: &[ProfileRegion], frame: &Frame, z0: f64, z1: f64, tags:
         return None;
     }
     let z = frame.z();
-    let cap_lo = tags.next(owner);
-    let cap_hi = tags.next(owner);
+    let cap_lo = tags.next_keyed(owner, crate::kernel::builders::KEY_CAP_START);
+    let cap_hi = tags.next_keyed(owner, crate::kernel::builders::KEY_CAP_END);
     let mut b = Body::default();
     let mut lo_loops: Vec<Vec<(usize, bool)>> = vec![];
     let mut hi_loops: Vec<Vec<(usize, bool)>> = vec![];
@@ -348,7 +349,7 @@ mod tests {
     fn tags_match_the_polygon_builder() {
         let region = ProfileRegion { outer: rect(0.0, 0.0, 4.0, 2.0), holes: vec![circle(V2::new(2.0, 1.0), 0.5, 64, 5).reversed()] };
         let mut t1 = TagAllocator::default();
-        let polys = crate::kernel::builders::extrude_polygons(&[region.clone()], &Frame::WORLD, 0.0, 3.0, 0.0, &mut t1, 1);
+        let polys = crate::kernel::builders::extrude_polygons(std::slice::from_ref(&region), &Frame::WORLD, 0.0, 3.0, 0.0, &mut t1, 1);
         let mut t2 = TagAllocator::default();
         let b = extrude(&[region], &Frame::WORLD, 0.0, 3.0, &mut t2, 1).unwrap();
         assert_eq!(t1.counter, t2.counter);

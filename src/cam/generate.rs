@@ -655,7 +655,7 @@ fn flat_heights(part: &Mesh) -> Vec<f64> {
             continue;
         }
         let z = (a.z + b.z + c.z) / 3.0;
-        match zs.iter_mut().find(|(zz, _)| (zz - &z).abs() < 1e-3) {
+        match zs.iter_mut().find(|(zz, _)| (zz - z).abs() < 1e-3) {
             Some(e) => e.1 += l * 0.5,
             None => zs.push((z, l * 0.5)),
         }
@@ -776,11 +776,10 @@ pub fn generate(job: &Job, s: &Setup, prog: &Progress) -> Result<Program, String
                 slender = (4.0 * tool.diameter / tool.stickout).sqrt().clamp(0.6, 1.0);
             }
         }
-        if op.kind == OpKind::Contour || op.kind == OpKind::Rough {
-            if has_slopes(&job.part) && !s.ops.iter().any(|o| o.kind == OpKind::Parallel && o.enabled) && op.kind == OpKind::Contour {
+        if (op.kind == OpKind::Contour || op.kind == OpKind::Rough)
+            && has_slopes(&job.part) && !s.ops.iter().any(|o| o.kind == OpKind::Parallel && o.enabled) && op.kind == OpKind::Contour {
                 program.notes.push("Das Teil hat schräge oder gekrümmte Flächen: ohne 3D-Schlichten bleiben sie gestuft.".into());
             }
-        }
         let (mut c, notes) = cutting(&tool, m, mc);
         program.notes.extend(notes);
         c.feed *= slender;

@@ -346,7 +346,7 @@ pub fn run(inp: &FillInput, sh: &Shared) -> Result<FillResult, String> {
             if let Some(c) = gg.at([q[0] + o[0], q[1] + o[1], q[2] + o[2]]) {
                 if g.solid[c] {
                     let d = (gg.center(c) - p).length_squared();
-                    if best.map_or(true, |b| d < b.0) {
+                    if best.is_none_or(|b| d < b.0) {
                         best = Some((d, c));
                     }
                 }
@@ -493,6 +493,8 @@ pub fn run(inp: &FillInput, sh: &Shared) -> Result<FillResult, String> {
     );
     set(1.0, "fertig");
     let out = SimOutput {
+        layer_report: None,
+        thermal_history: None,
         kind: StudyKind::Fluid,
         surface: Arc::new(surface),
         fields,
@@ -523,6 +525,8 @@ pub fn progress_output(base: &SimOutput, fill: &[f32], t: f32) -> SimOutput {
         y
     }));
     SimOutput {
+        layer_report: None,
+        thermal_history: None,
         kind: base.kind,
         surface: base.surface.clone(),
         fields,

@@ -19,7 +19,7 @@ fn block() -> (ModelData, regen::RegenResult) {
 }
 
 fn out(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join("freo_export_formats");
+    let dir = std::env::temp_dir().join(format!("freo_export_formats_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     dir.join(name)
 }

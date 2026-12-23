@@ -35,6 +35,9 @@ pub struct Session {
     pub path: Option<PathBuf>,
     undo: Vec<ModelData>,
     dirty: bool,
+    /// the breadboard simulator's board (breadboard_* tools)
+    pub breadboard: crate::pcb::breadboard::Breadboard,
+    bb_undo: Vec<crate::pcb::breadboard::Breadboard>,
 }
 
 impl Default for Session {
@@ -47,7 +50,18 @@ impl Session {
     pub fn new() -> Session {
         let data = ModelData::new_part_template("PRT0001");
         let result = regen::run(&data);
-        Session { data, result, path: None, undo: vec![], dirty: false }
+        Session { data, result, path: None, undo: vec![], dirty: false, breadboard: Default::default(), bb_undo: vec![] }
+    }
+
+    /// Load a part held in memory (a generated component, a part read by a caller).
+    pub fn load(&mut self, data: ModelData, path: Option<PathBuf>) {
+        self.replace(data, path);
+    }
+    pub fn data(&self) -> &ModelData {
+        &self.data
+    }
+    pub fn result(&self) -> &RegenResult {
+        &self.result
     }
 
     fn replace(&mut self, data: ModelData, path: Option<PathBuf>) {
@@ -207,10 +221,43 @@ impl Session {
     fn face_ref(&self, v: &Value) -> Result<FaceRef, String> {
         if let Value::Object(o) = v {
             if let (Some(p), Some(n)) = (o.get("point"), o.get("normal")) {
-                return Ok(FaceRef { point: v3_value(p)?, normal: safe_norm(v3_value(n)?, V3::Y) });
+                return Ok(FaceRef { point: v3_value(p)?, normal: safe_norm(v3_value(n)?, V3::Y), owner: None, key: None });
             }
         }
         Ok(self.result.topo.face_ref(self.face_index(v)?))
+    }
+
+    /// A reference for replace_references.
+    fn ref_item(&self, v: &Value) -> Result<RefItem, String> {
+        if let Value::Object(o) = v {
+            if let Some(x) = o.get("axis") {
+                return match self.axis_ref(x)? {
+                    AxisRef::Axis(id) => Ok(RefItem::Datum(id)),
+                    _ => Err("World axes are not references a feature can be given here; use a datum axis.".into()),
+                };
+            }
+            if let Some(x) = o.get("edge") {
+                let i = x.as_u64().ok_or("edge must be an index from list_geometry")? as usize;
+                if i >= self.result.topo.chains.len() {
+                    return Err(format!("Edge {} does not exist.", i));
+                }
+                return Ok(RefItem::Edge(self.result.topo.edge_ref(i)));
+            }
+            if o.contains_key("face") || o.contains_key("face_dir") || o.contains_key("point") {
+                let i = self.face_index(&if o.contains_key("point") { return Ok(RefItem::Face(self.face_ref(v)?)) } else { v.clone() })?;
+                return Ok(RefItem::Face(self.result.topo.surface_ref(i)));
+            }
+            if let Some(x) = o.get("datum") {
+                return Ok(RefItem::Datum(self.feature_id(x)?));
+            }
+            return Err("reference must be a datum name/id, {\"axis\": …}, {\"face\": …} or {\"edge\": index}".into());
+        }
+        if let Value::String(s) = v {
+            if s.trim().starts_with('+') || s.trim().starts_with('-') {
+                return Ok(RefItem::Face(self.result.topo.surface_ref(self.face_index(v)?)));
+            }
+        }
+        Ok(RefItem::Datum(self.feature_id(v)?))
     }
 
     /// A sketch / placement plane: datum plane (name or id) or planar face.
@@ -222,7 +269,7 @@ impl Session {
         };
         if is_face {
             let fr = self.face_ref(v)?;
-            if let Some(i) = self.result.topo.match_face(fr.point, fr.normal) {
+            if let Some(i) = self.result.topo.match_ref(&fr) {
                 if !self.result.topo.faces[i].planar {
                     return Err("The face is not planar.".into());
                 }
@@ -323,6 +370,11 @@ impl Session {
             FeatureKind::DatumPlane(p) => match p.kind {
                 PlaneKind::Offset => json!({ "reference": self.plane_desc(&p.reference), "offset": d(&p.offset) }),
                 PlaneKind::Angle => json!({ "reference": self.plane_desc(&p.reference), "angle": d(&p.angle) }),
+                PlaneKind::Midplane => json!({ "kind": "midplane", "reference": self.plane_desc(&p.reference), "reference2": self.plane_desc(&p.reference2), "flip": p.flip }),
+                PlaneKind::ThreePoints | PlaneKind::NormalToAxis | PlaneKind::ParallelThroughPoint | PlaneKind::Tangent => {
+                    let names: Vec<Value> = p.points.iter().map(|id| json!(self.data.feature(*id).map(|f| f.name.clone()).unwrap_or_else(|| id.to_string()))).collect();
+                    json!({ "kind": format!("{:?}", p.kind), "reference": self.plane_desc(&p.reference), "points": names, "flip": p.flip })
+                }
                 k => json!({ "builtin": format!("{:?}", k) }),
             },
             FeatureKind::Sketch(s) => json!({ "plane": self.plane_desc(&s.plane), "entities": s.sketch.entities.len() }),
@@ -634,8 +686,8 @@ fn dim_schema(desc: &str) -> Value {
 /// Read-only tools only look at the part. Destructive ones can discard unsaved work or
 /// overwrite files; all other edits stay in memory and can be undone.
 fn annotations(name: &str) -> Value {
-    let read_only = matches!(name, "get_model_info" | "list_features" | "get_feature" | "list_geometry" | "mass_properties" | "regenerate");
-    let destructive = matches!(name, "new_part" | "open_model" | "save_model" | "export_model" | "delete_features");
+    let read_only = matches!(name, "engineering_calc" | "get_model_info" | "list_features" | "get_feature" | "list_geometry" | "mass_properties" | "regenerate");
+    let destructive = matches!(name, "generate_component" | "new_part" | "open_model" | "save_model" | "export_model" | "delete_features");
     let title = name.replace('_', " ");
     let title = title[..1].to_uppercase() + &title[1..];
     json!({ "title": title, "readOnlyHint": read_only, "destructiveHint": destructive, "idempotentHint": read_only || matches!(name, "save_model" | "export_model" | "render_png"), "openWorldHint": false })
@@ -652,27 +704,50 @@ pub fn tool_list() -> Vec<Value> {
     vec![
         tool("new_part", "Start a new, empty part from the start-part template (datum planes VORNE/OBEN/RECHTS, BASIS csys, axes A_X/A_Y/A_Z). Unsaved changes to the current part are discarded.",
             json!({ "name": { "type": "string", "description": "Part name, e.g. PLATE (default PRT0001)" } }), &[]),
-        tool("open_model", "Open a SolidWork part (.pfprt or .json), or import a STEP/STL/OBJ file as a new part with an import feature.",
+        tool("open_model", "Open a SolidWork part (.swprt or .json), or import a STEP/STL/OBJ file as a new part with an import feature.",
             json!({ "path": { "type": "string", "description": "File path; relative paths resolve against SOLIDWORK_WORK_DIR or the server's working directory" } }), &["path"]),
         tool("save_model", "Save the part as a SolidWork part file (JSON, open it in SolidWork with File ▸ Open). Without a path, saves to the file it was opened from or last saved to.",
-            json!({ "path": { "type": "string", "description": "Target path, e.g. ~/Documents/plate.pfprt" } }), &[]),
+            json!({ "path": { "type": "string", "description": "Target path, e.g. ~/Documents/plate.swprt" } }), &[]),
         tool("get_model_info", "Name, file, units, density, parameters, feature count, volume, bounding box and regeneration errors of the current part.", json!({}), &[]),
         tool("list_features", "The model tree: every feature with id, name, type, state (suppressed, failed) and its main dimensions.", json!({}), &[]),
         tool("get_feature", "The complete definition of one feature as JSON (field names usable with edit_feature).", json!({ "feature": feature }), &["feature"]),
+        tool("list_references", "The references (datum planes, axes, points, faces, edges) a feature uses, numbered for replace_references.", json!({ "feature": feature }), &["feature"]),
+        tool("replace_references", "Replace one reference of a feature (Referenzen ersetzen) by another: a plane by a datum plane or planar face, an axis by an axis, a face by a face, an edge by an edge. The new reference must come from an earlier feature. A replacement that makes a feature fail is rolled back.",
+            json!({ "feature": feature,
+                "from": { "description": "index from list_references, or a reference: datum name/id, {\"axis\": …}, {\"face\": index | direction}, {\"edge\": index}" },
+                "to": { "description": "the new reference, same forms as from" },
+                "all_features": { "type": "boolean", "description": "replace it in every feature that uses it (default: only in `feature`)" } }), &["feature", "from", "to"]),
         tool("list_geometry", "Selectable geometry of the regenerated part: planar/curved faces (index, centre, normal, area, local x/y axes), edges (index, end points, length, straight, convex) or datums (planes with their frames, axes, points).",
             json!({ "kind": { "type": "string", "enum": ["faces", "edges", "datums"] }, "limit": { "type": "integer", "description": "Max items (default 200)" } }), &["kind"]),
-        tool("add_datum_plane", "Add a datum plane (DTM) offset from a datum plane or planar face.",
-            json!({ "reference": plane_schema("Reference plane or face"), "offset": dim_schema("Offset distance in mm along the reference normal (negative = opposite side)"), "name": name }), &["reference", "offset"]),
+        tool("add_datum_plane", "Add a datum plane (DTM): offset from a plane or planar face (default), through an axis at an angle, midplane/bisector of two planes, through three datum points, normal to an axis (through a datum point), or parallel to a plane through a datum point.",
+            json!({ "kind": { "type": "string", "enum": ["offset", "angle", "midplane", "three_points", "normal_to_axis", "parallel_through_point", "tangent"], "description": "default offset" },
+                "reference": plane_schema("Reference plane or face (offset, angle, midplane, parallel_through_point)"), "reference2": plane_schema("Second plane (midplane)"),
+                "offset": dim_schema("Offset distance in mm along the reference normal (offset)"), "angle": dim_schema("Rotation about the axis in degrees (angle)"),
+                "axis": { "type": ["integer", "string"], "description": "Datum axis name or id (angle, normal_to_axis)" },
+                "face": { "type": ["integer", "object"], "description": "Cylinder face index from list_geometry, or {\"face\": index} (tangent; reference = the plane it is parallel to)" },
+                "points": { "type": "array", "items": { "type": ["integer", "string"] }, "description": "Datum point names or ids: three for three_points, one for normal_to_axis / parallel_through_point" },
+                "flip": { "type": "boolean", "description": "Reverse the normal; for a midplane of two non-parallel planes: the other bisector" }, "name": name }), &[]),
         tool("add_sketch", "Add a standalone sketch feature (Skizze) that extrude/revolve can reuse via sketch_feature.",
             json!({ "plane": plane_schema("Sketch plane"), "shapes": shapes_schema(), "name": name }), &["plane", "shapes"]),
         tool("add_extrude", "Add an extrude (Profil): a sketched section extruded normal to its plane, adding material or cutting (remove: true). By default material grows along the plane normal; cuts sketched on a face go into the material.",
             json!({ "plane": plane_schema("Sketch plane"), "shapes": shapes_schema(), "sketch_feature": { "type": ["integer", "string"], "description": "Use the section and plane of an existing sketch feature instead of plane + shapes" },
-                "depth": dim_schema("Depth in mm (default 20)"), "depth_type": { "type": "string", "enum": ["blind", "symmetric", "through_all", "to_next"], "description": "default blind" },
+                "depth": dim_schema("Depth in mm (default 20)"), "depth_type": { "type": "string", "enum": ["blind", "symmetric", "through_all", "to_next", "to_selected", "through_until"], "description": "default blind" },
+                "until": { "type": ["integer", "string", "object"], "description": "through_until: the planar or cylindrical face (index from list_geometry or {\"face\": i})" },
+                "to": { "type": ["string", "integer", "object"], "description": "to_selected: end plane / planar face, or {\"point\": datum point name or id}" },
+                "side2": { "type": "string", "enum": ["none", "blind", "through_all", "to_next", "to_selected"], "description": "Second side, against the extrusion direction (default none)" },
+                "depth2": dim_schema("Second side depth (side2 blind)"), "to2": { "type": ["string", "integer", "object"], "description": "side2 to_selected: plane / planar face or {\"point\": …}" },
                 "remove": { "type": "boolean", "description": "Cut material (default false)" }, "flip": { "type": "boolean", "description": "Reverse the default direction" },
                 "taper": dim_schema("Draft angle in degrees"), "thickness": dim_schema("Make a thin feature with this wall thickness"), "name": name }), &["depth"]),
-        tool("add_revolve", "Add a revolve (Drehen): the section is revolved about the first centerline in its shapes.",
+        tool("add_revolve", "Add a revolve (Drehen): the section is revolved about the first centerline in its shapes, or about `axis`. An open half section whose two ends lie on the axis is closed along the axis automatically.",
             json!({ "plane": plane_schema("Sketch plane"), "shapes": shapes_schema(), "sketch_feature": { "type": ["integer", "string"] }, "angle": dim_schema("Angle in degrees (default 360)"),
-                "symmetric": { "type": "boolean" }, "remove": { "type": "boolean" }, "flip": { "type": "boolean" }, "name": name }), &[]),
+                "symmetric": { "type": "boolean" }, "angle2": dim_schema("Second side: angle turned the other way (degrees)"), "remove": { "type": "boolean" }, "flip": { "type": "boolean" },
+                "axis": { "type": ["string", "integer"], "description": "Axis of revolution instead of a sketched centerline: X, Y, Z, a datum axis name/id or a hole/revolve axis; it must lie in the sketch plane" },
+                "thin": { "type": "boolean", "description": "Dünn: thicken the sketched curves (open or closed) instead of filling them; a wall drawn from the axis stops at the axis" },
+                "thickness": dim_schema("Wall thickness for thin (mm, default 1)"),
+                "thin_side": { "type": "string", "enum": ["both", "side1", "side2"], "description": "thin wall centred (both) or on one side: side1 = left of the curve direction / outside of a circle" },
+                "axis_edge": { "description": "A straight or circular edge of the part as the axis (edge index or filter as for rounds; must give exactly one edge)" },
+                "to": { "type": ["string", "integer", "object"], "description": "Bis ausgewählt, side 1: turn up to a plane/planar face through the axis or a datum point (instead of angle)" },
+                "to2": { "type": ["string", "integer", "object"], "description": "Bis ausgewählt, side 2" }, "name": name }), &[]),
         tool("add_hole", "Add a hole (Bohrung) drilled into the placement plane or face at local coordinates (x, y), against the plane normal.",
             json!({ "plane": plane_schema("Placement plane, usually a face such as \"+Y\""), "x": dim_schema("Local x (mm)"), "y": dim_schema("Local y (mm)"),
                 "diameter": dim_schema("Drill diameter (mm, default 10)"), "depth": dim_schema("Depth (mm, default 20)"), "through_all": { "type": "boolean", "description": "Drill through the whole part" },
@@ -701,6 +776,7 @@ pub fn tool_list() -> Vec<Value> {
                 "corner_transition": { "type": "string", "enum": ["standard", "sphere"], "description": "Transition used at every corner where rounded edges meet" },
                 "method": { "type": "string", "enum": ["rolling_ball", "normal_to_spine"], "description": "Erstellungsmethode for variable rounds (default rolling_ball)" },
                 "surface": { "type": "boolean", "description": "Anhängen: Fläche – make the round as a new surface and leave the solid" },
+                "fine": { "type": "boolean", "description": "Feine Rundungen: finer round faces (48 facets per quarter instead of 15); rounds of edges that meet at an angle in a corner are mitred to each other instead of ending square" },
                 "name": name }), &["edges", "radius"]),
         tool("add_chamfer", "Add an edge chamfer (Fase).",
             json!({ "edges": edges_schema(), "distance": dim_schema("D (mm)"), "distance2": dim_schema("D2 for kind D1xD2"), "angle": dim_schema("Angle for kind AnglexD"),
@@ -710,12 +786,24 @@ pub fn tool_list() -> Vec<Value> {
                 "reference_point": { "type": ["string", "integer"], "description": "Wert Referenz: D is the distance of this datum point from the edge (distance is then ignored)" },
                 "surface": { "type": "boolean", "description": "Anhängen: Fläche – make the chamfer as a new surface" }, "name": name }), &["edges"]),
         tool("add_shell", "Add a shell (Schale): hollow the part with the given wall thickness, removing the chosen faces.",
-            json!({ "faces": { "type": "array", "items": { "type": ["integer", "string", "object"] }, "description": "Faces to remove: indices or directions like \"+Y\"" }, "thickness": dim_schema("Wall thickness"), "name": name }), &["faces", "thickness"]),
+            json!({ "faces": { "type": "array", "items": { "type": ["integer", "string", "object"] }, "description": "Faces to remove: indices or directions like \"+Y\"" }, "thickness": dim_schema("Wall thickness"),
+                "other_thickness": { "type": "array", "items": { "type": "object", "properties": { "face": { "type": ["integer", "string", "object"] }, "thickness": { "type": ["number", "string"] } } }, "description": "Faces (planar or curved) with their own wall thickness" },
+                "exclude": { "type": ["array", "integer", "string", "object"], "description": "Excluded faces (index or direction): the material-adding features they belong to (boss, rib) stay solid" },
+                "outward": { "type": "boolean", "description": "Thicken outward: the original surfaces become the inside of the walls" }, "name": name }), &["faces", "thickness"]),
         tool("add_pattern", "Add a pattern (Muster) of features: linear along one or two directions, or around an axis.",
-            json!({ "features": features, "kind": { "type": "string", "enum": ["direction", "axis"] },
+            json!({ "features": features, "kind": { "type": "string", "enum": ["direction", "axis", "dimension", "fill", "point", "reference"] },
+                "points": { "type": "array", "description": "point pattern: [[x, y], …] in the pattern plane (one instance each; a point at the leader carries the leader)" },
+                "datum_points": { "type": "array", "description": "point pattern: datum point names or ids" },
+                "follow": { "type": ["string", "integer"], "description": "reference pattern: the pattern to follow (default: the pattern of the leader's parent, e.g. a chamfer on a patterned hole)" },
+                "grid": { "type": "string", "enum": ["square", "diamond", "triangle", "circle", "spiral"], "description": "fill: grid of the instances inside the region sketched with plane + shapes; spacing, margin (distance to the region border), rotation" },
+                "margin": { "type": ["number", "string"] }, "rotation": { "type": ["number", "string"] },
+                "plane": { "type": ["string", "integer", "object"], "description": "fill: plane of the region" },
+                "shapes": { "type": "array", "description": "fill: the region, as for add_extrude" },
+                "increments": { "type": "array", "description": "dimension pattern: [{\"path\": field of the leader as in get_feature (e.g. \"x\", \"diameter\"), \"inc\": change per instance}]" },
                 "direction": { "type": ["string", "integer"], "description": "X, Y, Z or a datum axis (direction pattern)" }, "count": dim_schema("Instances in direction 1 / around the axis"), "spacing": dim_schema("Spacing (mm) in direction 1"),
                 "direction2": { "type": ["string", "integer"] }, "count2": dim_schema("Instances in direction 2"), "spacing2": dim_schema("Spacing in direction 2"),
-                "axis": { "type": ["string", "integer"], "description": "Axis pattern: X, Y, Z, a datum axis or a hole" }, "angle": dim_schema("Axis pattern: angle between instances (°)"), "name": name }), &["features", "count"]),
+                "axis": { "type": ["string", "integer"], "description": "Axis pattern: X, Y, Z, a datum axis or a hole" }, "angle": dim_schema("Axis pattern: angle between instances (°)"),
+                "exclude": { "type": "array", "description": "Instances to leave out: [i, j] (1-based index in direction 1 and 2; the leader is [1, 1]); axis patterns number their instances 2, 3, …" }, "name": name }), &["features", "count"]),
         tool("add_mirror", "Mirror features (or, with no features, all geometry) about a plane.",
             json!({ "plane": plane_schema("Mirror plane"), "features": features, "name": name }), &["plane"]),
         tool("add_feature_json", "Advanced: add any feature from its JSON definition, e.g. {\"DatumPoint\": {\"x\": \"0\", \"y\": \"10\", \"z\": \"0\"}}. Use get_feature on an existing feature to see the format.",
@@ -728,8 +816,10 @@ pub fn tool_list() -> Vec<Value> {
         tool("resume_features", "Resume suppressed features.", json!({ "features": features }), &["features"]),
         tool("delete_features", "Delete features and every feature that depends on them.", json!({ "features": features }), &["features"]),
         tool("set_parameters", "Create, change or delete (value null) part parameters. Dimensions can use them in expressions.",
-            json!({ "parameters": { "type": "object", "description": "NAME → value or expression, e.g. {\"W\": 120, \"T\": \"W/6\"}; null deletes" } }), &["parameters"]),
-        tool("set_relations", "Replace the part relations (Beziehungen): one NAME = expression per line.", json!({ "relations": { "type": "string" } }), &["relations"]),
+            json!({ "parameters": { "type": "object", "description": "NAME → value or expression, e.g. {\"W\": 120, \"T\": \"W/6\"}; null deletes. Parameters may refer to each other in any order; cycles are refused" },
+                "types": { "type": "object", "description": "NAME → real | integer | string | yes_no (default real; string values are taken literally)" },
+                "units": { "type": "object", "description": "NAME → unit of a real parameter (mm, m, in, deg, rad, kg, g, N, MPa, …; \"\" removes it). The value is given in that unit and used in model units (mmNs, degrees); relations are checked for matching units" } }), &["parameters"]),
+        tool("set_relations", "Replace the part relations (Beziehungen): one NAME = expression per line, evaluated in order. Comparisons (== != < <= > >=) give 1/0 and combine with & | !; IF condition … ELSE … ENDIF blocks may nest; /* starts a comment.", json!({ "relations": { "type": "string" } }), &["relations"]),
         tool("set_model_properties", "Rename the part, set its material density or colour.",
             json!({ "name": { "type": "string" }, "density_g_cm3": { "type": "number", "description": "e.g. 7.85 steel, 2.70 aluminium, 1.24 PLA" }, "color": { "type": "array", "items": { "type": "number" }, "description": "RGB 0..1" } }), &[]),
         tool("regenerate", "Regenerate the part and report errors, volume and bounding box.", json!({}), &[]),
@@ -741,7 +831,15 @@ pub fn tool_list() -> Vec<Value> {
         tool("import_geometry", "Import a STEP, STL or OBJ file into the current part as an import feature.", json!({ "path": { "type": "string" } }), &["path"]),
         tool("render_png", "Render a shaded isometric picture of the part. Returns the image; also writes it when a path is given.",
             json!({ "path": { "type": "string" }, "width": { "type": "integer", "description": "default 800" }, "height": { "type": "integer", "description": "default 600" } }), &[]),
+        tool("engineering_calc", "Machine-element calculation with formulas, standard, assumptions and warnings: gear, gear-strength, planetary, compression-spring, extension-spring, torsion-spring, bolt (VDI 2230), bearing (ISO 281), shaft, torque, belt, chain, bend. Inputs are numbers in mm/N/MPa/N*mm/rpm or strings with units (\"1/2 in\", \"20 lbf\", \"50 N*m\").",
+            json!({ "calculation": { "type": "string" }, "inputs": { "type": "object", "description": "Named inputs, e.g. {\"d\": 10, \"class\": \"8.8\"}" }, "imperial": { "type": "boolean", "description": "Report results in inch/lbf/psi" } }), &["calculation"]),
+        tool("generate_component", "Replace the current part with a parametric component: spur_gear, helical_gear, internal_gear, rack, compression_spring, shaft, ball_bearing (from catalogue bore/outer/width; balls and raceways are a display model) or sprocket (ISO 606 tooth form; chain pitch and roller diameter from the chain catalogue). Gears take an optional backlash (tooth thickness reduction on the reference circle, mm). The part gets model parameters (MODUL, ZAEHNE, BREITE …); after set_parameters call rebuild_component.",
+            json!({ "spec": { "type": "object", "description": "{\"kind\": \"spur_gear\", \"module\": 2, \"teeth\": 24, \"pressure_angle\": 20, \"shift\": 0, \"width\": 10, \"bore\": 8} | {\"kind\": \"helical_gear\", module, teeth, pressure_angle, helix_angle, shift, width, bore} | {\"kind\": \"ball_bearing\", bore, outer, width} | {\"kind\": \"sprocket\", pitch, roller, teeth, width, bore} | {\"kind\": \"internal_gear\", module, teeth, pressure_angle, width, outer_diameter} | {\"kind\": \"rack\", module, pressure_angle, teeth, width, back} | {\"kind\": \"compression_spring\", wire, mean_diameter, free_length, coils, left_handed} | {\"kind\": \"shaft\", \"sections\": [[diameter, length], …], chamfer}" } }), &["spec"]),
+        tool("rebuild_component", "Recompute a generated component from its current parameter values; features added after generation are kept.", json!({}), &[]),
     ]
+    .into_iter()
+    .chain(crate::pcb::breadboard_mcp::tools())
+    .collect()
 }
 
 /// Result of a tool: JSON payload and an optional PNG image.
@@ -758,6 +856,14 @@ impl From<Value> for ToolOutput {
 
 impl Session {
     pub fn call(&mut self, name: &str, args: &Map<String, Value>) -> Result<ToolOutput, String> {
+        if name.starts_with("breadboard_") {
+            let mut args = args.clone();
+            if let Some(p) = args.get("path").and_then(Value::as_str) {
+                let p = resolve_path(p).to_string_lossy().to_string();
+                args.insert("path".into(), Value::String(p));
+            }
+            return crate::pcb::breadboard_mcp::call(&mut self.breadboard, &mut self.bb_undo, name, &args).map(ToolOutput::from);
+        }
         let a = Args(args);
         let out: Value = match name {
             "new_part" => {
@@ -781,6 +887,7 @@ impl Session {
                 } else {
                     let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {}", p.display(), e))?;
                     let d: ModelData = serde_json::from_str(&text).map_err(|e| format!("{} is not a SolidWork part: {}", p.display(), e))?;
+                    let d = crate::model::regen::anchor_references(&d).0;
                     self.replace(d, Some(p.clone()));
                     json!({ "opened": p, "name": self.data.name, "features": self.data.features.len(), "model": self.brief() })
                 }
@@ -794,7 +901,7 @@ impl Session {
                     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
                 }
                 let text = serde_json::to_string_pretty(&self.data).map_err(|e| e.to_string())?;
-                std::fs::write(&p, text).map_err(|e| format!("{}: {}", p.display(), e))?;
+                crate::model::fileio::write_atomic(&p, text).map_err(|e| format!("{}: {}", p.display(), e))?;
                 self.path = Some(p.clone());
                 self.dirty = false;
                 json!({ "saved": p })
@@ -835,6 +942,23 @@ impl Session {
                     .collect();
                 json!({ "features": list })
             }
+            "list_references" => {
+                let id = self.feature_id(a.req("feature")?)?;
+                let refs = list_refs(&self.data.feature(id).unwrap().kind);
+                json!(refs.iter().enumerate().map(|(i, r)| json!({ "index": i, "label": self.data.ref_label(r) })).collect::<Vec<_>>())
+            }
+            "replace_references" => {
+                let id = self.feature_id(a.req("feature")?)?;
+                let refs = list_refs(&self.data.feature(id).unwrap().kind);
+                let from = match a.req("from")? {
+                    Value::Number(n) => *refs.get(n.as_u64().unwrap_or(u64::MAX) as usize).ok_or_else(|| format!("The feature has {} references (list_references).", refs.len()))?,
+                    v => self.ref_item(v)?,
+                };
+                let to = self.ref_item(a.req("to")?)?;
+                let only = if a.get("all_features").and_then(Value::as_bool).unwrap_or(false) { vec![] } else { vec![id] };
+                let changed = self.commit(|d| d.replace_references(&from, &to, &only))?;
+                json!({ "changed": changed.iter().filter_map(|i| self.data.feature(*i).map(|f| f.name.clone())).collect::<Vec<_>>() })
+            }
             "get_feature" => {
                 let f = self.data.feature(self.feature_id(a.req("feature")?)?).unwrap();
                 let mut v = serde_json::to_value(f).map_err(|e| e.to_string())?;
@@ -845,9 +969,49 @@ impl Session {
             }
             "list_geometry" => self.list_geometry(a.req_str("kind")?, a.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize)?,
             "add_datum_plane" => {
-                let mut d = DatumPlaneDef::builtin(PlaneKind::Offset);
-                d.reference = Some(self.plane_ref(a.req("reference")?)?);
-                d.offset = a.req_dim("offset")?;
+                let kind = match a.str("kind").unwrap_or("offset") {
+                    "offset" => PlaneKind::Offset,
+                    "angle" => PlaneKind::Angle,
+                    "midplane" => PlaneKind::Midplane,
+                    "three_points" => PlaneKind::ThreePoints,
+                    "normal_to_axis" => PlaneKind::NormalToAxis,
+                    "parallel_through_point" => PlaneKind::ParallelThroughPoint,
+                    "tangent" => PlaneKind::Tangent,
+                    k => return Err(format!("Unknown datum plane kind '{}'.", k)),
+                };
+                let mut d = DatumPlaneDef::builtin(kind);
+                if let Some(r) = a.get("reference") {
+                    d.reference = Some(self.plane_ref(r)?);
+                }
+                if let Some(r) = a.get("reference2") {
+                    d.reference2 = Some(self.plane_ref(r)?);
+                }
+                if let Some(x) = a.get("axis") {
+                    d.axis = Some(self.axis_ref(x)?);
+                }
+                if let Some(x) = a.get("face") {
+                    let i = self.face_index(x)?;
+                    d.face = Some(crate::model::flex::face_ref(&self.result.topo, i));
+                }
+                if let Some(Value::Array(ps)) = a.get("points") {
+                    for p in ps {
+                        let id = self.feature_id(p)?;
+                        if !matches!(self.data.feature(id).map(|f| &f.kind), Some(FeatureKind::DatumPoint(_))) {
+                            return Err(format!("{} is not a datum point.", p));
+                        }
+                        d.points.push(id);
+                    }
+                }
+                match kind {
+                    PlaneKind::Offset => d.offset = a.req_dim("offset")?,
+                    PlaneKind::Angle => d.angle = a.dim("angle")?.unwrap_or(d.angle),
+                    _ => {}
+                }
+                d.flip = a.bool("flip", false);
+                let needs_ref = matches!(kind, PlaneKind::Offset | PlaneKind::Angle | PlaneKind::Midplane | PlaneKind::ParallelThroughPoint | PlaneKind::Tangent);
+                if needs_ref && d.reference.is_none() {
+                    return Err("reference is required for this kind of datum plane.".into());
+                }
                 self.add_feature(FeatureKind::DatumPlane(d), a.str("name"))?
             }
             "add_sketch" => {
@@ -873,8 +1037,36 @@ impl Session {
                     "symmetric" => DepthType::Symmetric,
                     "through_all" => DepthType::ThroughAll,
                     "to_next" => DepthType::ToNext,
+                    "to_selected" => DepthType::ToSelected,
+                    "through_until" => DepthType::ThroughUntil,
                     t => return Err(format!("Unknown depth_type {}", t)),
                 };
+                if e.depth_type == DepthType::ThroughUntil {
+                    let i = self.face_index(a.req("until").map_err(|_| "depth_type through_until needs \"until\": a face index or direction".to_string())?)?;
+                    let t = &self.result.topo;
+                    e.until_face = Some(if t.faces[i].planar { t.face_ref(i) } else { crate::model::flex::face_ref(t, i) });
+                }
+                if e.depth_type == DepthType::ToSelected {
+                    let (p, pt) = self.end_ref(a.req("to").map_err(|_| "depth_type to_selected needs \"to\": a plane, a planar face or a datum point".to_string())?)?;
+                    e.to_ref = p;
+                    e.to_point = pt;
+                }
+                e.side2 = match a.str("side2").unwrap_or("none") {
+                    "none" => Side2::None,
+                    "blind" => Side2::Blind,
+                    "through_all" => Side2::ThroughAll,
+                    "to_next" => Side2::ToNext,
+                    "to_selected" => Side2::ToSelected,
+                    t => return Err(format!("Unknown side2 {}", t)),
+                };
+                if let Some(d) = a.dim("depth2")? {
+                    e.depth2 = d;
+                }
+                if e.side2 == Side2::ToSelected {
+                    let (p, pt) = self.end_ref(a.req("to2").map_err(|_| "side2 to_selected needs \"to2\": a plane, a planar face or a datum point".to_string())?)?;
+                    e.to_ref2 = p;
+                    e.to_point2 = pt;
+                }
                 if let Some(t) = a.dim("taper")? {
                     e.taper = t;
                 }
@@ -887,8 +1079,39 @@ impl Session {
             "add_revolve" => {
                 let FeatureKind::Revolve(mut e) = FeatureKind::new_revolve() else { unreachable!() };
                 let (plane, sk) = self.section(&a)?;
-                if sk.centerline_axis().is_none() {
-                    return Err("A revolve needs a centerline shape (the axis of revolution) in its sketch.".into());
+                if let Some(v) = a.get("axis") {
+                    e.axis = Some(self.axis_ref(v)?);
+                }
+                if let Some(v) = a.get("axis_edge") {
+                    let es = self.edge_refs(v)?;
+                    if es.len() != 1 {
+                        return Err(format!("axis_edge must give exactly one edge, it gave {}", es.len()));
+                    }
+                    e.axis_edge = Some(es[0]);
+                    e.axis = None;
+                }
+                if sk.centerline_axis().is_none() && e.axis.is_none() && e.axis_edge.is_none() {
+                    return Err("A revolve needs an axis: a centerline shape in its sketch, the axis or the axis_edge argument.".into());
+                }
+                if let Some(v) = a.get("to") {
+                    let (p, pt) = self.end_ref(v)?;
+                    e.to_ref = p;
+                    e.to_point = pt;
+                }
+                if let Some(v) = a.get("to2") {
+                    let (p, pt) = self.end_ref(v)?;
+                    e.to_ref2 = p;
+                    e.to_point2 = pt;
+                }
+                e.thin_side = match a.str("thin_side").unwrap_or("both") {
+                    "both" => ThinSide::Both,
+                    "side1" => ThinSide::Side1,
+                    "side2" => ThinSide::Side2,
+                    t => return Err(format!("Unknown thin_side {t}")),
+                };
+                e.thin = a.bool("thin", false);
+                if let Some(t) = a.dim("thickness")? {
+                    e.thickness = t;
                 }
                 e.plane = Some(plane);
                 e.sketch = sk;
@@ -898,6 +1121,7 @@ impl Session {
                 if let Some(d) = a.dim("angle")? {
                     e.angle = d;
                 }
+                e.angle2 = a.dim("angle2")?;
                 self.add_feature(FeatureKind::Revolve(e), a.str("name"))?
             }
             "add_hole" => {
@@ -1010,7 +1234,7 @@ impl Session {
                     set.curve = self.edge_refs(v)?.into_iter().next();
                 }
                 let transitions = self.corner_transitions(&set.edges, a.str("corner_transition"), "sphere", TransitionKind::Sphere)?;
-                self.add_feature(FeatureKind::Round(RoundDef { sets: vec![set], transitions, surface: a.bool("surface", false) }), a.str("name"))?
+                self.add_feature(FeatureKind::Round(RoundDef { sets: vec![set], transitions, surface: a.bool("surface", false), fine: a.bool("fine", false) }), a.str("name"))?
             }
             "add_chamfer" => {
                 let FeatureKind::Chamfer(mut c) = FeatureKind::new_chamfer() else { unreachable!() };
@@ -1047,7 +1271,13 @@ impl Session {
             }
             "add_shell" => {
                 let faces = self.face_refs(a.req("faces")?)?;
-                self.add_feature(FeatureKind::Shell(ShellDef { faces, thickness: a.req_dim("thickness")? }), a.str("name"))?
+                {
+                    let excluded = match a.get("exclude") {
+                        Some(v) => self.any_face_refs(v)?,
+                        None => vec![],
+                    };
+                    self.add_feature(FeatureKind::Shell(ShellDef { other: self.shell_others(&a)?, outward: a.bool("outward", false), excluded, ..ShellDef::new(faces, a.req_dim("thickness")?) }), a.str("name"))?
+                }
             }
             "add_pattern" => {
                 let FeatureKind::Pattern(mut p) = FeatureKind::new_pattern() else { unreachable!() };
@@ -1056,7 +1286,54 @@ impl Session {
                     return Err("Choose the features to pattern.".into());
                 }
                 let axis_kind = a.str("kind") == Some("axis") || a.get("axis").is_some();
-                if axis_kind {
+                if a.str("kind") == Some("point") {
+                    p.kind = PatternKind::Point;
+                    let plane = a.get("plane").ok_or("a point pattern needs \"plane\" (the pattern plane)")?;
+                    p.sketch_plane = Some(self.plane_ref(plane)?);
+                    if let Some(v) = a.get("points") {
+                        let items = v.as_array().ok_or("points must be an array of [x, y] in the plane")?;
+                        let mut sk = freo_sketch_points(items)?;
+                        std::mem::swap(&mut p.sketch, &mut sk);
+                    }
+                    if let Some(v) = a.get("datum_points") {
+                        p.point_ids = self.feature_ids(Some(v))?;
+                    }
+                } else if a.str("kind") == Some("reference") {
+                    p.kind = PatternKind::Reference;
+                    if let Some(v) = a.get("follow") {
+                        p.ref_pattern = self.feature_ids(Some(v))?.first().copied();
+                    }
+                } else if a.str("kind") == Some("fill") {
+                    p.kind = PatternKind::Fill;
+                    let (plane, sk) = self.section(&a)?;
+                    p.sketch = sk;
+                    p.sketch_plane = Some(plane);
+                    p.fill_grid = match a.str("grid").unwrap_or("square") {
+                        "square" => FillGrid::Square,
+                        "diamond" => FillGrid::Diamond,
+                        "triangle" => FillGrid::Triangle,
+                        "circle" => FillGrid::Circle,
+                        "spiral" => FillGrid::Spiral,
+                        g => return Err(format!("Unknown grid {:?} (square, diamond, triangle, circle, spiral)", g)),
+                    };
+                    if let Some(d) = a.dim("spacing")? {
+                        p.fill_spacing = d;
+                    }
+                    if let Some(d) = a.dim("margin")? {
+                        p.fill_margin = d;
+                    }
+                    if let Some(d) = a.dim("rotation")? {
+                        p.fill_rotation = d;
+                    }
+                } else if a.str("kind") == Some("dimension") {
+                    p.kind = PatternKind::Dimension;
+                    p.count1 = a.req_dim("count")?;
+                    let items = a.req("increments")?.as_array().ok_or("increments must be an array of {path, inc}")?;
+                    for x in items {
+                        let path = x.get("path").and_then(Value::as_str).ok_or("each increment needs a path (a field name from get_feature)")?;
+                        p.dim_incs.push(DimIncrement { path: path.to_string(), inc: dim_value(x.get("inc").ok_or("each increment needs inc")?, "inc")? });
+                    }
+                } else if axis_kind {
                     p.kind = PatternKind::Axis;
                     p.axis = self.axis_ref(a.get("axis").unwrap_or(&json!("Y")))?;
                     p.axis_count = a.req_dim("count")?;
@@ -1079,6 +1356,17 @@ impl Session {
                         if let Some(d) = a.dim("spacing2")? {
                             p.spacing2 = d;
                         }
+                    }
+                }
+                if let Some(v) = a.get("exclude") {
+                    let items = v.as_array().ok_or("exclude must be an array of [i, j] instance indices")?;
+                    for x in items {
+                        let ij: Vec<u32> = match x {
+                            Value::Array(q) => q.iter().map(|n| n.as_u64().map(|n| n as u32).ok_or("instance indices are positive integers")).collect::<Result<_, _>>()?,
+                            Value::Number(n) => vec![n.as_u64().ok_or("instance indices are positive integers")? as u32],
+                            _ => return Err("exclude entries are [i, j] or a single index".into()),
+                        };
+                        p.excluded.push([ij[0], ij.get(1).copied().unwrap_or(1)]);
                     }
                 }
                 self.add_feature(FeatureKind::Pattern(p), a.str("name"))?
@@ -1137,6 +1425,26 @@ impl Session {
             }
             "set_parameters" => {
                 let map = a.req("parameters")?.as_object().ok_or("parameters must be an object NAME → value")?.clone();
+                let types = a.get("types").and_then(Value::as_object).cloned().unwrap_or_default();
+                let mut kinds = std::collections::HashMap::new();
+                for (k, v) in &types {
+                    let t = match v.as_str().unwrap_or("") {
+                        "real" => ParamType::Real,
+                        "integer" => ParamType::Integer,
+                        "string" => ParamType::String,
+                        "yes_no" => ParamType::YesNo,
+                        x => return Err(format!("Unknown parameter type {:?} (real, integer, string, yes_no)", x)),
+                    };
+                    kinds.insert(k.to_uppercase(), t);
+                }
+                let mut units = std::collections::HashMap::new();
+                for (k, v) in a.get("units").and_then(Value::as_object).cloned().unwrap_or_default() {
+                    let u = v.as_str().ok_or("units: NAME → unit text")?.trim().to_string();
+                    if !u.is_empty() {
+                        crate::eng::units::to_model(&u)?;
+                    }
+                    units.insert(k.to_uppercase(), u);
+                }
                 self.commit(|d| {
                     for (k, v) in &map {
                         let k = k.trim();
@@ -1147,15 +1455,42 @@ impl Session {
                             d.parameters.retain(|p| !p.name.eq_ignore_ascii_case(k));
                             continue;
                         }
-                        let expr = dim_value(v, k)?.0;
+                        let kind = kinds.get(&k.to_uppercase()).copied();
+                        let expr = match (kind, v) {
+                            (Some(ParamType::String), Value::String(s)) => s.clone(),
+                            (Some(ParamType::YesNo), Value::Bool(b)) => if *b { "YES".into() } else { "NO".into() },
+                            _ => dim_value(v, k)?.0,
+                        };
                         match d.parameters.iter_mut().find(|p| p.name.eq_ignore_ascii_case(k)) {
-                            Some(p) => p.expr = expr,
-                            None => d.parameters.push(Parameter { name: k.to_uppercase(), expr, note: String::new() }),
+                            Some(p) => {
+                                p.expr = expr;
+                                if let Some(t) = kind {
+                                    p.kind = t;
+                                }
+                            }
+                            None => d.parameters.push(Parameter { name: k.to_uppercase(), expr, note: String::new(), kind: kind.unwrap_or_default(), unit: String::new() }),
                         }
+                        if let Some(u) = units.get(&k.to_uppercase()) {
+                            if let Some(p) = d.parameters.iter_mut().find(|p| p.name.eq_ignore_ascii_case(k)) {
+                                p.unit = u.clone();
+                            }
+                        }
+                    }
+                    let errs = d.evaluate_all().errors;
+                    if let Some(e) = errs.iter().find(|e| e.contains("Zyklische") || e.contains("Einheit") || e.contains("die Formel ergibt")) {
+                        return Err(e.clone());
                     }
                     Ok(())
                 })?;
-                let vals: Map<String, Value> = self.data.parameters.iter().map(|p| (p.name.clone(), json!(self.result.vars.get(&p.name.to_uppercase()).map(|v| r(*v))))).collect();
+                let vals: Map<String, Value> = self
+                    .data
+                    .parameters
+                    .iter()
+                    .map(|p| {
+                        let u = p.name.to_uppercase();
+                        (p.name.clone(), self.result.vars.get(&u).map(|v| json!(r(*v))).or_else(|| self.result.strings.get(&u).map(|s| json!(s))).unwrap_or(Value::Null))
+                    })
+                    .collect();
                 json!({ "parameters": vals, "model": self.brief() })
             }
             "set_relations" => {
@@ -1186,6 +1521,27 @@ impl Session {
                     Ok(())
                 })?;
                 json!({ "name": self.data.name, "density_g_cm3": r(self.data.density * 1e6), "color": self.data.appearance.color })
+            }
+            "engineering_calc" => {
+                let name = a.req_str("calculation")?;
+                let inputs = a.get("inputs").and_then(Value::as_object).cloned().unwrap_or_default();
+                crate::eng::run(name, &crate::eng::Args::from_json(&inputs))?.to_json(a.bool("imperial", false))
+            }
+            "generate_component" => {
+                let spec: crate::eng::generators::GeneratorSpec = serde_json::from_value(a.req("spec")?.clone()).map_err(|e| format!("spec: {e}"))?;
+                let data = crate::eng::generators::generate(&spec)?;
+                self.undo.push(self.data.clone());
+                self.data = data;
+                self.result = regen::run(&self.data);
+                self.dirty = true;
+                json!({ "generated": spec.label(), "parameters": self.data.parameters.iter().map(|p| json!({ "name": p.name, "value": p.expr, "note": p.note })).collect::<Vec<_>>(), "model": self.brief() })
+            }
+            "rebuild_component" => {
+                self.commit(|m| {
+                    *m = crate::eng::generators::rebuild(m)?;
+                    Ok(())
+                })?;
+                json!({ "rebuilt": true, "model": self.brief() })
             }
             "regenerate" => {
                 self.result = regen::run(&self.data);
@@ -1257,6 +1613,50 @@ impl Session {
         }
         let plane = self.plane_ref(a.get("plane").ok_or("Give plane and shapes, or sketch_feature.")?)?;
         Ok((plane, build_sketch(a.get("shapes").ok_or("Give the section as shapes.")?)?))
+    }
+
+    /// An end reference: {"point": datum point} or a plane / planar face.
+    fn end_ref(&self, v: &Value) -> Result<(Option<PlaneRef>, Option<u64>), String> {
+        if let Some(p) = v.get("point") {
+            let id = self.feature_id(p)?;
+            if !matches!(self.data.feature(id).map(|f| &f.kind), Some(FeatureKind::DatumPoint(_))) {
+                return Err("\"point\" must name a datum point".into());
+            }
+            return Ok((None, Some(id)));
+        }
+        Ok((Some(self.plane_ref(v)?), None))
+    }
+
+    /// `other_thickness: [{"face": …, "thickness": …}]` of add_shell; curved faces allowed.
+    fn shell_others(&self, a: &Args) -> Result<Vec<ShellFaceThickness>, String> {
+        let Some(v) = a.get("other_thickness") else { return Ok(vec![]) };
+        let Value::Array(items) = v else { return Err("other_thickness must be an array of {face, thickness}".into()) };
+        items
+            .iter()
+            .map(|x| {
+                let face = x.get("face").ok_or("other_thickness: each entry needs a face")?;
+                let i = self.face_index(face)?;
+                let t = &self.result.topo;
+                let fr = if t.faces[i].planar { t.face_ref(i) } else { crate::model::flex::face_ref(t, i) };
+                Ok(ShellFaceThickness { face: fr, thickness: dim_value(x.get("thickness").ok_or("other_thickness: each entry needs a thickness")?, "thickness")? })
+            })
+            .collect()
+    }
+
+    /// Faces of any kind (planar or curved) by index or direction, recorded so they survive changes.
+    fn any_face_refs(&self, v: &Value) -> Result<Vec<FaceRef>, String> {
+        let items: Vec<&Value> = match v {
+            Value::Array(a) => a.iter().collect(),
+            x => vec![x],
+        };
+        items
+            .into_iter()
+            .map(|x| {
+                let i = self.face_index(x)?;
+                let t = &self.result.topo;
+                Ok(if t.faces[i].planar { t.face_ref(i) } else { crate::model::flex::face_ref(t, i) })
+            })
+            .collect()
     }
 
     fn face_refs(&self, v: &Value) -> Result<Vec<FaceRef>, String> {
@@ -1504,7 +1904,7 @@ impl Server {
             "resources/list" => rpc_ok(
                 id,
                 json!({ "resources": [
-                { "uri": "solidwork://model/current", "name": "current-model", "title": "Current part (SolidWork JSON)", "description": "The complete part definition as saved in .pfprt files", "mimeType": "application/json" },
+                { "uri": "solidwork://model/current", "name": "current-model", "title": "Current part (SolidWork JSON)", "description": "The complete part definition as saved in .swprt files", "mimeType": "application/json" },
                 { "uri": "solidwork://model/features", "name": "model-tree", "title": "Model tree", "description": "Features with ids, types, states and main dimensions", "mimeType": "application/json" },
             ] }),
             ),
@@ -1600,4 +2000,15 @@ mod tests {
         let s = build_sketch(&json!([{ "type": "line", "from": [0, 0], "to": [10, 0] }, { "type": "arc", "center": [10, 5], "start": [10, 0], "end": [10, 10] }, { "type": "line", "from": [10, 10], "to": [0, 10] }, { "type": "line", "from": [0, 10], "to": [0, 0] }])).unwrap();
         assert!(s.open_ends().is_empty(), "{:?}", s.open_ends());
     }
+}
+
+/// A sketch holding one point entity at every [x, y].
+fn freo_sketch_points(items: &[Value]) -> Result<Sketch, String> {
+    let mut s = Sketch::default();
+    for it in items {
+        let p = v2_value(it)?;
+        let id = s.add_point(p);
+        s.add_entity(crate::sketch::sketch::SkKind::Point, vec![id], 0.0, false, false);
+    }
+    Ok(s)
 }
